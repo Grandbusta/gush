@@ -1,0 +1,127 @@
+namespace gush.pnpmproject
+
+// `gush install` / `add` / `remove` / `update` in a pnpm project: package.json is already
+// edited; here pnpm-lock.yaml is re-resolved when it no longer matches, then installed.
+
+/// A pnpm project: it has pnpm-lock.yaml, or (with no other lockfile) pnpm-workspace.yaml or
+/// `"packageManager": "pnpm@..."`.
+pub fn is_pnpm_project(dir: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml")) ?? false { return true }
+    for other in ["package-lock.json", "bun.lock", "yarn.lock", "bun.lockb"] {
+        if std.sys.Fs.exists(std.path.join(dir, other)) ?? false { return false }
+    }
+    if std.sys.Fs.exists(std.path.join(dir, "pnpm-workspace.yaml")) ?? false { return true }
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let pm: Option<str> = try {
+        let c = std.json.Cursor.new(pj)
+        c.str_or("packageManager", "")?
+    }
+    (pm ?? "").starts_with("pnpm@")
+}
+
+/// Does the lockfile still describe the projects (pnpm's up-to-date check, in short)?
+pub fn in_sync(m: gush.pnpmwrite.Model, projects: [gush.pnpmresolve.Project], cfg: gush.pnpmresolve.Config) -> bool {
+    if !m.version.starts_with("9.") { return false }
+    if m.importers.len() != projects.len() { return false }
+    for p in projects {
+        let found = false
+        for im in m.importers {
+            if im.id != p.id { continue }
+            found = true
+            let want: Map<str, str> = Map.new()
+            for g in [p.dev.clone(), p.deps.clone(), p.optional.clone()] { for d in g { want.insert(d.0.clone(), d.1.clone()) } }
+            if cfg.auto_install_peers {
+                for d in p.peers { if !want.contains(d.0) { want.insert(d.0.clone(), d.1.clone()) } }
+            }
+            let have: Map<str, str> = Map.new()
+            for g in [im.deps.clone(), im.dev.clone(), im.optional.clone()] { for d in g { have.insert(d.name.clone(), d.spec.clone()) } }
+            if want.len() != have.len() { return false }
+            let same = true
+            want.for_each { k, v => if (have.lookup(k) ?? "\u{0}") != v { same = false } }
+            if !same { return false }
+        }
+        if !found { return false }
+    }
+    // Catalog entries the lockfile recorded must still say the same.
+    for c in m.catalogs {
+        for e in c.1 {
+            let now = ""
+            for x in cfg.catalogs { if x.0 == c.0 && x.1 == e.name { now = x.2.clone() } }
+            if now != e.spec { return false }
+        }
+    }
+    let ov_same = m.overrides.len() == cfg.overrides.len()
+    if !ov_same { return false }
+    if m.patched.len() != cfg.patches.len() { return false }
+    for p in cfg.patches {
+        let ok = false
+        for x in m.patched { if x.0 == p.0 && x.2 == p.1 { ok = true } }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Finishes an install request for a pnpm project.
+pub fn finish(req: gush.add.Request, move out: gush.add.Outcome) -> gush.add.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
+    let dir = req.opts.dir.clone()
+    let cfg = gush.pnpmresolve.read_config(dir)
+    let projects = gush.pnpmresolve.read_projects(dir, cfg) catch {
+        gush.pnpmresolve.ResolveError { message } => fail gush.install.InstallError { message }
+    }
+    let lock_path = std.path.join(dir, "pnpm-lock.yaml")
+    let previous = std.sys.Fs.read_text(lock_path) ?? ""
+    let old = gush.pnpmwrite.Model {}
+    let has_old = false
+    if !previous.is_empty() {
+        let r = try gush.pnpmwrite.read(previous)
+        if r is .Ok(m) {
+            old = m
+            has_old = true
+        }
+    }
+    let stale = !has_old || req.update || !in_sync(old, projects, cfg)
+    if stale {
+        if req.update && !req.targets.is_empty() {
+            // Forget the locked versions of the packages to update.
+            for im in mut old.importers {
+                im.deps.retain { d => !req.targets.contains(d.name) }
+                im.dev.retain { d => !req.targets.contains(d.name) }
+                im.optional.retain { d => !req.targets.contains(d.name) }
+            }
+            old.packages.retain { p => !req.targets.contains(gush.pnpmlock.split_key(p.key).0) }
+            old.snapshots.retain { s => !req.targets.contains(gush.pnpmlock.split_key(s.key).0) }
+        }
+        if req.opts.progress { show("Resolving dependencies…") }
+        let res = gush.pnpmresolve.resolve(gush.pnpmresolve.Input {
+            dir: dir.clone(),
+            config: cfg,
+            projects,
+            old,
+            has_old,
+            update_all: req.update && req.targets.is_empty(),
+        }) catch {
+            gush.pnpmresolve.ResolveError { message } => fail gush.install.InstallError { message }
+        }
+        if req.opts.progress { show("") }
+        let text = gush.pnpmwrite.render(res.model)
+        if text != previous {
+            std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(text))?
+            out.lock_written = true
+        }
+        out.resolved = true
+        out.resolved_count = res.resolved
+        out.metadata_requests = res.fetched
+        for w in res.warnings { out.summary.warnings.push(w.clone()) }
+    }
+    if req.opts.lockfile_only { return out }
+    let s = gush.install.run(req.opts)?
+    let warnings = std.mem.replace(mut out.summary.warnings, [])
+    out.summary = s
+    out.summary.warnings.append_move(warnings)
+    out
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } {
+    let line = "\r\u{1b}[K$text"
+    let _ignored: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+}
