@@ -18,6 +18,9 @@ const HELP: str = """
       gush exec <cmd> [args]   Run a command from node_modules/.bin, or install it once into
                                a cache and run it, like npx (also: gush x; -p <pkg> to name
                                the package)
+      gush deploy <ws> <dir>   Copy workspace <ws> (its packed files) to <dir> and install its
+                               production dependencies there at the lockfile's versions, with
+                               the workspace packages it uses copied in, like pnpm deploy
       gush store path          Print where the shared store lives
       gush store status        Show how many packages the store holds
       gush store prune         Delete the whole store (it refills on the next install)
@@ -32,6 +35,28 @@ const HELP: str = """
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
+
+    Workspaces (run, exec, install, ci, add, remove, deploy):
+      -w, --workspace <ws>     A workspace by name or folder, or a folder of workspaces
+                               (repeatable). run/exec: one after another, like npm.
+                               add/remove: edit that workspace's package.json.
+                               install/ci: install only what it needs.
+      -ws, --workspaces        Every workspace (npm; run fails where a script is missing
+                               unless --if-present)
+      --include-workspace-root Also the root project
+      -F, --filter <selector>  Workspaces picked like pnpm (repeatable): a name or glob
+                               (`@scope/*`), a folder (`./apps/web`, `{packages/**}`),
+                               `pkg...` with its dependencies, `...pkg` with its dependents,
+                               `^` to leave pkg itself out (`pkg^...`), `!` to exclude, and
+                               `[ref]` for what changed since a git ref
+      -r, --recursive          Every workspace (pnpm)
+      With -r/--filter, scripts run dependencies first, up to 4 at once, output prefixed
+      with each workspace's folder, stopping at the first failure:
+      --workspace-concurrency <n>   How many at once
+      --parallel               All at once, ignoring the order (for watchers and servers)
+      --no-bail                Keep going after a failure
+      Workspace flags may also follow the script name (`gush run build -r`); arguments
+      after `--` go to the script.
 
     Gush reads package-lock.json v2/v3, checks every download against its integrity hash,
     keeps one copy of each package in ~/.gush/store (or $$GUSH_HOME), and clones it into
@@ -58,11 +83,15 @@ pub struct Args {
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
     pub error: str = ""
+    /// Workspace selection: `-w`, `--workspaces`, `--filter`, `-r`, ...
+    pub ws: gush.monorepo.Select = gush.monorepo.Select {}
+    /// A `--` was seen after the script name: no more flags of gush's own.
+    pub dashdash: bool = false
 }
 
 /// Gush's own command names (anything else is taken as a script name).
 pub fn is_command(t: str) -> bool {
-    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version"] {
+    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "deploy", "help", "version"] {
         if c == t { return true }
     }
     false
@@ -77,8 +106,32 @@ pub fn parse_args(argv: [str]) -> Args {
         i += 1
         // run/exec: everything after the script or command belongs to it.
         if !a.target.is_empty() {
-            if a.passthrough.is_empty() && t == "--" { continue }
+            if a.passthrough.is_empty() && t == "--" && !a.dashdash {
+                a.dashdash = true
+                continue
+            }
+            // `gush run build -r`: workspace flags after a script name still count (as with
+            // npm and pnpm), up to a `--`. Everything after an exec command is its own.
+            if !a.dashdash && a.command != "exec" && a.command != "x" && a.command != "dlx" {
+                if t == "--" { a.dashdash = true }
+                let used = select_flag(argv, i - 1, mut a)
+                if !a.error.is_empty() { return a }
+                if used > 0 {
+                    i += used - 1
+                    continue
+                }
+                if t == "--if-present" {
+                    a.if_present = true
+                    continue
+                }
+            }
             a.passthrough.push(t)
+            continue
+        }
+        let used = select_flag(argv, i - 1, mut a)
+        if !a.error.is_empty() { return a }
+        if used > 0 {
+            i += used - 1
             continue
         }
         let runner = a.command == "run" || a.command == "exec" || a.command == "x" || a.command == "dlx"
@@ -96,6 +149,7 @@ pub fn parse_args(argv: [str]) -> Args {
             i += 1
             continue
         }
+        if runner && t == "--" && a.target.is_empty() { continue }
         if runner && !t.starts_with("-") {
             a.target = t
             continue
@@ -157,7 +211,74 @@ pub fn parse_args(argv: [str]) -> Args {
     if a.command == "exec" && a.target.is_empty() && a.error.is_empty() { a.error = "exec needs a command to run" }
     if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
     if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
+    if a.command == "deploy" && a.packages.len() != 2 && !(a.packages.len() == 1 && (!a.ws.filters.is_empty() || !a.ws.workspaces.is_empty())) {
+        a.error = "deploy needs a workspace and a target folder: gush deploy <workspace> <folder>"
+    }
     a
+}
+
+/// Reads a workspace selection flag at `argv[i]` into `a.ws`; answers how many words it
+/// took (0 when `argv[i]` is not one).
+priv fn select_flag(argv: [str], i: u64, mut a: Args) -> u64 {
+    let t = argv[i].clone()
+    if t == "--workspaces" || t == "-ws" {
+        a.ws.all = true
+        return 1
+    }
+    if t == "--include-workspace-root" {
+        a.ws.include_root = true
+        return 1
+    }
+    if t == "-r" || t == "--recursive" {
+        a.ws.recursive = true
+        return 1
+    }
+    if t == "--parallel" {
+        a.ws.parallel = true
+        return 1
+    }
+    if t == "--no-bail" {
+        a.ws.no_bail = true
+        return 1
+    }
+    if t == "--bail" {
+        a.ws.no_bail = false
+        return 1
+    }
+    let names: Vec<str> = ["-w", "--workspace", "--filter", "-F", "--workspace-concurrency"]
+    let flag = ""
+    let value = ""
+    let used: u64 = 0
+    for n in names {
+        if t == n {
+            if i + 1 >= argv.len() {
+                a.error = "$n needs a value"
+                return 0
+            }
+            flag = n.clone()
+            value = argv[i + 1].clone()
+            used = 2
+        } else if t.starts_with("$n=") {
+            flag = n.clone()
+            let v: view str = t[n.len() + 1..]
+            value = v.to_owned()
+            used = 1
+        }
+    }
+    if used == 0 { return 0 }
+    if flag == "-w" || flag == "--workspace" {
+        a.ws.workspaces.push(value)
+    } else if flag == "--workspace-concurrency" {
+        let n = std.num.parse_u64(value) ?? 0
+        if n == 0 {
+            a.error = "--workspace-concurrency needs a number above 0"
+            return 0
+        }
+        a.ws.concurrency = n
+    } else {
+        a.ws.filters.push(value)
+    }
+    used
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns } {
@@ -176,6 +297,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if a.command == "store" { return store_command(a.sub) }
     if a.command == "run" || a.command == "run-script" { return run_command(a) }
+    if a.command == "exec" && gush.monorepo.active(a.ws) { return run_command(a) }
     // Network setup shared by everything that downloads: proxy, extra CA certificates.
     let net = net_setup(a.install.dir) catch {
         gush.proxy.ProxyError { message } => {
@@ -199,7 +321,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return code
     }
-    if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" {
+    if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" && a.command != "deploy" {
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
     }
@@ -213,12 +335,42 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         req.targets = a.packages.clone()
     }
     let strict = a.command == "ci"
+    // Workspaces: `-w <ws>` with packages edits that workspace's package.json; without, only
+    // the selected workspaces are installed (the lockfile is used as it is).
+    let deploy_ws = ""
+    let deploy_to = ""
+    if gush.monorepo.active(a.ws) || a.command == "deploy" {
+        let picked = workspace_targets(a, opts.dir)
+        if !picked.1.is_empty() {
+            std.sys.Stdio.eprintln("gush: ${picked.1}")
+            return 1
+        }
+        let g_root = gush.monorepo.find_root(opts.dir)
+        if a.command == "deploy" {
+            deploy_to = a.packages[a.packages.len() - 1].clone()
+            if picked.0.len() != 1 {
+                std.sys.Stdio.eprintln(if picked.0.is_empty() { "gush: deploy: name the workspace to deploy" } else { "gush: deploy: pick one workspace (the selection matched ${picked.0.len()})" })
+                return 1
+            }
+            deploy_ws = picked.0[0].clone()
+        } else if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
+            req.opts.dir = g_root.clone()
+            req.workspaces = picked.0.clone()
+        } else {
+            strict = true
+            opts.dir = g_root.clone()
+            opts.partial = true
+            opts.focus = picked.0.clone()
+        }
+    }
     let t0 = std.sys.Clock.now()
     let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
     let hosts2 = hosts.share()
     let result: Result<gush.add.Outcome, str> = try {
         provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
-            if strict {
+            if !deploy_ws.is_empty() {
+                .Ok(gush.add.Outcome { summary: gush.monorepo.deploy(opts, deploy_ws, deploy_to)? })
+            } else if strict {
                 .Ok(gush.add.Outcome { summary: gush.install.run(opts)? })
             } else {
                 .Ok(gush.add.run(req)?)
@@ -254,7 +406,43 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
 }
 
+/// The workspace folders (relative to the workspace root, "" for the root) a command's
+/// selection picks, or an error message.
+priv fn workspace_targets(a: Args, dir: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Process } {
+    let r = try {
+        let g = gush.monorepo.load(dir)?
+        let cwd = std.sys.Fs.resolve(dir) ?? dir.clone()
+        let sel = a.ws.clone()
+        if a.command == "deploy" && a.packages.len() == 2 { sel.workspaces.push(a.packages[0].clone()) }
+        let ids = gush.monorepo.select(g, sel, cwd, a.command == "deploy" || !a.packages.is_empty())?
+        if ids.is_empty() && a.command != "deploy" { fail gush.monorepo.WsError { message: "no workspace matched the selection in ${g.root}" } }
+        let dirs: Vec<str> = []
+        for i in ids { dirs.push(g.projects[i].dir.clone()) }
+        dirs
+    } catch {
+        gush.monorepo.WsError { message, .. } => return ([], message)
+    }
+    (r, "")
+}
+
 priv fn run_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if gush.monorepo.active(a.ws) {
+        let spec = gush.monorepo.RunSpec {
+            script: if a.command == "exec" { "" } else { a.target.clone() },
+            exec: a.command == "exec",
+            command: if a.command == "exec" { a.target.clone() } else { "" },
+            args: a.passthrough.clone(),
+            if_present: a.if_present,
+            silent: a.silent,
+        }
+        let code = gush.monorepo.run(a.install.dir, a.ws, spec) catch {
+            gush.monorepo.WsError { message, code } => {
+                std.sys.Stdio.eprintln("gush: $message")
+                code
+            }
+        }
+        return code
+    }
     let result = try {
         let p = gush.run.find_project(a.install.dir)?
         if a.target.is_empty() {
@@ -452,6 +640,27 @@ test "run and exec keep their arguments" {
     assert d.passthrough == ["-f", "tux", "hi"]
     assert !parse_args(["exec"]).error.is_empty()
     assert parse_args(["run"]).target.is_empty()
+}
+
+test "reads workspace selections" {
+    let a = parse_args(["run", "build", "-r", "--workspace-concurrency=2", "--no-bail"])
+    assert a.error.is_empty() && a.target == "build" && a.passthrough.is_empty()
+    assert a.ws.recursive && a.ws.concurrency == 2 && a.ws.no_bail
+    let b = parse_args(["--filter", "@app/*...", "-F", "!legacy", "test", "--", "-r", "--watch"])
+    assert b.command == "run" && b.implicit_run && b.target == "test"
+    assert b.ws.filters == ["@app/*...", "!legacy"]
+    assert b.passthrough == ["-r", "--watch"] && !b.ws.recursive
+    let c = parse_args(["run", "lint", "-w", "packages/a", "--workspace=@x/b", "--include-workspace-root", "--if-present"])
+    assert c.ws.workspaces == ["packages/a", "@x/b"] && c.ws.include_root && c.if_present
+    let d = parse_args(["exec", "-r", "--", "tsc", "-w"])
+    assert d.command == "exec" && d.ws.recursive && d.target == "tsc" && d.passthrough == ["-w"]
+    let e = parse_args(["add", "zod", "-w", "api"])
+    assert e.command == "install" && e.packages == ["zod"] && e.ws.workspaces == ["api"]
+    assert parse_args(["deploy", "api", "out"]).error.is_empty()
+    assert !parse_args(["deploy", "api"]).error.is_empty()
+    assert parse_args(["deploy", "--filter", "api", "out"]).error.is_empty()
+    assert !parse_args(["run", "x", "-w"]).error.is_empty()
+    assert parse_args(["ci", "-ws", "--parallel"]).ws.all
 }
 
 test "rejects unknown flags" {

@@ -14,6 +14,9 @@ pub struct Request {
     /// Re-resolve ignoring locked versions (of `targets`, or of everything when empty).
     pub update: bool = false
     pub targets: Vec<str> = []
+    /// Edit these workspaces' package.json (folders relative to `opts.dir`) instead of the
+    /// root's (`-w <workspace>`).
+    pub workspaces: Vec<str> = []
 }
 
 /// What happened, for the report.
@@ -114,7 +117,10 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         changes.push(gush.project.Change { group: "", name: name.clone() })
         out.removed.push(name.clone())
     }
-    if !changes.is_empty() {
+    let ws_edited = !changes.is_empty() && !req.workspaces.is_empty()
+    if ws_edited {
+        gush.monorepo.edit_workspaces(dir, req.workspaces, changes)?
+    } else if !changes.is_empty() {
         let edited = gush.project.edit(text, changes) catch {
             gush.project.ProjectError { message } => fail err(message)
         }
@@ -146,7 +152,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     // 3. Resolve when package.json changed, the lock is missing or stale, or asked to update.
     //    npm doesn't record overrides in the lockfile, so with overrides the tree is always
     //    rechecked (cheap: everything that still fits comes from the lockfile, offline).
-    if req.update || !in_sync || has_overrides(std.bytes.of_str(text)) {
+    if req.update || !in_sync || ws_edited || has_overrides(std.bytes.of_str(text)) {
         if req.update {
             if req.targets.is_empty() {
                 old = []

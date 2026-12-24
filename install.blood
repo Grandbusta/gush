@@ -13,6 +13,10 @@ pub struct Options {
     pub progress: bool = false
     /// Resolve and write package-lock.json without installing anything.
     pub lockfile_only: bool = false
+    /// Install only what the `focus` projects need (folders relative to `dir`, "" for the
+    /// root), keeping what an earlier install placed; never writes the lockfile.
+    pub partial: bool = false
+    pub focus: Vec<str> = []
 }
 
 /// What an install did.
@@ -245,6 +249,21 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     } else if std.sys.Fs.exists(modules)? {
         // Installed by something else: start clean, as npm ci does.
         std.sys.Fs.remove_tree(modules)?
+    }
+    // Only some workspaces (`--filter`, `--workspace`): what they need, plus what an
+    // earlier install already placed as it should be.
+    if o.partial {
+        if from_yarn1 { fail InstallError { message: "installing only some workspaces isn't supported for yarn.lock projects yet; run a full install" } }
+        let ents: Vec<gush.lock.Entry> = []
+        for w in wants { ents.push(w.entry.clone()) }
+        let keep = gush.monorepo.focus_keep(ents, o.dir, o.focus, o.omit_dev, o.omit_optional)
+        wants.retain { w => keep.contains(w.entry.path) || (old.lookup(w.entry.path) ?? "") == w.key }
+        let kept: Set<str> = []
+        for w in wants { let _ = kept.insert(w.entry.path.clone()) }
+        let gone: Vec<str> = []
+        for p in desired.keys_view() { if !kept.contains(p) { gone.push(p.clone()) } }
+        for p in gone { desired.remove(p) }
+        sum.total = wants.len()
     }
     let removed_paths: Vec<str> = []
     for k in old.keys_view() {
@@ -569,7 +588,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             }
         }
         let root_plan = lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false)
-        if !root_plan.is_empty() {
+        if !root_plan.is_empty() && (!o.partial || o.focus.contains("")) {
             let out = std.sys.Process.run_status(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: o.dir.clone(), name: lock.root_name.clone(), extra_path: extra_path.clone() }, root_plan))?
             sum.scripts += root_plan.len()
             if !(out.status is std.sys.Exit.Code { code: 0 }) {

@@ -1,0 +1,1386 @@
+namespace gush.monorepo
+
+/// A workspace command that can't go ahead, with a message for the user.
+@derive(Show)
+pub struct WsError {
+    pub message: str
+    pub code: u8 = 1
+}
+
+/// Which workspaces a command applies to, as the command line chose them.
+pub struct Select {
+    /// npm's `-w/--workspace <name|path>`, in the order given.
+    pub workspaces: Vec<str> = []
+    /// npm's `--workspaces` / `-ws`: every workspace.
+    pub all: bool = false
+    /// pnpm's `-r/--recursive`: every workspace.
+    pub recursive: bool = false
+    /// pnpm's `--filter <selector>`.
+    pub filters: Vec<str> = []
+    pub include_root: bool = false
+    /// Run everything at once, ignoring the dependency order.
+    pub parallel: bool = false
+    /// Workspaces run at once (0: pnpm's default of 4).
+    pub concurrency: u64 = 0
+    /// Keep going after a failure (pnpm's `--no-bail`).
+    pub no_bail: bool = false
+}
+
+/// True when the command line picked workspaces at all.
+pub fn active(s: Select) -> bool {
+    !s.workspaces.is_empty() || s.all || s.recursive || !s.filters.is_empty()
+}
+
+/// npm's way (`-w`, `--workspaces`): one workspace after another, in the order asked,
+/// carrying on past failures. Otherwise pnpm's: dependencies first, several at once.
+pub fn npm_style(s: Select) -> bool {
+    (!s.workspaces.is_empty() || s.all) && s.filters.is_empty() && !s.recursive
+}
+
+/// One project of a workspace: the root or a workspace package.
+pub struct Project {
+    pub name: str = ""
+    pub version: str = ""
+    /// Its folder relative to the workspace root ("" for the root).
+    pub dir: str = ""
+    pub manifest: Vec<u8> = []
+}
+
+/// The projects of a workspace and how they depend on each other.
+pub struct Graph {
+    /// The workspace root (absolute).
+    pub root: str = ""
+    /// Defined by pnpm-workspace.yaml (pnpm's rules for what links a workspace).
+    pub pnpm: bool = false
+    /// The root first, then the workspace packages sorted by folder (pnpm's order).
+    pub projects: Vec<Project> = []
+    /// For each project, the projects it depends on through any dependency group, in
+    /// pnpm's order (peer, dev, optional, then regular dependencies).
+    pub deps: Vec<Vec<u64>> = []
+    /// The same through dependencies, optionalDependencies and peerDependencies only.
+    pub prod: Vec<Vec<u64>> = []
+}
+
+/// The workspace root for `start`: the nearest folder at or above it with a
+/// pnpm-workspace.yaml or a package.json with `workspaces`, else the nearest package.json.
+pub fn find_root(start: str) -> str needs { std.sys.Fs } {
+    let here = std.sys.Fs.resolve(start) ?? start.clone()
+    let nearest = ""
+    let cur = here.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(cur, "pnpm-workspace.yaml")) ?? false { return cur }
+        let pj = std.path.join(cur, "package.json")
+        if std.sys.Fs.exists(pj) ?? false {
+            if nearest.is_empty() { nearest = cur.clone() }
+            let text = std.sys.Fs.read(pj) ?? []
+            if !gush.project.workspace_globs(text).is_empty() { return cur }
+        }
+        let up = std.path.parent(cur) ?? ""
+        if up.is_empty() || up == cur { break }
+        cur = up
+    }
+    if nearest.is_empty() { here } else { nearest }
+}
+
+/// The `packages` patterns of a pnpm-workspace.yaml.
+pub fn pnpm_patterns(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        if doc.root_id() is .Some(root) {
+            if doc.get(root, "packages") is .Some(p) {
+                if doc.kind(p) == yaml.NodeKind.Seq {
+                    let c = doc.first_child(p)
+                    while c is .Some(x) {
+                        out.push(doc.as_str(x) ?? "")
+                        c = doc.next_child(p, x)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// pnpm's `linkWorkspacePackages` (pnpm-workspace.yaml) / `link-workspace-packages` (.npmrc):
+/// whether a plain version range links a workspace package.
+priv fn pnpm_links_ranges(root: str, yaml_text: [u8]) -> bool needs { std.sys.Fs } {
+    let on = false
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(yaml_text)?
+        if doc.root_id() is .Some(r) {
+            if doc.get(r, "linkWorkspacePackages") is .Some(v) {
+                let s = doc.as_str(v) ?? ""
+                on = s == "true" || s == "deep"
+            }
+        }
+    }
+    let rc = std.sys.Fs.read_text(std.path.join(root, ".npmrc")) ?? ""
+    for raw in rc.lines() {
+        let line = raw.replace(" ", "")
+        if line == "link-workspace-packages=true" || line == "link-workspace-packages=deep" { on = true }
+        if line == "link-workspace-packages=false" { on = false }
+    }
+    on
+}
+
+/// Workspace folders matching `patterns` (globs with `*` and `**`, `!` to leave out), sorted.
+/// pnpm also leaves out folders under `test` and `tests`.
+pub fn expand(root: str, patterns: [str], pnpm: bool) -> Vec<str> needs { std.sys.Fs } {
+    let pos: Vec<str> = []
+    let neg: Vec<str> = []
+    let deep = false
+    let depth: u64 = 0
+    for p in patterns {
+        let raw = p.trim()
+        let negate = raw.starts_with("!")
+        let body_view: view str = if negate { raw[1..] } else { raw[..] }
+        let body = clean_pattern(body_view.to_owned())
+        if body.is_empty() || body == "." { continue }
+        if negate {
+            neg.push("$body/package.json")
+            continue
+        }
+        if body.contains("**") { deep = true }
+        let segs: u64 = 1
+        for i in 0..body.len() { if body.byte(i) == '/' { segs += 1 } }
+        depth = std.num.max(depth, segs)
+        pos.push(body)
+    }
+    if pnpm {
+        neg.push("**/test/**")
+        neg.push("**/tests/**")
+    }
+    let found: Vec<str> = []
+    if pos.is_empty() { return found }
+    walk(root, "", 0, if deep { std.u64.MAX } else { depth }, pos, neg, mut found)
+    found.sort()
+    found
+}
+
+priv fn clean_pattern(p: str) -> str {
+    let s = p.clone()
+    while s.starts_with("./") {
+        let rest: view str = s[2..]
+        s = rest.to_owned()
+    }
+    while s.ends_with("/") {
+        let head: view str = s[..s.len() - 1]
+        s = head.to_owned()
+    }
+    s
+}
+
+priv fn walk(root: str, rel: str, depth: u64, max: u64, pos: [str], neg: [str], mut found: Vec<str>) needs { std.sys.Fs } {
+    if depth >= max { return }
+    let here = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(here) ?? []
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "node_modules" || e.name == "bower_components" { continue }
+        let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let hit = false
+        for p in pos { if gush.packlist.glob(p, child) { hit = true } }
+        if hit {
+            let marker = "$child/package.json"
+            for n in neg { if gush.packlist.glob(n, marker) { hit = false } }
+        }
+        if hit && (std.sys.Fs.exists(std.path.join(std.path.join(root, child), "package.json")) ?? false) {
+            found.push(child.clone())
+        }
+        walk(root, child, depth + 1, max, pos, neg, mut found)
+    }
+}
+
+/// Reads the workspace around `start`: its projects and the links between them.
+pub fn load(start: str) -> Graph needs { std.sys.Fs } fails { WsError } {
+    let root = find_root(start)
+    let g = Graph { root: root.clone() }
+    let yaml_path = std.path.join(root, "pnpm-workspace.yaml")
+    let yaml_text: Vec<u8> = []
+    let patterns: Vec<str> = []
+    let root_pj = std.path.join(root, "package.json")
+    let root_text = std.sys.Fs.read(root_pj) ?? []
+    if std.sys.Fs.exists(yaml_path) ?? false {
+        g.pnpm = true
+        yaml_text = std.sys.Fs.read(yaml_path) ?? []
+        patterns = pnpm_patterns(yaml_text)
+    } else {
+        patterns = gush.project.workspace_globs(root_text)
+    }
+    g.projects.push(read_project(root_text, ""))
+    for dir in expand(root, patterns, g.pnpm) {
+        let text = std.sys.Fs.read(std.path.join(std.path.join(root, dir), "package.json")) catch {
+            std.sys.IoError { .. } => fail WsError { message: "can't read $dir/package.json" }
+        }
+        g.projects.push(read_project(text, dir))
+    }
+    link(mut g, g.pnpm && !pnpm_links_ranges(root, yaml_text))
+    g
+}
+
+priv fn read_project(text: [u8], dir: str) -> Project {
+    let p = Project { dir: dir.clone(), manifest: text.to_vec() }
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        p.name = c.str_or("name", "")?
+        p.version = c.str_or("version", "")?
+    }
+    p
+}
+
+/// Fills `g.deps` and `g.prod` from each project's package.json. With `exact_only`
+/// (pnpm's default), only `workspace:`, `link:` and `file:` specs link a workspace package;
+/// otherwise (npm, Yarn, Bun) a version range its version satisfies does too.
+pub fn link(mut g: Graph, exact_only: bool) {
+    g.deps = []
+    g.prod = []
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let by_dir: Map<str, u64> = Map.new()
+    for i in 0..g.projects.len() {
+        by_dir.insert(g.projects[i].dir.clone(), i)
+        if g.projects[i].name.is_empty() { continue }
+        let list = by_name.lookup(g.projects[i].name) ?? []
+        list.push(i)
+        by_name.insert(g.projects[i].name.clone(), list)
+    }
+    for i in 0..g.projects.len() {
+        let all: Vec<u64> = []
+        let prod: Vec<u64> = []
+        for d in spec_list(g.projects[i].manifest, true) {
+            let t = target_of(g, i, d.0, d.1, by_name, by_dir, exact_only)
+            if t != std.u64.MAX && t != i && !all.contains(t) { all.push(t) }
+        }
+        for d in spec_list(g.projects[i].manifest, false) {
+            let t = target_of(g, i, d.0, d.1, by_name, by_dir, exact_only)
+            if t != std.u64.MAX && t != i && !prod.contains(t) { prod.push(t) }
+        }
+        g.deps.push(all)
+        g.prod.push(prod)
+    }
+}
+
+/// A package.json's dependencies as pnpm merges them (`{...peer, ...dev, ...optional,
+/// ...dependencies}`): first appearance fixes the order, the last group's spec wins.
+pub fn spec_list(manifest: [u8], with_dev: bool) -> Vec<(str, str)> {
+    let names: Vec<str> = []
+    let specs: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        for g in ["peerDependencies", "devDependencies", "optionalDependencies", "dependencies"] {
+            if g == "devDependencies" && !with_dev { continue }
+            let pairs: Vec<(str, str)> = []
+            gush.lock.read_spec_pairs(c, g, mut pairs)?
+            for p in pairs {
+                let at = names.find_index { n => n == p.0 }
+                match at {
+                    .Some(k) => specs[k] = p.1.clone()
+                    .None => {
+                        names.push(p.0.clone())
+                        specs.push(p.1.clone())
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for k in 0..names.len() { out.push((names[k].clone(), specs[k].clone())) }
+    out
+}
+
+/// The project dependency `name@spec` of project `from` links to, or MAX.
+priv fn target_of(g: Graph, from: u64, name: str, spec: str, by_name: Map<str, Vec<u64>>, by_dir: Map<str, u64>, exact_only: bool) -> u64 {
+    let s = spec.trim()
+    let is_ws = s.starts_with("workspace:")
+    let rest_view: view str = if is_ws { s[10..] } else { s[..] }
+    let rest = rest_view.to_owned()
+    if rest.starts_with("link:") || rest.starts_with("file:") || (is_ws && (rest.starts_with(".") || rest.starts_with("/"))) {
+        let path_view: view str = if rest.starts_with(".") || rest.starts_with("/") { rest[..] } else { rest[5..] }
+        let dir = rel_join(g.projects[from].dir, path_view.to_owned())
+        return by_dir.lookup(dir) ?? std.u64.MAX
+    }
+    let target = name.clone()
+    let range = rest.clone()
+    if is_ws {
+        // `workspace:other-name@^1` aliases another workspace package.
+        let at = rest.find_from("@", 1) ?? std.u64.MAX
+        if at != std.u64.MAX && !rest.starts_with("^") && !rest.starts_with("~") {
+            target = head(rest, at)
+            range = tail(rest, at + 1)
+        }
+    }
+    let .Some(list) = by_name.lookup(target) else { return std.u64.MAX }
+    if is_ws { return list[0] }
+    if exact_only { return std.u64.MAX }
+    for i in list {
+        let v = g.projects[i].version.clone()
+        if range.is_empty() || range == "*" || range == v { return i }
+        if gush.semver.is_range(range) && gush.semver.satisfies_str(range, v) { return i }
+    }
+    std.u64.MAX
+}
+
+/// `base/rel` normalized, relative to the workspace root ("" for the root itself).
+priv fn rel_join(base: str, rel: str) -> str {
+    let joined = if base.is_empty() { rel.clone() } else { "$base/$rel" }
+    let n = std.path.normalize(joined)
+    if n == "." || n == "./" { "" } else { clean_pattern(n) }
+}
+
+/// The absolute folder of project `i`.
+pub fn abs_dir(g: Graph, i: u64) -> str {
+    if g.projects[i].dir.is_empty() { g.root.clone() } else { std.path.join(g.root, g.projects[i].dir) }
+}
+
+/// How a project is named in output: its folder, `.` for the root (as pnpm does).
+pub fn label(g: Graph, i: u64) -> str {
+    if g.projects[i].dir.is_empty() { "." } else { g.projects[i].dir.clone() }
+}
+
+// ---- Selection ----------------------------------------------------------------------
+
+/// One `--filter` selector, as pnpm reads it.
+pub struct Selector {
+    pub exclude: bool = false
+    /// `pkg^...` / `...^pkg`: the matches themselves are left out.
+    pub exclude_self: bool = false
+    /// `pkg...`: with the packages it depends on.
+    pub deps: bool = false
+    /// `...pkg`: with the packages that depend on it.
+    pub dependents: bool = false
+    /// A name pattern (`*` matches anything).
+    pub name: str = ""
+    /// A folder (`./x`, `{x}`), relative to where the command runs; may be a glob.
+    pub dir: str = ""
+    /// `[ref]`: projects changed since a git ref.
+    pub diff: str = ""
+}
+
+/// Parses a pnpm filter selector: `!` excludes; `...` before or after takes dependents or
+/// dependencies along, `^` leaves the match itself out; then a name pattern, a `{folder}`
+/// and a `[git-ref]`. Selectors starting with `.` are folders (`.`, `./x`, `../x`).
+pub fn parse_selector(raw: str) -> Selector {
+    let sel = Selector {}
+    let s = raw.clone()
+    if s.starts_with("!") {
+        sel.exclude = true
+        s = tail(s, 1)
+    }
+    if s.ends_with("...") {
+        sel.deps = true
+        s = head(s, s.len() - 3)
+        if s.ends_with("^") {
+            sel.exclude_self = true
+            s = head(s, s.len() - 1)
+        }
+    }
+    if s.starts_with("...") {
+        sel.dependents = true
+        s = tail(s, 3)
+        if s.starts_with("^") {
+            sel.exclude_self = true
+            s = tail(s, 1)
+        }
+    }
+    // pnpm: ^([^.][^{}[\]]*)?(\{[^}]+\})?(\[[^\]]+\])?$
+    let ok = true
+    let i: u64 = 0
+    let name_end: u64 = 0
+    if s.len() > 0 && s.byte(0) != '.' {
+        while i < s.len() && s.byte(i) != '{' && s.byte(i) != '[' {
+            if s.byte(i) == '}' || s.byte(i) == ']' { ok = false }
+            i += 1
+        }
+        name_end = i
+    }
+    let dir = ""
+    let diff = ""
+    if ok && i < s.len() && s.byte(i) == '{' {
+        let close = s.find_from("}", i) ?? std.u64.MAX
+        if close == std.u64.MAX || close == i + 1 { ok = false } else {
+            let d: view str = s[i + 1..close]
+            dir = d.to_owned()
+            i = close + 1
+        }
+    }
+    if ok && i < s.len() && s.byte(i) == '[' {
+        let close = s.find_from("]", i) ?? std.u64.MAX
+        if close == std.u64.MAX || close == i + 1 { ok = false } else {
+            let d: view str = s[i + 1..close]
+            diff = d.to_owned()
+            i = close + 1
+        }
+    }
+    if ok && i != s.len() { ok = false }
+    if !ok {
+        if is_location(s) {
+            return Selector { exclude: sel.exclude, dir: s.clone() }
+        }
+        sel.name = s.clone()
+        return sel
+    }
+    sel.name = head(s, name_end)
+    sel.dir = dir
+    sel.diff = diff
+    sel
+}
+
+priv fn head(s: str, n: u64) -> str {
+    let v: view str = s[..n]
+    v.to_owned()
+}
+
+priv fn tail(s: str, n: u64) -> str {
+    let v: view str = s[n..]
+    v.to_owned()
+}
+
+priv fn is_location(s: str) -> bool {
+    if s.is_empty() || s.byte(0) != '.' { return false }
+    if s.len() == 1 || s.byte(1) == '/' { return true }
+    if s.byte(1) != '.' { return false }
+    s.len() == 2 || s.byte(2) == '/'
+}
+
+/// pnpm's name patterns: `*` matches any run of characters.
+pub fn name_matches(pattern: str, name: str) -> bool {
+    if !pattern.contains("*") { return pattern == name }
+    let parts: Vec<str> = []
+    for x in pattern.split("*") { parts.push(x.clone()) }
+    let first = parts[0].clone()
+    let last = parts[parts.len() - 1].clone()
+    if !name.starts_with(first) || !name.ends_with(last) || name.len() < first.len() + last.len() { return false }
+    let at = first.len()
+    for k in 1..parts.len() - 1 {
+        if parts[k].is_empty() { continue }
+        let rest: view str = name[at..]
+        let f = rest.to_owned().find(parts[k]) ?? std.u64.MAX
+        if f == std.u64.MAX { return false }
+        at = at + f + parts[k].len()
+    }
+    at <= name.len() - last.len()
+}
+
+/// Projects whose name matches `pattern`; an unscoped pattern that matches nothing tries
+/// `@*/pattern` and takes it when exactly one project matches (pnpm's rule).
+pub fn match_name(g: Graph, pattern: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.projects.len() {
+        if !g.projects[i].name.is_empty() && name_matches(pattern, g.projects[i].name) { out.push(i) }
+    }
+    if out.is_empty() && !pattern.starts_with("@") && !pattern.contains("/") {
+        let scoped = match_name(g, "@*/$pattern")
+        if scoped.len() == 1 { return scoped }
+    }
+    out
+}
+
+/// Projects in folder `dir` (absolute, may be a glob).
+priv fn match_dir(g: Graph, dir: str) -> Vec<u64> {
+    let want = clean_pattern(std.path.normalize(dir))
+    let globbed = want.contains("*") || want.contains("?")
+    let out: Vec<u64> = []
+    for i in 0..g.projects.len() {
+        let d = clean_pattern(abs_dir(g, i))
+        if (globbed && gush.packlist.glob(want, d)) || (!globbed && d == want) { out.push(i) }
+    }
+    out
+}
+
+/// Projects with files changed since git ref `since` (committed or not).
+priv fn changed(g: Graph, since: str) -> Vec<u64> needs { std.sys.Process } fails { WsError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", g.root.clone(), "diff", "--name-only", "--relative", since.clone(), "--"]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail WsError { message: "git diff against \"$since\" failed (is it a git ref?)" },
+        std.sys.IoError { .. } => fail WsError { message: "could not run git to find what changed since \"$since\"" },
+    }
+    let hit: Vec<u64> = []
+    for line in out.stdout.lines() {
+        let f = line.trim()
+        if f.is_empty() { continue }
+        // The deepest project folder holding the file.
+        let best: u64 = 0
+        let best_len: u64 = 0
+        for i in 1..g.projects.len() {
+            let d = g.projects[i].dir.clone()
+            if f.starts_with("$d/") && d.len() > best_len {
+                best = i
+                best_len = d.len()
+            }
+        }
+        if !hit.contains(best) { hit.push(best) }
+    }
+    let ordered: Vec<u64> = []
+    for i in 0..g.projects.len() { if hit.contains(i) { ordered.push(i) } }
+    ordered
+}
+
+/// pnpm's pickSubgraph: `ids` (unless `include_self` is off) and everything they reach
+/// through `edges`, in walk order.
+priv fn pick(edges: [Vec<u64>], ids: [u64], mut walked: Vec<u64>, mut seen: Set<u64>, include_self: bool) {
+    for id in ids {
+        if seen.contains(id) { continue }
+        if include_self {
+            seen.insert(id)
+            walked.push(id)
+        }
+        pick(edges, edges[id], mut walked, mut seen, true)
+    }
+}
+
+/// Each project's dependents, in project order.
+pub fn reversed(edges: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..edges.len() { out.push([]) }
+    for i in 0..edges.len() {
+        for d in edges[i] { out[d].push(i) }
+    }
+    out
+}
+
+/// The projects a list of pnpm selectors picks, in pnpm's order.
+pub fn filter(g: Graph, sels: [Selector], cwd: str) -> Vec<u64> needs { std.sys.Process } fails { WsError } {
+    let rev = reversed(g.deps)
+    let walked_deps: Vec<u64> = []
+    let seen_deps: Set<u64> = []
+    let walked_dependents: Vec<u64> = []
+    let seen_dependents: Set<u64> = []
+    let walked_both: Vec<u64> = []
+    let seen_both: Set<u64> = []
+    let cherry: Vec<u64> = []
+    for sel in sels {
+        let entry: Vec<u64> = []
+        let has_entry = false
+        if !sel.diff.is_empty() {
+            entry = changed(g, sel.diff)?
+            has_entry = true
+        }
+        if !sel.name.is_empty() {
+            let named = match_name(g, sel.name)
+            if has_entry { named.retain { i => entry.contains(i) } }
+            entry = named
+            has_entry = true
+        }
+        if !sel.dir.is_empty() {
+            let in_dir = match_dir(g, std.path.join(cwd, sel.dir))
+            if has_entry { in_dir.retain { i => entry.contains(i) } }
+            entry = in_dir
+            has_entry = true
+        }
+        if !has_entry { fail WsError { message: "unsupported filter selector" } }
+        if sel.deps { pick(g.deps, entry, mut walked_deps, mut seen_deps, !sel.exclude_self) }
+        if sel.dependents { pick(rev, entry, mut walked_dependents, mut seen_dependents, !sel.exclude_self) }
+        if sel.deps && sel.dependents {
+            let from = walked_dependents.clone()
+            pick(g.deps, from, mut walked_both, mut seen_both, false)
+        }
+        if !sel.deps && !sel.dependents { for e in entry { cherry.push(e) } }
+    }
+    let out: Vec<u64> = []
+    for list in [walked_deps, walked_dependents, walked_both, cherry] {
+        for i in list { if !out.contains(i) { out.push(i) } }
+    }
+    out
+}
+
+/// The projects `s` picks. Run and exec leave the root out unless asked
+/// (`--include-workspace-root`), as pnpm and npm do.
+pub fn select(g: Graph, s: Select, cwd: str, for_run: bool) -> Vec<u64> needs { std.sys.Process } fails { WsError } {
+    let out: Vec<u64> = []
+    if npm_style(s) {
+        if s.include_root { out.push(0) }
+        if s.all {
+            for i in 1..g.projects.len() { out.push(i) }
+        }
+        for w in s.workspaces {
+            let found = match_workspace_arg(g, w, cwd)
+            if found.is_empty() {
+                fail WsError { message: "no workspace matches --workspace=$w (use a package name or folder)" }
+            }
+            for i in found { if !out.contains(i) { out.push(i) } }
+        }
+        return out
+    }
+    let include: Vec<Selector> = []
+    let exclude: Vec<Selector> = []
+    for f in s.filters {
+        let sel = parse_selector(f)
+        if sel.exclude {
+            sel.exclude = false
+            exclude.push(sel)
+        } else {
+            include.push(sel)
+        }
+    }
+    let picked = if include.is_empty() {
+        let all: Vec<u64> = []
+        for i in 0..g.projects.len() { all.push(i) }
+        all
+    } else {
+        filter(g, include, cwd)?
+    }
+    let dropped = if exclude.is_empty() { [] } else { filter(g, exclude, cwd)? }
+    for i in picked {
+        if dropped.contains(i) { continue }
+        if i == 0 && for_run && !s.include_root && g.projects.len() > 1 { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// npm's `--workspace` argument: a package name, a workspace folder, or a folder holding
+/// workspaces (relative to where the command runs).
+pub fn match_workspace_arg(g: Graph, arg: str, cwd: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..g.projects.len() {
+        if g.projects[i].name == arg { out.push(i) }
+    }
+    if !out.is_empty() { return out }
+    let want = clean_pattern(std.path.normalize(std.path.join(cwd, arg)))
+    for i in 1..g.projects.len() {
+        let d = clean_pattern(abs_dir(g, i))
+        if d == want || d.starts_with("$want/") { out.push(i) }
+    }
+    out
+}
+
+/// pnpm's graph sequencer: groups of projects, each depending only on earlier groups, in
+/// the order of `ids` within a group. A cycle goes in as one group.
+pub fn chunks(g: Graph, ids: [u64]) -> Vec<Vec<u64>> {
+    let left: Vec<u64> = ids.to_vec()
+    let out: Vec<Vec<u64>> = []
+    while !left.is_empty() {
+        let chunk: Vec<u64> = []
+        for i in left {
+            let ready = true
+            for d in g.deps[i] {
+                if d != i && left.contains(d) { ready = false }
+            }
+            if ready { chunk.push(i) }
+        }
+        if chunk.is_empty() {
+            // A cycle: everything still waiting, in one go.
+            chunk = left.clone()
+        }
+        left.retain { i => !chunk.contains(i) }
+        out.push(chunk)
+    }
+    out
+}
+
+/// Every project `ids` depend on through dependencies, optionalDependencies and
+/// peerDependencies, transitively (not `ids` themselves unless reached).
+pub fn prod_closure(g: Graph, ids: [u64]) -> Vec<u64> {
+    let walked: Vec<u64> = []
+    let seen: Set<u64> = []
+    pick(g.prod, ids, mut walked, mut seen, false)
+    walked
+}
+
+// ---- Running scripts and commands across projects ----------------------------------
+
+/// What `gush run` / `gush exec` runs in each selected project.
+pub struct RunSpec {
+    /// The script (run); empty with no `exec` lists each project's scripts.
+    pub script: str = ""
+    pub exec: bool = false
+    /// The command (exec).
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub if_present: bool = false
+    pub silent: bool = false
+}
+
+/// Runs each step `$2`-and-`$3`, ... of one project with its output prefixed by `$1`,
+/// printing `<prefix> <event>$ <cmd>` before each and `Done`/`Failed` at the end, and exits
+/// with the first failing status. stderr is merged into stdout, line by line.
+const WRAPPER: str = r#"p="$1"; main="$2"; shift 2
+exec 4>&1
+while [ $# -gt 1 ]; do
+  ev="$1"; cmd="$2"; shift 2
+  printf '%s %s$ %s\n' "$p" "$ev" "$cmd"
+  st=$( { { npm_lifecycle_event="$ev" npm_lifecycle_script="$cmd" /bin/sh -c "$cmd" </dev/null 2>&1; echo $? >&3; } | awk -v p="$p $ev: " '{ print p $0; fflush() }' >&4; } 3>&1 )
+  if [ "$st" != 0 ]; then printf '%s %s: Failed\n' "$p" "$main"; exit "${st:-1}"; fi
+done
+printf '%s %s: Done\n' "$p" "$main"
+"#
+
+/// `gush run <script>` / `gush exec <cmd>` in the projects `s` picks. npm's way (`-w`,
+/// `--workspaces`): one after another with the usual banner, carrying on past failures.
+/// pnpm's way (`-r`, `--filter`): dependencies first, up to `concurrency` at once, output
+/// prefixed with each project's folder, stopping at the first failure unless `no_bail`.
+pub fn run(start: str, s: Select, spec: RunSpec) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { WsError } {
+    let g = load(start)?
+    let cwd = std.sys.Fs.resolve(start) ?? start.clone()
+    let ids = select(g, s, cwd, true)?
+    if ids.is_empty() {
+        std.sys.Stdio.eprintln("No projects matched the filters in \"${g.root}\"")
+        return 0
+    }
+    if !spec.exec && spec.script.is_empty() {
+        let out = ""
+        for i in ids { out.push(gush.run.list(as_run_project(g, i))) }
+        let _ = try std.sys.Stdio.write_out(out)
+        return 0
+    }
+    if npm_style(s) { return run_each(g, ids, spec) }
+    let todo: Vec<u64> = []
+    for i in ids {
+        if spec.exec || gush.run.has_script(g.projects[i].manifest, spec.script) { todo.push(i) }
+    }
+    if todo.is_empty() {
+        if !spec.if_present { std.sys.Stdio.eprintln("None of the selected packages has a \"${spec.script}\" script") }
+        return 0
+    }
+    if todo.len() == 1 && !s.parallel { return run_each(g, todo, spec) }
+    // pnpm orders the whole selection, then skips the projects without the script.
+    let groups: Vec<Vec<u64>> = []
+    if s.parallel {
+        groups.push(todo.clone())
+    } else {
+        for c in chunks(g, ids) {
+            let part = c.clone()
+            part.retain { i => todo.contains(i) }
+            if !part.is_empty() { groups.push(part) }
+        }
+    }
+    let width = if s.parallel { todo.len() } else if s.concurrency > 0 { s.concurrency } else { 4 }
+    let failed: Vec<(u64, u8)> = []
+    let passed: u64 = 0
+    let bail = !s.no_bail
+    for group in groups {
+        let cmds: Vec<std.sys.Command> = []
+        for i in group { cmds.push(command_for(g, i, spec, cwd)) }
+        let outs: Vec<std.sys.Output> = []
+        let progress = std.sys.BatchProgress { total: 0, completed: 0, failed: 0, last_index: 0, stopped_early: false, order: [] }
+        let problem = std.sys.run_batch_each(cmds, width, mut outs, mut progress) { _p, out =>
+            let ok = out.status is std.sys.Exit.Code { code: 0 }
+            ok || !bail
+        }
+        if problem is .Some(e) { fail WsError { message: "could not start a script in ${e.path}" } }
+        for k in 0..group.len() {
+            if k >= outs.len() { break }
+            match outs[k].status {
+                .Code { code } => if code == 0 { passed += 1 } else { failed.push((group[k], code)) }
+                .Signal { number } => failed.push((group[k], 128 + number))
+                .Unknown => {}
+            }
+        }
+        if bail && !failed.is_empty() { break }
+    }
+    if failed.is_empty() { return 0 }
+    let what = if spec.exec { "exec ${spec.command}" } else { spec.script.clone() }
+    if bail {
+        let f = failed[0]
+        std.sys.Stdio.eprintln("gush: ${display(g, f.0)} $what failed (exit status ${f.1})")
+        return f.1
+    }
+    let lines = "\nSummary: ${failed.len()} failed, $passed passed\n"
+    for f in failed { lines.push("  ${display(g, f.0)} $what: exit status ${f.1}\n") }
+    std.sys.Stdio.eprintln(lines)
+    1
+}
+
+/// `name@version`, or the folder for a project with no name.
+priv fn display(g: Graph, i: u64) -> str {
+    let p = g.projects[i]
+    if p.name.is_empty() { return label(g, i) }
+    if p.version.is_empty() { p.name.clone() } else { "${p.name}@${p.version}" }
+}
+
+priv fn as_run_project(g: Graph, i: u64) -> gush.run.Project {
+    let p = g.projects[i]
+    gush.run.Project { dir: abs_dir(g, i), manifest: p.manifest.clone(), name: p.name.clone(), version: p.version.clone() }
+}
+
+/// npm's way: each project in turn, attached to the terminal; the exit status is the last
+/// failure's.
+priv fn run_each(g: Graph, ids: [u64], spec: RunSpec) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let status: u8 = 0
+    for i in ids {
+        let code = try {
+            if spec.exec {
+                let none: Vec<str> = []
+                let dir = abs_dir(g, i)
+                gush.run.run_bin(dir, none, dir, spec.command, spec.args)?
+            } else {
+                gush.run.run_script(as_run_project(g, i), spec.script, spec.args, spec.if_present, spec.silent)?
+            }
+        } catch {
+            gush.run.RunError { message, code } => {
+                std.sys.Stdio.eprintln("gush: $message")
+                code
+            }
+        }
+        if code != 0 {
+            let what = if spec.exec { spec.command.clone() } else { spec.script.clone() }
+            std.sys.Stdio.eprintln("gush: ${display(g, i)} $what: exit status $code")
+            status = code
+        }
+    }
+    status
+}
+
+/// The command that runs `spec` in project `i` with prefixed output (see WRAPPER).
+priv fn command_for(g: Graph, i: u64, spec: RunSpec, cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    let p = g.projects[i]
+    let dir = abs_dir(g, i)
+    let main = if spec.exec { "exec" } else { spec.script.clone() }
+    let words: Vec<str> = [
+        "PATH=${gush.run.script_path(dir, [])}",
+        "npm_package_name=${p.name}",
+        "npm_package_version=${p.version}",
+        "npm_package_json=${std.path.join(dir, "package.json")}",
+        "npm_command=${if spec.exec { "exec" } else { "run-script" }}",
+        "npm_config_user_agent=gush/${gush.VERSION}",
+        "INIT_CWD=$cwd",
+        "/bin/sh", "-c", WRAPPER, "gush", label(g, i), main.clone(),
+    ]
+    if spec.exec {
+        let line = gush.run.sh_quote(spec.command)
+        for a in spec.args { line.push(" ${gush.run.sh_quote(a)}") }
+        words.push("exec")
+        words.push(line)
+    } else {
+        let all = gush.run.scripts(p.manifest)
+        let pre = script_of(all, "pre${spec.script}")
+        if !pre.is_empty() {
+            words.push("pre${spec.script}")
+            words.push(pre)
+        }
+        words.push(spec.script.clone())
+        words.push(gush.run.with_args(script_of(all, spec.script), spec.args))
+        let post = script_of(all, "post${spec.script}")
+        if !post.is_empty() {
+            words.push("post${spec.script}")
+            words.push(post)
+        }
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = words
+    cmd.cwd = dir
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd
+}
+
+priv fn script_of(all: [(str, str)], name: str) -> str {
+    for s in all { if s.0 == name { return s.1.clone() } }
+    ""
+}
+
+// ---- Partial installs ---------------------------------------------------------------
+
+/// The lockfile entries (by path) a partial install needs: everything the `focus` projects
+/// (folders relative to the project, "" for the root) reach through their dependencies,
+/// the workspace packages they link to, and what those need in production. `entries` are
+/// laid out as on disk (npm, Bun or pnpm style); each entry's `deps` are followed the way
+/// Node resolves them.
+pub fn focus_keep(entries: [gush.lock.Entry], dir: str, focus: [str], omit_dev: bool, omit_optional: bool) -> Set<str> needs { std.sys.Fs } {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { by_path.insert(entries[i].path.clone(), i) }
+    let keep: Set<str> = []
+    let queue: Vec<str> = []
+    let importers: Vec<(str, bool)> = []
+    let seen_imp: Set<str> = []
+    for f in focus {
+        if seen_imp.insert(f.clone()) { importers.push((f.clone(), true)) }
+    }
+    let ii: u64 = 0
+    let qi: u64 = 0
+    while ii < importers.len() || qi < queue.len() {
+        if ii < importers.len() {
+            let folder = importers[ii].0.clone()
+            let full = importers[ii].1
+            ii += 1
+            let base = if folder.is_empty() { dir.clone() } else { std.path.join(dir, folder) }
+            let pj = std.sys.Fs.read(std.path.join(base, "package.json")) ?? []
+            for n in dep_names(pj, full && !omit_dev, !omit_optional) {
+                let p = resolve_in(folder, n, by_path)
+                if !p.is_empty() && keep.insert(p.clone()) { queue.push(p) }
+            }
+            continue
+        }
+        let p = queue[qi].clone()
+        qi += 1
+        let .Some(i) = by_path.lookup(p) else { continue }
+        if entries[i].link {
+            let t = rel_join("", entries[i].resolved)
+            if by_path.contains(t) {
+                if keep.insert(t.clone()) { queue.push(t) }
+            } else if seen_imp.insert(t.clone()) {
+                importers.push((t, false))
+            }
+            continue
+        }
+        for d in entries[i].deps {
+            let t = resolve_in(p, d, by_path)
+            if !t.is_empty() && keep.insert(t.clone()) { queue.push(t) }
+        }
+    }
+    // Top-level links to the chosen workspace packages, and pnpm's hoisted links
+    // (node_modules/.pnpm/node_modules/<name>) to what stays.
+    for e in entries {
+        if !e.link || keep.contains(e.path) { continue }
+        let hoisted = e.path.starts_with("node_modules/.pnpm/node_modules/")
+        if !hoisted && !(e.path.starts_with("node_modules/") && !e.path.contains("/node_modules/")) { continue }
+        let t = rel_join("", e.resolved)
+        if (hoisted && keep.contains(t)) || seen_imp.contains(t) { keep.insert(e.path.clone()) }
+    }
+    keep
+}
+
+/// The dependency names of a package.json (devDependencies and optionalDependencies on
+/// request).
+priv fn dep_names(manifest: [u8], dev: bool, optional: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        for g in ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"] {
+            if g == "devDependencies" && !dev { continue }
+            if g == "optionalDependencies" && !optional { continue }
+            if c.opt_field(g)? is .Some(obj) {
+                if obj.kind()? == std.json.Kind.Object {
+                    let names: Vec<str> = []
+                    gush.lock.read_keys(obj, mut names)?
+                    for n in names { if !out.contains(n) { out.push(n.clone()) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where Node finds `name` from inside `base` (a project folder or an entry path) among
+/// `present` paths; empty when nowhere.
+pub fn resolve_in(base: str, name: str, present: Map<str, u64>) -> str {
+    let b = base.clone()
+    loop {
+        let candidate = if b.is_empty() { "node_modules/$name" } else { "$b/node_modules/$name" }
+        if present.contains(candidate) { return candidate }
+        if b.is_empty() { return "" }
+        let at = std.text.rfind(b, "/node_modules/") ?? std.u64.MAX
+        if at == std.u64.MAX {
+            b = ""
+        } else {
+            b = head(b, at)
+        }
+    }
+}
+
+/// Writes `changes` into the package.json of each workspace folder in `folders`.
+pub fn edit_workspaces(dir: str, folders: [str], changes: [gush.project.Change]) needs { std.sys.Fs } fails { gush.install.InstallError, std.sys.IoError } {
+    for f in folders {
+        let path = std.path.join(if f.is_empty() { dir.clone() } else { std.path.join(dir, f) }, "package.json")
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            std.Malformed { .. } => fail gush.install.InstallError { message: "$path is not UTF-8 text" },
+        }
+        let edited = gush.project.edit(text, changes) catch {
+            gush.project.ProjectError { message } => fail gush.install.InstallError { message: "$f: $message" }
+        }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(edited))?
+    }
+}
+
+// ---- Deploy -------------------------------------------------------------------------
+
+priv fn ierr(message: str) -> gush.install.InstallError {
+    gush.install.InstallError { message: message.clone() }
+}
+
+/// `gush deploy`: a standalone copy of the workspace package in folder `ws_dir` at
+/// `target`, like `pnpm deploy`: its packed files (as `npm pack` picks them), its production
+/// dependencies installed at the versions the project's lockfile has, and the workspace
+/// packages it depends on copied into its node_modules.
+pub fn deploy(o: gush.install.Options, ws_dir: str, target: str) -> gush.install.Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
+    let g = load(o.dir) catch {
+        WsError { message, .. } => fail ierr(message)
+    }
+    let idx = std.u64.MAX
+    for i in 0..g.projects.len() { if g.projects[i].dir == ws_dir { idx = i } }
+    if idx == std.u64.MAX || idx == 0 { fail ierr("deploy needs a workspace package, not the workspace root") }
+    let here = std.sys.Fs.resolve(".") ?? "."
+    let dest = std.path.normalize(if target.starts_with("/") { target.clone() } else { std.path.join(here, target) })
+    if std.sys.Fs.exists(dest)? {
+        if !std.sys.Fs.list(dest)?.is_empty() { fail ierr("$dest is not empty") }
+    }
+    let p = g.projects[idx].clone()
+    if p.name.is_empty() { fail ierr("${p.dir}/package.json has no name") }
+
+    // 1. What goes in: the package and, injected, the workspace packages it needs.
+    let inj = prod_closure(g, [idx])
+    inj.retain { i => i != idx && i != 0 }
+    let inj_names: Vec<str> = []
+    for i in inj { inj_names.push(g.projects[i].name.clone()) }
+    let files = packed(g, idx)?
+    let cats = catalogs_of(g)
+
+    // 2. Their registry dependencies, the deployed package's spec first.
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let by_dir: Map<str, u64> = Map.new()
+    for i in 0..g.projects.len() {
+        by_dir.insert(g.projects[i].dir.clone(), i)
+        let list = by_name.lookup(g.projects[i].name) ?? []
+        list.push(i)
+        by_name.insert(g.projects[i].name.clone(), list)
+    }
+    let seen: Set<str> = []
+    let deps: Vec<(str, str)> = []
+    let opt: Vec<(str, str)> = []
+    let peers: Vec<(str, str)> = []
+    let order: Vec<u64> = [idx]
+    for i in inj { order.push(i) }
+    let warnings: Vec<str> = []
+    // The project's lockfile: each dependency at the version that project got.
+    let old = project_entries(g.root)?
+    let old_paths: Map<str, u64> = Map.new()
+    for k in 0..old.len() { old_paths.insert(old[k].path.clone(), k) }
+    for i in order {
+        for gname in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let pairs: Vec<(str, str)> = []
+            let _r: Option<()> = try gush.lock.read_spec_pairs(std.json.Cursor.new(g.projects[i].manifest), gname, mut pairs)
+            for d in pairs {
+                if seen.contains(d.0) || inj_names.contains(d.0) || d.0 == p.name { continue }
+                if target_of(g, i, d.0, d.1, by_name, by_dir, g.pnpm) != std.u64.MAX { continue }
+                let spec = gush.project.expand_catalog(d.0, d.1, cats) catch {
+                    gush.project.ProjectError { message } => fail ierr(message)
+                }
+                if spec.starts_with("workspace:") || spec.starts_with("link:") || spec.starts_with("file:") {
+                    warnings.push("${g.projects[i].name}: left out ${d.0} ($spec): not a registry dependency")
+                    continue
+                }
+                seen.insert(d.0.clone())
+                let locked = locked_at(old, old_paths, g.projects[i].dir, d.0)
+                if !locked.is_empty() { spec = locked }
+                if gname == "dependencies" { deps.push((d.0.clone(), spec)) } else if gname == "optionalDependencies" { opt.push((d.0.clone(), spec)) } else { peers.push((d.0.clone(), spec)) }
+            }
+        }
+    }
+
+    // 3. Resolve against the project's lockfile, so the versions are the project's.
+    std.sys.Fs.make_dir_all(dest)?
+    let rc_src = std.path.join(g.root, ".npmrc")
+    let rc_dst = std.path.join(dest, ".npmrc")
+    let rc_copied = false
+    if std.sys.Fs.exists(rc_src)? && !std.sys.Fs.exists(rc_dst)? {
+        std.sys.Fs.write_atomic(rc_dst, std.sys.Fs.read(rc_src)?)?
+        rc_copied = true
+    }
+    let root = gush.resolve.Node { path: "", name: p.name.clone(), pkg_name: p.name.clone(), version: p.version.clone(), deps, optional_deps: opt, peer_deps: peers, source: true }
+    let tree = gush.resolve.resolve(gush.resolve.Input { dir: dest.clone(), root, old }) catch {
+        gush.resolve.ResolveError { message } => fail ierr(message)
+    }
+    // 4. Install from that tree (a temporary package.json and lockfile describe it).
+    gush.unpack.write_files(files, dest)?
+    let final_pj = std.sys.Fs.read(std.path.join(dest, "package.json"))?
+    let temp = "{\"name\":${gush.lockwrite.q(p.name)},\"version\":${gush.lockwrite.q(p.version)}"
+    let top = tree.nodes[0].clone()
+    let groups: Vec<(str, Vec<(str, str)>)> = [("dependencies", top.deps.clone()), ("optionalDependencies", top.optional_deps.clone()), ("peerDependencies", top.peer_deps.clone())]
+    for grp in groups {
+        if grp.1.is_empty() { continue }
+        temp.push(",${gush.lockwrite.q(grp.0)}:{")
+        for k in 0..grp.1.len() {
+            if k > 0 { temp.push(",") }
+            temp.push("${gush.lockwrite.q(grp.1[k].0)}:${gush.lockwrite.q(grp.1[k].1)}")
+        }
+        temp.push("}")
+    }
+    temp.push("}\n")
+    std.sys.Fs.write_atomic(std.path.join(dest, "package.json"), std.bytes.of_str(temp))?
+    let lock_path = std.path.join(dest, "package-lock.json")
+    std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(gush.lockwrite.render(tree)))?
+    let sum = gush.install.run(gush.install.Options { dir: dest.clone(), omit_dev: true, omit_optional: o.omit_optional, ignore_scripts: o.ignore_scripts, jobs: o.jobs, progress: o.progress })?
+    for w in tree.warnings { sum.warnings.push(w.clone()) }
+    for w in warnings { sum.warnings.push(w.clone()) }
+
+    // 5. The workspace packages it uses, copied in with their commands.
+    let modules = std.path.join(dest, "node_modules")
+    for i in inj {
+        let to = std.path.join(modules, g.projects[i].name)
+        if std.sys.Fs.exists(to) ?? false { std.sys.Fs.remove_tree(to)? }
+        let link_left = try std.sys.Fs.remove(to)
+        let _ = link_left
+        gush.unpack.write_files(packed(g, i)?, to)?
+        let bins: Vec<(str, str)> = []
+        let _b: Option<()> = try {
+            let c = std.json.Cursor.new(g.projects[i].manifest)
+            if c.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, g.projects[i].name, mut bins)? }
+        }
+        for b in bins {
+            if b.0.contains("/") { continue }
+            let bin_dir = std.path.join(modules, ".bin")
+            std.sys.Fs.make_dir_all(bin_dir)?
+            let file = std.path.join(to, gush.install.clean_rel(b.1))
+            let link = std.path.join(bin_dir, b.0)
+            if !(std.sys.Fs.exists(link) ?? false) && (std.sys.Fs.exists(file) ?? false) {
+                std.sys.Fs.symlink(std.path.relative(bin_dir, file), link)?
+                gush.store.make_executable(file)
+            }
+        }
+        sum.total += 1
+    }
+
+    // 6. The package's own package.json back; the lockfile was only for the install.
+    std.sys.Fs.write_atomic(std.path.join(dest, "package.json"), final_pj)?
+    std.sys.Fs.remove(lock_path)?
+    if rc_copied { std.sys.Fs.remove(rc_dst)? }
+    sum
+}
+
+/// A project's files as `npm pack` picks them, with `workspace:` and `catalog:` specs in
+/// its package.json turned into versions (as `pnpm pack` writes them).
+priv fn packed(g: Graph, i: u64) -> Vec<gush.unpack.File> needs { std.sys.Fs } fails { gush.install.InstallError, std.sys.IoError } {
+    let all = gush.sources.read_dir_files(abs_dir(g, i))?
+    let files = gush.packlist.select(move all)
+    let cats = catalogs_of(g)
+    for f in mut files {
+        if f.path != "package.json" { continue }
+        let text = std.text.from_utf8_slice(f.data) ?? ""
+        let changes: Vec<gush.project.Change> = []
+        for grp in ["dependencies", "optionalDependencies", "devDependencies"] {
+            let pairs: Vec<(str, str)> = []
+            let _r: Option<()> = try gush.lock.read_spec_pairs(std.json.Cursor.new(f.data), grp, mut pairs)
+            for d in pairs {
+                let spec = publish_spec(g, d.0, d.1, cats)
+                if spec != d.1 { changes.push(gush.project.Change { group: grp.clone(), name: d.0.clone(), spec }) }
+            }
+        }
+        if changes.is_empty() { continue }
+        let edited = gush.project.edit(text, changes) catch {
+            gush.project.ProjectError { message } => fail ierr("${g.projects[i].dir}: $message")
+        }
+        f.data = std.bytes.of_str(edited)
+    }
+    files
+}
+
+/// The spec a dependency is published with: `workspace:*` -> the version, `workspace:^`
+/// -> `^version`, `workspace:<range>` -> the range, `catalog:` -> the catalog's spec.
+pub fn publish_spec(g: Graph, name: str, spec: str, cats: gush.project.Catalogs) -> str {
+    if spec.starts_with("catalog:") {
+        let expanded: Option<str> = try gush.project.expand_catalog(name, spec, cats)
+        return expanded ?? spec.clone()
+    }
+    if !spec.starts_with("workspace:") { return spec.clone() }
+    let rest = tail(spec, 10)
+    let version = ""
+    for p in g.projects { if p.name == name { version = p.version.clone() } }
+    if version.is_empty() { return spec.clone() }
+    if rest == "*" || rest.is_empty() { return version }
+    if rest == "^" || rest == "~" { return "$rest$version" }
+    rest
+}
+
+/// Catalogs: pnpm's (pnpm-workspace.yaml `catalog` / `catalogs`) and Bun's (package.json).
+pub fn catalogs_of(g: Graph) -> gush.project.Catalogs needs { std.sys.Fs } {
+    let c = gush.project.catalogs(g.projects[0].manifest)
+    let text = std.sys.Fs.read(std.path.join(g.root, "pnpm-workspace.yaml")) ?? []
+    if text.is_empty() { return c }
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        if doc.root_id() is .Some(root) {
+            if doc.get(root, "catalog") is .Some(def) { yaml_catalog(doc, def, "", mut c) }
+            if doc.get(root, "catalogs") is .Some(named) {
+                if doc.kind(named) == yaml.NodeKind.Map {
+                    let k = doc.first_child(named)
+                    while k is .Some(key) {
+                        let .Some(val) = doc.next_child(named, key) else { break }
+                        yaml_catalog(doc, val, doc.as_str(key) ?? "", mut c)
+                        k = doc.next_child(named, val)
+                    }
+                }
+            }
+        }
+    }
+    c
+}
+
+priv fn yaml_catalog(doc: yaml.Doc, id: yaml.NodeId, name: str, mut c: gush.project.Catalogs) {
+    if doc.kind(id) != yaml.NodeKind.Map { return }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        c.entries.push((name.clone(), doc.as_str(key) ?? "", doc.as_str(val) ?? ""))
+        k = doc.next_child(id, val)
+    }
+}
+
+/// The project's locked packages (package-lock.json, pnpm-lock.yaml or bun.lock), each with
+/// its dependencies pinned to the versions the lockfile resolved them to.
+pub fn project_entries(root: str) -> Vec<gush.lock.Entry> needs { std.sys.Fs, std.sys.Env } fails { gush.install.InstallError } {
+    let regs = gush.registry.load_registries(root)
+    let entries: Vec<gush.lock.Entry> = []
+    if std.sys.Fs.exists(std.path.join(root, "package-lock.json")) ?? false {
+        let lock = gush.lock.parse(std.sys.Fs.read(std.path.join(root, "package-lock.json")) ?? []) catch {
+            _ => fail ierr("can't read package-lock.json")
+        }
+        entries = lock.entries
+    } else if std.sys.Fs.exists(std.path.join(root, "pnpm-lock.yaml")) ?? false {
+        let machine = gush.pnpmlock.Machine { os: gush.install.node_platform(), cpu: gush.install.node_arch(), libc: gush.install.node_libc() }
+        let pl = gush.pnpmlock.parse(std.sys.Fs.read(std.path.join(root, "pnpm-lock.yaml")) ?? [], root, regs, gush.pnpmlock.read_settings(root), machine) catch {
+            gush.pnpmlock.PnpmLockError { message } => fail ierr(message)
+        }
+        entries = pl.lock.entries
+    } else if std.sys.Fs.exists(std.path.join(root, "bun.lock")) ?? false {
+        let b = gush.bunlock.parse(std.sys.Fs.read(std.path.join(root, "bun.lock")) ?? [], regs) catch {
+            gush.bunlock.BunLockError { message } => fail ierr(message)
+        }
+        entries = b.lock.entries
+    } else {
+        fail ierr("deploy needs the project's package-lock.json, pnpm-lock.yaml or bun.lock")
+    }
+    pin_deps(mut entries)
+    entries
+}
+
+/// The version (`npm:real@version` for an alias) `name` resolves to from project folder
+/// `folder` in the locked layout, or empty.
+priv fn locked_at(entries: [gush.lock.Entry], by_path: Map<str, u64>, folder: str, name: str) -> str {
+    let at = final_entry(entries, by_path, resolve_in(folder, name, by_path))
+    if at.is_empty() { return "" }
+    let j = by_path.lookup(at) ?? 0
+    if entries[j].link || entries[j].version.is_empty() || entries[j].resolved.is_empty() { return "" }
+    if entries[j].name == name { entries[j].version.clone() } else { "npm:${entries[j].name}@${entries[j].version}" }
+}
+
+/// Follows links from entry path `at` to the package they point at (empty if none).
+priv fn final_entry(entries: [gush.lock.Entry], by_path: Map<str, u64>, start: str) -> str {
+    let at = start.clone()
+    let hops: u64 = 0
+    while !at.is_empty() && hops < 8 {
+        let j = by_path.lookup(at) ?? 0
+        if !entries[j].link { return at }
+        let t = rel_join("", entries[j].resolved)
+        at = if by_path.contains(t) { t } else { "" }
+        hops += 1
+    }
+    if hops >= 8 { "" } else { at }
+}
+
+/// Gives entries that only name their dependencies (pnpm, Bun) exact versions for them, by
+/// following the layout as Node would.
+pub fn pin_deps(mut entries: Vec<gush.lock.Entry>) {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { by_path.insert(entries[i].path.clone(), i) }
+    for i in 0..entries.len() {
+        if entries[i].resolved.is_empty() && !entries[i].link && !entries[i].version.is_empty() {
+            entries[i].resolved = gush.install.registry_url(entries[i].name, entries[i].version)
+        }
+        if entries[i].link || entries[i].deps.is_empty() || !entries[i].dependencies.is_empty() || !entries[i].optional_dependencies.is_empty() { continue }
+        let pinned: Vec<(str, str)> = []
+        for d in entries[i].deps {
+            let at = final_entry(entries, by_path, resolve_in(entries[i].path, d, by_path))
+            if at.is_empty() { continue }
+            let j = by_path.lookup(at) ?? 0
+            if entries[j].link || entries[j].version.is_empty() { continue }
+            let spec = if entries[j].name == d { entries[j].version.clone() } else { "npm:${entries[j].name}@${entries[j].version}" }
+            pinned.push((d.clone(), spec))
+        }
+        entries[i].dependencies = pinned
+    }
+}
+
+// ---- Tests --------------------------------------------------------------------------
+
+priv fn test_graph() -> Graph {
+    let g = Graph { root: "/w", pnpm: true }
+    g.projects.push(read_project(std.bytes.of_str(r#"{ "private": true }"#), ""))
+    g.projects.push(read_project(std.bytes.of_str(r#"{ "name": "app", "dependencies": { "@x/ui": "workspace:*", "lodash": "^4" }, "devDependencies": { "tools": "workspace:^" } }"#), "apps/app"))
+    g.projects.push(read_project(std.bytes.of_str(r#"{ "name": "@x/core", "version": "1.0.0" }"#), "packages/core"))
+    g.projects.push(read_project(std.bytes.of_str(r#"{ "name": "@x/ui", "version": "1.0.0", "dependencies": { "@x/core": "workspace:*" }, "peerDependencies": { "react": "^18" } }"#), "packages/ui"))
+    g.projects.push(read_project(std.bytes.of_str(r#"{ "name": "tools", "version": "0.1.0", "dependencies": { "@x/core": "^1.0.0" } }"#), "tools"))
+    link(mut g, true)
+    g
+}
+
+priv fn names(g: Graph, ids: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in ids { out.push(if g.projects[i].name.is_empty() { "." } else { g.projects[i].name.clone() }) }
+    out
+}
+
+test "parses filter selectors like pnpm" {
+    let a = parse_selector("foo...")
+    assert a.deps && !a.dependents && !a.exclude_self && a.name == "foo"
+    let b = parse_selector("...^@x/core")
+    assert b.dependents && b.exclude_self && b.name == "@x/core"
+    let c = parse_selector("!{packages/**}[origin/main]")
+    assert c.exclude && c.dir == "packages/**" && c.diff == "origin/main" && c.name.is_empty()
+    let d = parse_selector("./packages/ui...")
+    assert d.dir == "./packages/ui..." || (d.dir == "./packages/ui" && !d.deps)
+    let e = parse_selector("@babel/*{components}")
+    assert e.name == "@babel/*" && e.dir == "components"
+    let f = parse_selector(".")
+    assert f.dir == "." && f.name.is_empty()
+    let h = parse_selector("pkg^...")
+    assert h.deps && h.exclude_self && h.name == "pkg"
+    let k = parse_selector("...pkg...")
+    assert k.deps && k.dependents && k.name == "pkg"
+}
+
+test "matches names with globs and the scope fallback" {
+    assert name_matches("@x/*", "@x/core")
+    assert !name_matches("@x/*", "@y/core")
+    assert name_matches("*", "anything")
+    assert name_matches("*-core", "compiler-core")
+    let g = test_graph()
+    assert names(g, match_name(g, "core")) == ["@x/core"]
+    assert match_name(g, "nothing").is_empty()
+}
+
+test "links workspaces by workspace: specs only for pnpm" {
+    let g = test_graph()
+    // app -> tools (dev, first in pnpm's merge order), ui
+    assert names(g, g.deps[1]) == ["tools", "@x/ui"]
+    assert names(g, g.prod[1]) == ["@x/ui"]
+    // tools uses a plain range: pnpm doesn't link it, npm does.
+    assert g.deps[4].is_empty()
+    let n = g.clone()
+    n.pnpm = false
+    link(mut n, false)
+    assert names(n, n.deps[4]) == ["@x/core"]
+}
+
+test "orders projects dependencies first" {
+    let g = test_graph()
+    let all: Vec<u64> = [1, 2, 3, 4]
+    let c = chunks(g, all)
+    assert c.len() == 3
+    assert names(g, c[0]) == ["@x/core", "tools"]
+    assert names(g, c[1]) == ["@x/ui"]
+    assert names(g, c[2]) == ["app"]
+}
+
+test "picks dependencies and dependents" {
+    provide { std.sys.Process.Test } {
+        let g = test_graph()
+        let s = Select { filters: ["app..."] }
+        assert names(g, select(g, s, "/w", true)?) == ["app", "tools", "@x/ui", "@x/core"]
+        let t = Select { filters: ["...@x/core"] }
+        assert names(g, select(g, t, "/w", true)?) == ["@x/core", "@x/ui", "app"]
+        let u = Select { filters: ["app^..."] }
+        assert names(g, select(g, u, "/w", true)?) == ["tools", "@x/ui", "@x/core"]
+        let v = Select { filters: ["!@x/*"] }
+        assert names(g, select(g, v, "/w", true)?) == ["app", "tools"]
+        let w = Select { filters: ["{packages/*}"] }
+        assert names(g, select(g, w, "/w", true)?) == ["@x/core", "@x/ui"]
+        let x = Select { filters: ["./apps/app"] }
+        assert names(g, select(g, x, "/w", true)?) == ["app"]
+        let r = Select { recursive: true }
+        assert names(g, select(g, r, "/w", true)?) == ["app", "@x/core", "@x/ui", "tools"]
+        let r2 = Select { recursive: true, include_root: true }
+        assert names(g, select(g, r2, "/w", true)?).len() == 5
+    }
+}
+
+test "npm workspace arguments" {
+    provide { std.sys.Process.Test } {
+        let g = test_graph()
+        let s = Select { workspaces: ["tools", "packages"] }
+        assert names(g, select(g, s, "/w", true)?) == ["tools", "@x/core", "@x/ui"]
+        let bad = try select(g, Select { workspaces: ["nope"] }, "/w", true)
+        assert bad is .Err(_)
+        assert names(g, prod_closure(g, [1])) == ["@x/ui", "@x/core"]
+    }
+}
