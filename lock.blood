@@ -49,6 +49,13 @@ pub struct Lock {
     pub entries: Vec<Entry> = []
     /// Yarn 1: command links as Yarn makes them, (bin folder, command, target file).
     pub bin_links: Vec<(str, str, str)> = []
+    /// Where Gush remembers what it installed, relative to the project ("" for
+    /// node_modules/.gush-state); Yarn PnP projects have no node_modules.
+    pub state_file: str = ""
+    /// NODE_OPTIONS for install scripts (Yarn PnP: load .pnp.cjs).
+    pub node_options: str = ""
+    /// Text files to write once packages are in place: (path relative to the project, text).
+    pub after_files: Vec<(str, str)> = []
 }
 
 /// Why a lockfile could not be used.

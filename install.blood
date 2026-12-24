@@ -242,7 +242,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 
     // 2. Compare with what the last install left behind.
     let modules = std.path.join(o.dir, "node_modules")
-    let state_path = std.path.join(modules, STATE_FILE)
+    let state_path = if lock.state_file.is_empty() { std.path.join(modules, STATE_FILE) } else { std.path.join(o.dir, lock.state_file) }
     let old: Map<str, str> = Map.new()
     if std.sys.Fs.exists(state_path)? {
         old = read_state(std.sys.Fs.read_text(state_path) ?? "")
@@ -528,6 +528,12 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
+    for af in lock.after_files {
+        let f = std.path.join(o.dir, af.0)
+        std.sys.Fs.make_dir_all(std.path.parent(f) ?? o.dir.clone())?
+        std.sys.Fs.write_atomic(f, std.bytes.of_str(af.1))?
+    }
+
     // 6. Install scripts: deepest packages first, packages at one depth side by side,
     //    then the project's own.
     if !o.ignore_scripts {
@@ -548,7 +554,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 let pkg_dir = std.path.join(o.dir, w.entry.path)
                 let plan = lifecycle_plan(pkg_dir, ["preinstall", "install", "postinstall"], true)
                 if plan.is_empty() { continue }
-                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone() }, plan))
+                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone(), node_options: lock.node_options.clone() }, plan))
                 who.push(at - 1)
                 sum.scripts += plan.len()
             }
@@ -583,7 +589,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
 
     // 7. Remember what is installed, for the next run.
-    std.sys.Fs.make_dir_all(modules)?
+    std.sys.Fs.make_dir_all(std.path.parent(state_path) ?? modules.clone())?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
     sum
 }
@@ -810,7 +816,7 @@ priv fn root_store() -> str needs { std.sys.Env } { gush.store.root() }
 /// ports of Yarn's virtual-package resolution, tree building and hoister; tarball URLs and
 /// integrity from the registry (Yarn's own checksums are of its zip archives, so they can't
 /// check a registry tarball), cached for good.
-priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let rc = std.sys.Fs.read_text(std.path.join(o.dir, ".yarnrc.yml")) ?? ""
     let linker = "pnp"
     for raw in rc.lines() {
@@ -820,8 +826,8 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
             linker = v.to_owned().trim().replace("\"", "").replace("'", "")
         }
     }
-    if linker != "node-modules" {
-        fail InstallError { message: "this Yarn project uses nodeLinker: $linker. gush installs node_modules, so it needs `nodeLinker: node-modules` in .yarnrc.yml." }
+    if linker != "node-modules" && linker != "pnp" {
+        fail InstallError { message: "this Yarn project uses nodeLinker: $linker, which gush doesn't support yet (it supports node-modules and pnp)." }
     }
     let lock = gush.berrylock.parse(std.bytes.of_str(text)) catch {
         gush.berrylock.BerryError { message } => fail InstallError { message }
@@ -843,6 +849,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         let c = std.json.Cursor.new(pj)
         gush.lock.read_spec_pairs(c, "resolutions", mut rules)?
     }
+    gush.berrylock.normalize(mut lock, gush.berrylock.builtin_extensions())
     gush.berrylock.apply_resolutions(mut lock, rules, root_loc)
     gush.berrylock.apply_compat_patches(mut lock)
     let ws_locs: Vec<str> = [root_loc.clone()]
@@ -851,7 +858,10 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let ws: Vec<(str, str, Vec<str>)> = []
     let root_pk = lock.by_loc.lookup(root_loc) ?? 0
     ws.push((root_loc.clone(), "", peer_list(lock.pkgs[root_pk])))
-    for folder in gush.project.expand_workspaces(o.dir, gush.project.workspace_globs(pj)) {
+    // Yarn's project.workspaces: the project, then the matched folders in sorted order.
+    let ws_folders = gush.project.expand_workspaces(o.dir, gush.project.workspace_globs(pj))
+    ws_folders.sort()
+    for folder in ws_folders {
         let .Some(loc) = by_folder.lookup(folder) else {
             fail InstallError { message: "package.json and yarn.lock are out of sync: workspace $folder is not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
         }
@@ -861,6 +871,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         ws.push((loc.clone(), folder.clone(), peer_list(lock.pkgs[pk])))
     }
     gush.berrylock.resolve_virtuals(mut lock, ws_locs)
+    if linker == "pnp" { return berry_pnp(o, rc, lock, ws_locs, folders, pj)? }
     ws = gush.berrylock.workspace_order(lock, root_loc, ws)
     let tree = gush.berrylock.build_tree(lock, root_loc, ws, (node_platform(), node_arch(), node_libc()))
     let dbg = std.sys.Env.var("GUSH_DEBUG_HOIST") ?? ""
@@ -917,6 +928,8 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let _r: Option<()> = try {
         gush.lock.read_specs(std.json.Cursor.new(pj), mut out.root_specs)?
     }
+    let deps_meta = read_dependencies_meta(pj)
+    let scripts_on = yarn_scripts_default(rc, pj)
     for pl in kept {
         if !pl.soft_target.is_empty() || pl.soft_target == "" && folders.contains(pl.locator) {
             let target = folders.lookup(pl.locator) ?? pl.soft_target.clone()
@@ -925,9 +938,12 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         }
         let src = sources.lookup(pl.locator) ?? ("", "", "")
         let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        // Yarn builds a package when scripts are enabled or dependenciesMeta says `built: true`.
+        let bpk = lock.by_loc.lookup(pl.locator) ?? 0
+        let (built, _) = dependency_meta(deps_meta, lock.pkgs[bpk].name, lock.pkgs[bpk].version)
         out.entries.push(gush.lock.Entry {
             path: pl.path.clone(), name: src.0.clone(), version: src.1.clone(),
-            resolved: d.0.clone(), integrity: d.1.clone(), has_install_script: true, patch_file: src.2.clone(),
+            resolved: d.0.clone(), integrity: d.1.clone(), has_install_script: built != "false" && (scripts_on || built == "true"), patch_file: src.2.clone(),
         })
     }
     let all_targets: Set<str> = []
@@ -1386,6 +1402,7 @@ priv struct ScriptEnv {
     pub version: str = ""
     /// More PATH entries (npm's bundled node-gyp), or empty.
     pub extra_path: str = ""
+    pub node_options: str = ""
 }
 
 /// One shell command that runs a package's lifecycle scripts in order, stopping at the
@@ -1404,6 +1421,7 @@ priv fn script_command(env: ScriptEnv, plan: [(str, str)]) -> std.sys.Command ne
     std.sys.arg(mut cmd, "npm_package_version=${env.version}")
     std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
     std.sys.arg(mut cmd, "INIT_CWD=${env.root}")
+    if !env.node_options.is_empty() { std.sys.arg(mut cmd, "NODE_OPTIONS=${env.node_options}") }
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)

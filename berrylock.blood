@@ -28,6 +28,10 @@ pub struct BLock {
     pub by_loc: Map<str, u64> = Map.new()
     /// descriptor -> locator
     pub res: Map<str, str> = Map.new()
+    /// Yarn's accessibleLocators in insertion order (filled by resolve_virtuals; locators in
+    /// `dropped` were removed again).
+    pub accessible: Vec<str> = []
+    pub dropped: Set<str> = set_str()
 }
 
 @derive(Show)
@@ -110,6 +114,58 @@ pub fn apply_resolutions(mut lock: BLock, rules: [(str, str)], root: str) {
     }
 }
 
+/// One package extension: (descriptor, kind "D"/"P"/"M", name, value).
+pub fn builtin_extensions() -> Vec<(str, str, str, str)> {
+    let out: Vec<(str, str, str, str)> = []
+    for line in gush.berrycompat.extensions().split("\n") {
+        let f = line.split("\t")
+        if f.len() != 4 { continue }
+        out.push((f[0].clone(), f[1].clone(), f[2].clone(), f[3].clone()))
+    }
+    out
+}
+
+/// Configuration.normalizePackage, which Yarn applies to every package it loads (the lockfile
+/// keeps packages as published): package extensions, peers implied by peerDependenciesMeta,
+/// optional `@types/*` peers for each peer, and descriptor-sorted dependencies.
+pub fn normalize(mut lock: BLock, extensions: [(str, str, str, str)]) {
+    for p in mut lock.pkgs {
+        for e in extensions {
+            let (en, er) = split_locator(e.0)
+            if en != p.name { continue }
+            if p.version.is_empty() || !gush.berrypatch.satisfies_pre(er, p.version) { continue }
+            if e.1 == "D" {
+                if get_dep(p, e.2).is_empty() {
+                    let range = if e.3.contains(":") || !gush.semver.is_range(e.3) { e.3.clone() } else { "npm:${e.3}" }
+                    p.deps.push((e.2.clone(), "${e.2}@$range"))
+                }
+            } else if e.1 == "P" {
+                if !has_peer(p, e.2) { p.peers.push((e.2.clone(), e.3.clone())) }
+            } else if e.3 == "optional=true" {
+                if !p.peer_optional.contains(e.2) { p.peer_optional.push(e.2.clone()) }
+            } else if e.3 == "optional=false" {
+                p.peer_optional.retain { x => x != e.2 }
+            }
+        }
+        for m in p.peer_optional.clone() { if !has_peer(p, m) { p.peers.push((m.clone(), "*")) } }
+        let i: u64 = 0
+        while i < p.peers.len() {
+            let pn = p.peers[i].0.clone()
+            i += 1
+            if pn.starts_with("@types/") { continue }
+            let tn = if pn.starts_with("@") {
+                let body: view str = pn[1..]
+                "@types/${body.to_owned().replace("/", "__")}"
+            } else { "@types/$pn" }
+            if has_peer(p, tn) || p.peer_optional.contains(tn) || !get_dep(p, tn).is_empty() { continue }
+            p.peers.push((tn.clone(), "*"))
+            p.peer_optional.push(tn)
+        }
+        p.deps.sort_by { x, y => x.1.cmp(y.1) }
+        p.peers.sort_by { x, y => "${x.0}@${x.1}".cmp("${y.0}@${y.1}") }
+    }
+}
+
 /// Yarn's plugin-compat wraps every `fsevents`, `resolve` and `typescript` dependency in its
 /// built-in patch (`name@patch:name@<range>#optional!builtin<compat/name>`); the lockfile keeps
 /// the dependency unwrapped, so the wrap is redone here wherever the lockfile has it.
@@ -151,6 +207,17 @@ priv fn pairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
 }
 
 /// `@scope/name@npm:1.0.0` -> (`@scope/name`, `npm:1.0.0`).
+/// Yarn's accessible locators, in order.
+pub fn accessible_order(lock: BLock) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = set_str()
+    for l in lock.accessible {
+        if lock.dropped.contains(l) || !seen.insert(l.clone()) { continue }
+        out.push(l.clone())
+    }
+    out
+}
+
 pub fn split_locator(l: str) -> (str, str) {
     let from = if l.starts_with("@") { 1 } else { 0 }
     let tail_view: view str = l[from..]
@@ -171,10 +238,17 @@ pub fn devirtualize(reference: str) -> str {
     r.to_owned()
 }
 
-priv fn short_hash(s: str) -> str {
-    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))[..])
-    let v: view str = h[..10]
-    v.to_owned()
+/// Yarn's identHash (hashUtils.makeHash(scope, name): sha512 of the joined parts, in hex).
+pub fn ident_hash(name: str) -> str {
+    let text = if name.starts_with("@") { name.replace("/", "") } else { name.clone() }
+    let t: view str = if name.starts_with("@") { text[1..] } else { text[..] }
+    std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(t.to_owned()))[..])
+}
+
+/// Yarn's locatorHash of `name@reference` (also descriptorHash for `name@range`).
+pub fn locator_hash(locator: str) -> str {
+    let (n, r) = split_locator(locator)
+    std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("${ident_hash(n)}$r"))[..])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -235,6 +309,7 @@ priv fn has_peer(p: BPkg, ident: str) -> bool {
 priv fn rpd(mut st: VState, parent_desc: str, parent: u64, top: u64) {
     if st.accessible.contains(parent) { return }
     let _ = st.accessible.insert(parent)
+    st.lock.accessible.push(st.lock.pkgs[parent].locator.clone())
     let parent_loc = st.lock.pkgs[parent].locator.clone()
     let recs: Vec<Rec> = []
     for d in st.lock.pkgs[parent].deps.clone() {
@@ -256,7 +331,7 @@ priv fn rpd(mut st: VState, parent_desc: str, parent: u64, top: u64) {
     let candidates: Vec<str> = []
     let cand_in: Set<str> = set_str()
     // First pass: virtualize each peer-dependent dependency for this parent.
-    let ph = short_hash(parent_loc)
+    let ph = locator_hash(parent_loc)
     for r in mut recs {
         let (dname, drange) = split_locator(r.desc)
         r.vdesc = "$dname@virtual:$ph#$drange"
@@ -353,6 +428,7 @@ priv fn rpd(mut st: VState, parent_desc: str, parent: u64, top: u64) {
         st.virtual_resolutions.insert(master.clone(), mres)
         st.lock.pkgs[vi].deleted = true
         let _ = st.accessible.remove(vi)
+        let _ = st.lock.dropped.insert(loc.clone())
         if st.virtual_dependents.lookup(loc) is .Some(deps) {
             let md = st.virtual_dependents.lookup(master) ?? []
             for dep in deps {

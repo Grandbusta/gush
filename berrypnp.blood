@@ -1,0 +1,560 @@
+namespace gush.berrypnp
+
+// Yarn 2+ Plug'n'Play (`nodeLinker: pnp`): the `.pnp.cjs` Yarn's PnpLinker writes, built from
+// the resolved graph (berrylock's virtual packages included). Ports of
+// @yarnpkg/plugin-pnp/sources/PnpLinker.ts (what goes in the package registry) and
+// @yarnpkg/pnp/sources/generateSerializedState.ts, generatePrettyJson.ts and generatePnpScript.ts
+// (how it's written), Yarn 4.18; BSD-2-Clause, Copyright (c) 2016-present, Yarn Contributors
+// (full notice in berrycompat.blood). Packages live where Gush keeps them: Gush's store plays the
+// part of Yarn's global zip cache (unpacked, so nothing needs a zip layer), and packages that
+// must be unplugged (build scripts, native files, ...) are copied to `.yarn/unplugged` as Yarn
+// does.
+
+/// A JSON value.
+pub enum J {
+    Null
+    Bool(bool)
+    Str(str)
+    Arr(Vec<J>)
+    Obj(Vec<(str, J)>)
+}
+
+/// The `.yarnrc.yml` settings that shape the PnP files.
+pub struct Settings {
+    /// `pnpFallbackMode`: `dependencies-only` (default), `all` or `none`.
+    pub fallback_mode: str = "dependencies-only"
+    pub shebang: str = "#!/usr/bin/env node"
+    /// `pnpEnableInlining`: the state inside `.pnp.cjs` (else in `.pnp.data.json`).
+    pub inline: bool = true
+    /// `pnpEnableEsmLoader`: "true", "false", or "" to decide as Yarn does.
+    pub esm: str = ""
+    pub zip_backend: str = "libzip"
+    /// `pnpUnpluggedFolder` and `virtualFolder`, relative to the project.
+    pub unplugged_folder: str = ".yarn/unplugged"
+    pub virtual_folder: str = ".yarn/__virtual__"
+}
+
+/// What the registry is built from.
+pub struct Input {
+    /// The project folder, absolute and with symlinks resolved.
+    pub project: str
+    pub lock: gush.berrylock.BLock
+    /// The workspaces' locators in Yarn's project order (the project first).
+    pub roots: Vec<str> = []
+    /// Workspace locator -> folder relative to the project ("" for the project).
+    pub folders: Map<str, str> = Map.new()
+    /// The installed packages (Yarn's accessibleLocators), in Yarn's order.
+    pub order: Vec<str> = []
+    /// Folder (absolute, real) of each hard package, by its devirtualized locator.
+    pub dirs: Map<str, str> = Map.new()
+    /// Soft packages' folders (absolute) by devirtualized locator (link:, portal:).
+    pub soft_dirs: Map<str, str> = Map.new()
+    /// Locators (as installed, so possibly virtual) that are unplugged.
+    pub unplugged: Set<str> = set_str()
+    /// Some package or workspace is an ES module (`"type": "module"`).
+    pub esm_needed: bool = false
+}
+
+priv fn set_str() -> Set<str> { [] }
+
+/// The files to write.
+pub struct Output {
+    pub cjs: str = ""
+    /// `.pnp.data.json` (only when the state isn't inlined).
+    pub data: str = ""
+    pub loader: bool = false
+}
+
+/// Yarn's structUtils.slugifyLocator: `name-protocol[-version]-<10 hex of the locator hash>`.
+pub fn slug(locator: str) -> str {
+    let (name, reference) = gush.berrylock.split_locator(locator)
+    let ident = if name.starts_with("@") { let v: view str = name[1..]
+        "@${v.to_owned().replace("/", "-")}" } else { name.clone() }
+    let (protocol, selector) = parse_range(reference)
+    let human_protocol = if protocol.is_empty() { "exotic" } else { let v: view str = protocol[..protocol.len() - 1]
+        v.to_owned() }
+    let valid = try { gush.semver.parse(selector)?.to_str() } catch { gush.semver.BadSemver { .. } => "" }
+    let human = if valid.is_empty() || !plain_version(selector) { human_protocol } else { "$human_protocol-$valid" }
+    let h = gush.berrylock.locator_hash(locator)
+    let hv: view str = h[..10]
+    "$ident-$human-${hv.to_owned()}"
+}
+
+/// semver.valid accepts `1.2.3`, `v1.2.3`, `=1.2.3` with prerelease/build; ranges never.
+priv fn plain_version(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 32 || b == 60 || b == 62 || b == 94 || b == 126 || b == 124 || b == 42 { return false }
+    }
+    true
+}
+
+/// structUtils.parseRange: (protocol with its colon or "", selector).
+pub fn parse_range(r: str) -> (str, str) {
+    let colon = r.find(":") ?? std.u64.MAX
+    let hash0 = r.find("#") ?? std.u64.MAX
+    let protocol = ""
+    let rest = r.clone()
+    if colon != std.u64.MAX && colon < hash0 {
+        let p: view str = r[..colon + 1]
+        protocol = p.to_owned()
+        let x: view str = r[colon + 1..]
+        rest = x.to_owned()
+    }
+    let params = rest.find("::") ?? rest.len()
+    let body_v: view str = rest[..params]
+    let body = body_v.to_owned()
+    let hash = body.find("#") ?? std.u64.MAX
+    let sel = if hash == std.u64.MAX { body.clone() } else { let s: view str = body[hash + 1..]
+        s.to_owned() }
+    (protocol, sel.replace("%3A", ":").replace("%23", "#").replace("%40", "@").replace("%2F", "/").replace("%25", "%"))
+}
+
+/// PnpLinker's normalizeDirectoryPath: relative to the project, `./`-prefixed, ending in `/`.
+pub fn dir_path(project: str, folder: str) -> str {
+    let rel = std.path.relative(project, folder)
+    if rel == "." { rel = "" }
+    if !(rel.starts_with("/") || rel.starts_with("./") || rel.starts_with("../")) { rel = "./$rel" }
+    if !rel.ends_with("/") { rel.push("/") }
+    rel
+}
+
+/// VirtualFS.makeVirtualPath: `<virtual folder>/<slug>/<levels up>/<rest of the path>`.
+pub fn virtual_path(project: str, virtual_folder: str, slug_text: str, target: str) -> str {
+    let vf = std.path.join(project, virtual_folder)
+    let base = std.path.parent(vf) ?? project.clone()
+    let rel = std.path.relative(base, target)
+    let parts = rel.split("/")
+    let up: u64 = 0
+    while up < parts.len() && parts[up] == ".." { up += 1 }
+    let out = std.path.join(std.path.join(vf, slug_text), "$up")
+    for i in up..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." { continue }
+        out = std.path.join(out, parts[i])
+    }
+    out
+}
+
+priv fn set_dep(mut deps: Vec<(str, J)>, name: str, move target: J) {
+    for d in mut deps {
+        if d.0 == name {
+            d.1 = target
+            return
+        }
+    }
+    deps.push((name.clone(), target))
+}
+
+priv fn has_dep(deps: [(str, J)], name: str) -> bool {
+    for d in deps { if d.0 == name { return true } }
+    false
+}
+
+priv struct Info {
+    location: str = ""
+    deps: Vec<(str, J)> = []
+    peers: Vec<str> = []
+    soft: bool = false
+}
+
+/// Builds the files Yarn's PnP linker writes.
+pub fn generate(inp: Input, s: Settings) -> Output {
+    let lock = inp.lock
+    // name -> reference -> info, in first-registration order (sorted when written).
+    let reg: Map<str, Info> = Map.new()
+    let keys: Vec<str> = []
+    let templates: Map<str, str> = Map.new()
+    let template_order: Vec<str> = []
+    for loc in inp.order {
+        let .Some(pk) = lock.by_loc.lookup(loc) else { continue }
+        let p = lock.pkgs[pk].clone()
+        let real_ref = gush.berrylock.devirtualize(p.reference)
+        let real_loc = "${p.name}@$real_ref"
+        let is_virtual = p.reference.starts_with("virtual:")
+        let is_ws = inp.folders.contains(real_loc)
+        let real_dir = if is_ws {
+            std.path.join(inp.project, inp.folders.lookup(real_loc) ?? "")
+        } else if p.soft {
+            inp.soft_dirs.lookup(real_loc) ?? ""
+        } else {
+            inp.dirs.lookup(real_loc) ?? ""
+        }
+        let unplugged = !is_ws && !p.soft && inp.unplugged.contains(loc)
+        let raw = if unplugged {
+            std.path.join(std.path.join(std.path.join(inp.project, s.unplugged_folder), slug(loc)), "node_modules/${p.name}")
+        } else if is_virtual {
+            virtual_path(inp.project, s.virtual_folder, slug(loc), real_dir)
+        } else {
+            real_dir.clone()
+        }
+        let info = Info { location: dir_path(inp.project, raw), soft: p.soft }
+        if is_virtual {
+            for pr in p.peers {
+                set_dep(mut info.deps, pr.0, move J.Null)
+                if !info.peers.contains(pr.0) { info.peers.push(pr.0.clone()) }
+            }
+            if !is_ws {
+                let tloc = if unplugged { info.location.clone() } else { dir_path(inp.project, real_dir) }
+                if !templates.contains(real_loc) { template_order.push(real_loc.clone()) }
+                templates.insert(real_loc.clone(), tloc)
+            }
+        }
+        for d in p.deps {
+            let r = lock.res.lookup(d.1) ?? ""
+            if r.is_empty() { continue }
+            if !lock.by_loc.contains(r) { continue }
+            let (rn, rr) = gush.berrylock.split_locator(r)
+            let target = if rn == d.0 { J.Str(rr) } else { J.Arr([J.Str(rn), J.Str(rr)]) }
+            set_dep(mut info.deps, d.0, move target)
+        }
+        let key = "${p.name}\u{0}${p.reference}"
+        if !reg.contains(key) { keys.push(key.clone()) }
+        reg.insert(key, info)
+    }
+    for tl in template_order {
+        let (n, r) = gush.berrylock.split_locator(tl)
+        let key = "$n\u{0}$r"
+        if !reg.contains(key) { keys.push(key.clone()) }
+        reg.insert(key, Info { location: templates.lookup(tl) ?? "", soft: true })
+    }
+    // Sorted by name, then by reference (generateSerializedState.sortMap).
+    keys.sort()
+    let top_key = ""
+    for r in inp.roots {
+        let (n, rr) = gush.berrylock.split_locator(r)
+        let k = "$n\u{0}$rr"
+        if (reg.lookup(k) ?? Info {}).location == "./" {
+            top_key = k
+            break
+        }
+    }
+    let registry: Vec<J> = []
+    let top_entry: Option<J> = .None
+    let cur_name = ""
+    let cur_store: Vec<J> = []
+    let started = false
+    for k in keys {
+        let sep = k.find("\u{0}") ?? 0
+        let nv: view str = k[..sep]
+        let rv: view str = k[sep + 1..]
+        let name = nv.to_owned()
+        let reference = rv.to_owned()
+        if started && name != cur_name {
+            registry.push(J.Arr([J.Str(cur_name.clone()), J.Arr(std.mem.replace(mut cur_store, []))]))
+        }
+        started = true
+        cur_name = name.clone()
+        let info = reg.lookup(k) ?? Info {}
+        let deps: Vec<(str, J)> = []
+        if !has_dep(info.deps, name) { deps.push((name.clone(), J.Str(reference.clone()))) }
+        for d in info.deps { deps.push(d.clone()) }
+        deps.sort_by { a, b => a.0.cmp(b.0) }
+        let dep_arr: Vec<J> = []
+        for d in move deps { dep_arr.push(J.Arr([J.Str(d.0), d.1])) }
+        let fields: Vec<(str, J)> = [("packageLocation", J.Str(info.location.clone())), ("packageDependencies", J.Arr(dep_arr))]
+        if !info.peers.is_empty() {
+            let pa: Vec<J> = []
+            for x in info.peers { pa.push(J.Str(x.clone())) }
+            fields.push(("packagePeers", J.Arr(pa)))
+        }
+        fields.push(("linkType", J.Str(if info.soft { "SOFT" } else { "HARD" })))
+        let data = J.Obj(fields)
+        if k == top_key { top_entry = .Some(data.clone()) }
+        cur_store.push(J.Arr([J.Str(reference), data]))
+    }
+    if started { registry.push(J.Arr([J.Str(cur_name.clone()), J.Arr(cur_store)])) }
+    match top_entry {
+        .Some(t) => {
+            let with_top: Vec<J> = [J.Arr([J.Null, J.Arr([J.Arr([J.Null, t])])])]
+            for e in move registry { with_top.push(e) }
+            registry = with_top
+        }
+        .None => {}
+    }
+    // Workspaces never fall back (pnpFallbackMode: dependencies-only).
+    let exclusion: Vec<J> = []
+    if s.fallback_mode == "dependencies-only" {
+        let ws_keys: Vec<str> = []
+        for p in lock.pkgs {
+            if p.deleted { continue }
+            let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+            if inp.folders.contains(real_loc) { ws_keys.push("${p.name}\u{0}${p.reference}") }
+        }
+        ws_keys.sort()
+        let last = ""
+        let refs: Vec<J> = []
+        let seen: Set<str> = set_str()
+        for k in ws_keys {
+            if !seen.insert(k.clone()) { continue }
+            let sep = k.find("\u{0}") ?? 0
+            let nv: view str = k[..sep]
+            let rv: view str = k[sep + 1..]
+            let n = nv.to_owned()
+            if n != last && !refs.is_empty() {
+                exclusion.push(J.Arr([J.Str(last.clone()), J.Arr(std.mem.replace(mut refs, []))]))
+            }
+            last = n
+            refs.push(J.Str(rv.to_owned()))
+        }
+        if !refs.is_empty() { exclusion.push(J.Arr([J.Str(last.clone()), J.Arr(refs)])) }
+    }
+    let roots: Vec<J> = []
+    for r in inp.roots {
+        let (n, rr) = gush.berrylock.split_locator(r)
+        roots.push(J.Obj([("name", J.Str(n)), ("reference", J.Str(rr))]))
+    }
+    let state = J.Obj([
+        ("__info", J.Arr([J.Str("This file is automatically generated. Do not touch it, or risk"), J.Str("your modifications being lost.")])),
+        ("dependencyTreeRoots", J.Arr(roots)),
+        ("enableTopLevelFallback", J.Bool(s.fallback_mode != "none")),
+        ("ignorePatternData", J.Str(IGNORE_SDKS)),
+        ("pnpZipBackend", J.Str(s.zip_backend.clone())),
+        ("fallbackExclusionList", J.Arr(exclusion)),
+        ("fallbackPool", J.Arr([])),
+        ("packageRegistryData", J.Arr(registry)),
+    ])
+    let out = Output {}
+    let head = if s.shebang.is_empty() { "" } else { "${s.shebang}\n" }
+    head.push("/* eslint-disable */\n// @ts-nocheck\n\"use strict\";\n\n")
+    let setup = ""
+    if s.inline {
+        let pretty = ""
+        pretty_into(state, TOP_LEVEL, "", mut pretty)
+        setup.push("const RAW_RUNTIME_STATE =\n")
+        setup.push(js_literal(pretty))
+        setup.push(";\n\nfunction $$$$SETUP_STATE(hydrateRuntimeState, basePath) {\n  return hydrateRuntimeState(JSON.parse(RAW_RUNTIME_STATE), {basePath: basePath || __dirname});\n}\n")
+    } else {
+        let data = ""
+        stringify_into(state, "", mut data)
+        out.data = data
+        setup.push("function $$$$SETUP_STATE(hydrateRuntimeState, basePath) {\n  const fs = require('fs');\n  const path = require('path');\n  const pnpDataFilepath = path.resolve(__dirname, \".pnp.data.json\");\n  return hydrateRuntimeState(JSON.parse(fs.readFileSync(pnpDataFilepath, 'utf8')), {basePath: basePath || __dirname});\n}\n")
+    }
+    let cjs = head
+    cjs.push(setup)
+    cjs.push("\n")
+    cjs.push(unpack(gush.berrypnpdata.hook()))
+    out.cjs = cjs
+    out.loader = if s.esm == "true" { true } else if s.esm == "false" { false } else { inp.esm_needed }
+    out
+}
+
+/// micromatch's regexp for `.yarn/sdks/**` (miscUtils.buildIgnorePattern), Yarn's default.
+priv const IGNORE_SDKS: str = r#"(^(?:\.yarn\/sdks(?:\/(?!\.{1,2}(?:\/|$))(?:(?:(?!(?:^|\/)\.{1,2}(?:\/|$)).)*?)|$))$)"#
+
+pub fn unpack(packed: str) -> str {
+    let r: Option<str> = try {
+        let z = std.enc.base64_decode_vec(std.bytes.of_str(packed), std.enc.Base64.Standard)?
+        let raw = std.compress.zstd.decompress(z, 64_000_000)?
+        std.text.from_utf8(raw)?
+    }
+    r ?? ""
+}
+
+/// `.pnp.loader.mjs`, as Yarn writes it.
+pub fn loader_text() -> str { unpack(gush.berrypnpdata.loader()) }
+
+// generatePrettyJson's state machine.
+priv const DEFAULT: u64 = 0
+priv const TOP_LEVEL: u64 = 1
+priv const FB_LIST: u64 = 2
+priv const FB_ENTRIES: u64 = 3
+priv const FB_DATA: u64 = 4
+priv const REG_DATA: u64 = 5
+priv const REG_ENTRIES: u64 = 6
+priv const STORE_DATA: u64 = 7
+priv const STORE_ENTRIES: u64 = 8
+priv const INFO_DATA: u64 = 9
+priv const DEPS: u64 = 10
+priv const DEP: u64 = 11
+
+priv fn collapsed(st: u64) -> bool {
+    st == FB_ENTRIES || st == FB_DATA || st == REG_ENTRIES || st == STORE_ENTRIES || st == DEP
+}
+
+priv fn next(st: u64, key: str) -> u64 {
+    if st == TOP_LEVEL {
+        if key == "fallbackExclusionList" { return FB_LIST }
+        if key == "packageRegistryData" { return REG_DATA }
+        return DEFAULT
+    }
+    if st == FB_LIST { return FB_ENTRIES }
+    if st == FB_ENTRIES { return FB_DATA }
+    if st == REG_DATA { return REG_ENTRIES }
+    if st == REG_ENTRIES { return STORE_DATA }
+    if st == STORE_DATA { return STORE_ENTRIES }
+    if st == STORE_ENTRIES { return INFO_DATA }
+    if st == INFO_DATA {
+        if key == "packageDependencies" { return DEPS }
+        return DEFAULT
+    }
+    if st == DEPS { return DEP }
+    DEFAULT
+}
+
+priv fn pretty_into(j: J, st: u64, indent: str, mut out: str) {
+    match j {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Str(s) => json_str_into(s, mut out)
+        .Arr(items) => {
+            if collapsed(st) {
+                out.push("[")
+                for i in 0..items.len() {
+                    if i > 0 { out.push(", ") }
+                    pretty_into(items[i], next(st, "$i"), indent, mut out)
+                }
+                out.push("]")
+            } else {
+                let ni = "$indent  "
+                out.push("[\n")
+                for i in 0..items.len() {
+                    out.push(ni)
+                    pretty_into(items[i], next(st, "$i"), ni, mut out)
+                    if i + 1 < items.len() { out.push(",") }
+                    out.push("\n")
+                }
+                out.push(indent)
+                out.push("]")
+            }
+        }
+        .Obj(fields) => {
+            if collapsed(st) {
+                out.push("{")
+                for i in 0..fields.len() {
+                    if i > 0 { out.push(", ") }
+                    json_str_into(fields[i].0, mut out)
+                    out.push(": ")
+                    pretty_into(fields[i].1, next(st, fields[i].0), indent, mut out)
+                }
+                out.push("}")
+            } else {
+                let ni = "$indent  "
+                out.push("{\n")
+                for i in 0..fields.len() {
+                    if i > 0 { out.push(",\n") }
+                    out.push(ni)
+                    json_str_into(fields[i].0, mut out)
+                    out.push(": ")
+                    pretty_into(fields[i].1, next(st, fields[i].0), ni, mut out)
+                }
+                if !fields.is_empty() { out.push("\n") }
+                out.push(indent)
+                out.push("}")
+            }
+        }
+    }
+}
+
+/// JSON.stringify(data, null, 2).
+priv fn stringify_into(j: J, indent: str, mut out: str) {
+    match j {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Str(s) => json_str_into(s, mut out)
+        .Arr(items) => {
+            if items.is_empty() { out.push("[]") } else {
+                let ni = "$indent  "
+                out.push("[\n")
+                for i in 0..items.len() {
+                    if i > 0 { out.push(",\n") }
+                    out.push(ni)
+                    stringify_into(items[i], ni, mut out)
+                }
+                out.push("\n")
+                out.push(indent)
+                out.push("]")
+            }
+        }
+        .Obj(fields) => {
+            if fields.is_empty() { out.push("{}") } else {
+                let ni = "$indent  "
+                out.push("{\n")
+                for i in 0..fields.len() {
+                    if i > 0 { out.push(",\n") }
+                    out.push(ni)
+                    json_str_into(fields[i].0, mut out)
+                    out.push(": ")
+                    stringify_into(fields[i].1, ni, mut out)
+                }
+                out.push("\n")
+                out.push(indent)
+                out.push("}")
+            }
+        }
+    }
+}
+
+priv fn hexdig(n: u8) -> str {
+    let digits = "0123456789abcdef"
+    let v: view str = digits[n.to_u64()..n.to_u64() + 1]
+    v.to_owned()
+}
+
+/// A JSON string as JSON.stringify writes it.
+pub fn json_str_into(s: str, mut out: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 34 && b != 92 && b >= 32 { continue }
+        if i > start { let v: view str = s[start..i]
+            out.push(v.to_owned()) }
+        start = i + 1
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 12 { out.push("\\f") }
+        else { out.push("\\u00${hexdig(b / 16)}${hexdig(b % 16)}") }
+    }
+    if start < s.len() { let v: view str = s[start..]
+        out.push(v.to_owned()) }
+    out.push("\"")
+}
+
+/// generateStringLiteral: single quotes, backslashes and quotes escaped, each newline
+/// continued with a backslash.
+priv fn js_literal(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\\n"))
+    out.push("'")
+    out
+}
+
+/// Writes `.pnp.cjs` (and `.pnp.data.json`, `.pnp.loader.mjs` when used; removed otherwise).
+pub fn write(project: str, out: Output) needs { std.sys.Fs, gush.store.Sys } fails { std.sys.IoError } {
+    let cjs = std.path.join(project, ".pnp.cjs")
+    std.sys.Fs.write_atomic(cjs, std.bytes.of_str(out.cjs))?
+    gush.store.make_executable(cjs)
+    let data = std.path.join(project, ".pnp.data.json")
+    if out.data.is_empty() {
+        if std.sys.Fs.exists(data)? { std.sys.Fs.remove(data)? }
+    } else {
+        std.sys.Fs.write_atomic(data, std.bytes.of_str(out.data))?
+    }
+    let loader = std.path.join(project, ".pnp.loader.mjs")
+    if out.loader {
+        std.sys.Fs.write_atomic(loader, std.bytes.of_str(loader_text()))?
+    } else if std.sys.Fs.exists(loader)? {
+        std.sys.Fs.remove(loader)?
+    }
+}
+
+test "slugs follow Yarn's slugifyLocator" {
+    let s = slug("open@npm:10.2.0")
+    assert s.starts_with("open-npm-10.2.0-")
+    assert s.len() == "open-npm-10.2.0-".len() + 10
+    assert slug("fsevents@patch:fsevents@npm%3A2.3.3#optional!builtin<compat/fsevents>::version=2.3.3&hash=df0bf1").starts_with("fsevents-patch-")
+    assert slug("@crowdin/cli-darwin-arm64@npm:5.6.1").starts_with("@crowdin-cli-darwin-arm64-npm-5.6.1-")
+}
+
+test "virtual paths count the levels up" {
+    let p = virtual_path("/p/proj", ".yarn/__virtual__", "x-virtual-0123456789", "/p/cache/x")
+    assert p == "/p/proj/.yarn/__virtual__/x-virtual-0123456789/2/cache/x"
+    assert dir_path("/p/proj", "/p/proj") == "./"
+    assert dir_path("/p/proj", "/p/cache/x") == "../cache/x/"
+}

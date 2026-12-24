@@ -1,0 +1,375 @@
+namespace gush.install
+
+// Yarn 2+ with `nodeLinker: pnp`: every package is fetched into Gush's store (Yarn's global
+// cache, unpacked), the ones Yarn would unplug are placed in `.yarn/unplugged` by the usual
+// pipeline (so their build scripts run there), and `.pnp.cjs` maps the graph onto those folders.
+
+/// A top-level `key: value` setting of `.yarnrc.yml` ("" if unset).
+priv fn yarnrc_value(rc: str, key: str) -> str {
+    for raw in rc.lines() {
+        if raw.starts_with(" ") || raw.starts_with("\t") { continue }
+        let l = raw.trim()
+        if l.starts_with("$key:") {
+            let v: view str = l[key.len() + 1..]
+            return v.to_owned().trim().replace("\"", "").replace("'", "")
+        }
+    }
+    ""
+}
+
+/// Whether Yarn runs build scripts by default (`enableScripts`): Yarn 4.14 and later say no.
+/// The Yarn version comes from `yarnPath` or package.json's `packageManager`.
+priv fn yarn_scripts_default(rc: str, pj: [u8]) -> bool {
+    let set = yarnrc_value(rc, "enableScripts")
+    if !set.is_empty() { return set == "true" }
+    let ver = ""
+    let yp = yarnrc_value(rc, "yarnPath")
+    let at = std.text.rfind(yp, "yarn-") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let v: view str = yp[at + 5..]
+        ver = v.to_owned().replace(".cjs", "").replace(".js", "")
+    }
+    if ver.is_empty() {
+        let pm: Option<str> = try { std.json.Cursor.new(pj).str_or("packageManager", "")? }
+        let pmv = pm ?? ""
+        if pmv.starts_with("yarn@") {
+            let v: view str = pmv[5..]
+            let full = v.to_owned()
+            let plus = full.find("+") ?? full.len()
+            let core: view str = full[..plus]
+            ver = core.to_owned()
+        }
+    }
+    if ver.is_empty() { return false }
+    !gush.semver.satisfies_str(">=4.14.0-0", ver)
+}
+
+/// What Yarn reads from a package to decide whether to unplug it.
+priv struct PkgFacts {
+    scripts: Vec<str> = []
+    prefer_unplugged: str = ""
+    module_type: bool = false
+    binding_gyp: bool = false
+    extract_hint: bool = false
+}
+
+priv fn read_facts(dir: str) -> PkgFacts needs { std.sys.Fs } {
+    let f = PkgFacts {}
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        if c.opt_field("scripts")? is .Some(sc) {
+            if sc.kind()? == std.json.Kind.Object {
+                let it = sc
+                while it.next_field()? is .Some(fl) {
+                    let k = std.text.from_utf8_slice(fl.key_raw) ?? ""
+                    if k == "preinstall" || k == "install" || k == "postinstall" { f.scripts.push(k) }
+                }
+            }
+        }
+        if c.opt_field("preferUnplugged")? is .Some(pu) {
+            if pu.kind()? == std.json.Kind.Bool { f.prefer_unplugged = if pu.as_bool()? { "true" } else { "false" } }
+        }
+        f.module_type = c.str_or("type", "")? == "module"
+    }
+    f.binding_gyp = std.sys.Fs.exists(std.path.join(dir, "binding.gyp")) ?? false
+    f.extract_hint = has_native_files(dir)
+    f
+}
+
+/// jsInstallUtils.getExtractHint: files Yarn can't use from inside a zip.
+priv fn has_native_files(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        match e.kind {
+            .Dir => { if has_native_files(std.path.join(dir, e.name)) { return true } }
+            _ => {
+                let dot = std.text.rfind(e.name, ".") ?? std.u64.MAX
+                if dot == std.u64.MAX || dot == 0 { continue }
+                let ext_v: view str = e.name[dot..]
+                let ext = ext_v.to_owned()
+                if ext == ".node" || ext == ".exe" || ext == ".bin" || ext == ".h" || ext == ".hh" || ext == ".hpp" || ext == ".c" || ext == ".cc" || ext == ".cpp" || ext == ".java" || ext == ".jar" { return true }
+            }
+        }
+    }
+    false
+}
+
+/// package.json `dependenciesMeta`: "name" or "name@version" -> (built, unplugged), each
+/// "true", "false" or "".
+priv fn read_dependencies_meta(pj: [u8]) -> Map<str, (str, str)> {
+    let out: Map<str, (str, str)> = Map.new()
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        if c.opt_field("dependenciesMeta")? is .Some(m) {
+            if m.kind()? == std.json.Kind.Object {
+                let it = m
+                while it.next_field()? is .Some(f) {
+                    let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+                    let built = ""
+                    let unplugged = ""
+                    if f.value.kind()? == std.json.Kind.Object {
+                        if f.value.opt_field("built")? is .Some(b) { if b.kind()? == std.json.Kind.Bool { built = if b.as_bool()? { "true" } else { "false" } } }
+                        if f.value.opt_field("unplugged")? is .Some(u) { if u.kind()? == std.json.Kind.Bool { unplugged = if u.as_bool()? { "true" } else { "false" } } }
+                    }
+                    out.insert(k, (built, unplugged))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Project.getDependencyMeta: the name's settings, then the exact version's.
+priv fn dependency_meta(meta: Map<str, (str, str)>, name: str, version: str) -> (str, str) {
+    let built = ""
+    let unplugged = ""
+    if meta.lookup(name) is .Some(m) {
+        built = m.0.clone()
+        unplugged = m.1.clone()
+    }
+    if meta.lookup("$name@$version") is .Some(m) {
+        if !m.0.is_empty() { built = m.0.clone() }
+        if !m.1.is_empty() { unplugged = m.1.clone() }
+    }
+    (built, unplugged)
+}
+
+/// Removes node_modules folders from the project and its workspaces, as Yarn's PnP linker does
+/// (keeping tool caches such as node_modules/.cache).
+priv fn remove_node_modules(project: str, folders: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in folders {
+        let nm = std.path.join(std.path.join(project, f), "node_modules")
+        let .Ok(entries) = try std.sys.Fs.list(nm) else { continue }
+        let kept_any = false
+        for e in entries {
+            let is_cache = (e.kind is .Dir) && e.name.starts_with(".") && e.name != ".bin"
+            if is_cache { kept_any = true }
+        }
+        if !kept_any {
+            std.sys.Fs.remove_tree(nm)?
+            continue
+        }
+        for e in entries {
+            let is_cache = (e.kind is .Dir) && e.name.starts_with(".") && e.name != ".bin"
+            if is_cache { continue }
+            let p = std.path.join(nm, e.name)
+            match e.kind {
+                .Dir => std.sys.Fs.remove_tree(p)?
+                _ => std.sys.Fs.remove(p)?
+            }
+        }
+    }
+}
+
+priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<str>, folders: Map<str, str>, pj: Vec<u8>) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+    let s = gush.berrypnp.Settings {}
+    let v = yarnrc_value(rc, "pnpFallbackMode")
+    if !v.is_empty() { s.fallback_mode = v }
+    if rc.contains("\npnpShebang:") { s.shebang = yarnrc_value(rc, "pnpShebang") }
+    if yarnrc_value(rc, "pnpEnableInlining") == "false" { s.inline = false }
+    s.esm = yarnrc_value(rc, "pnpEnableEsmLoader")
+    v = yarnrc_value(rc, "pnpZipBackend")
+    if !v.is_empty() { s.zip_backend = v }
+    v = yarnrc_value(rc, "pnpUnpluggedFolder")
+    if !v.is_empty() { s.unplugged_folder = v }
+    v = yarnrc_value(rc, "virtualFolder")
+    if !v.is_empty() { s.virtual_folder = v }
+    if yarnrc_value(rc, "pnpMode") == "loose" {
+        fail InstallError { message: "this Yarn project uses pnpMode: loose, which gush doesn't support yet" }
+    }
+    if rc.contains("\npnpIgnorePatterns:") {
+        std.sys.Stdio.eprintln("gush: pnpIgnorePatterns in .yarnrc.yml is not supported yet and was ignored")
+    }
+    let scripts_enabled = yarn_scripts_default(rc, pj)
+    let project = std.sys.Fs.resolve(o.dir) ?? o.dir.clone()
+    let order = gush.berrylock.accessible_order(lock)
+    let platform = node_platform()
+    let arch = node_arch()
+    let libc = node_libc()
+
+    // Hard packages: where each comes from and its store key (a patched copy has its own).
+    let store = root_store()
+    std.sys.Fs.make_dir_all(store)?
+    let store_real = std.sys.Fs.resolve(store) ?? store.clone()
+    let regs = gush.registry.load_registries(o.dir)
+    let auth = gush.npmrc.load(o.dir)
+    let cache = gush.registry.cache_dir()
+    let sources: Map<str, (str, str, str)> = Map.new()
+    let wanted: Vec<(str, str)> = []
+    let seen: Set<str> = []
+    let disabled: Set<str> = []
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        if p.soft { continue }
+        let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if !gush.berrylock.conditions_ok(p.conditions, platform, arch, libc) {
+            disabled.insert(real_loc)
+            continue
+        }
+        if sources.contains(real_loc) { continue }
+        let (base_name, base_version, patch) = berry_source(p) catch {
+            InstallError { message } => fail InstallError { message }
+        }
+        sources.insert(real_loc.clone(), (base_name.clone(), base_version.clone(), patch))
+        if seen.insert("$base_name@$base_version") { wanted.push((base_name, base_version)) }
+    }
+    let dists = std.tasks.for_n_bounded(wanted.len(), 24) { i =>
+        gush.registry.version_dist(regs, auth, cache, wanted[i].0, wanted[i].1)
+    }
+    let dist: Map<str, (str, str)> = Map.new()
+    for i in 0..wanted.len() {
+        if dists[i].0.is_empty() {
+            fail InstallError { message: "could not read ${wanted[i].0}@${wanted[i].1} from the registry" }
+        }
+        dist.insert("${wanted[i].0}@${wanted[i].1}", dists[i].clone())
+    }
+    let keys: Map<str, (str, str)> = Map.new()
+    let jobs: Vec<FetchJob> = []
+    let queued: Set<str> = []
+    let salt = std.sys.Clock.now()
+    let source_keys: Vec<str> = []
+    for k in sources.keys_view() { source_keys.push(k.clone()) }
+    for real_loc in source_keys {
+        let src = sources.lookup(real_loc) ?? ("", "", "")
+        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let key = if d.1.is_empty() { "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(d.0))[..])}" } else {
+            match try gush.integrity.parse(d.1) {
+                .Ok(i) => i.store_key()
+                .Err(_) => "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(d.0))[..])}"
+            }
+        }
+        let final_key = key.clone()
+        if src.2.starts_with("yarn-builtin:") {
+            final_key = "$key-patch-${gush.berrypatch.builtin_id(builtin_name(src.2))}"
+        } else if !src.2.is_empty() {
+            let data = std.sys.Fs.read(std.path.join(project, src.2)) ?? []
+            let h = std.enc.hex_str(std.crypto.sha256(data)[..])
+            let short: view str = h[..16]
+            final_key = "$key-patch-${short.to_owned()}"
+        }
+        keys.insert(real_loc.clone(), (key.clone(), final_key))
+        if !gush.store.has(store, key) && queued.insert(key.clone()) {
+            jobs.push(FetchJob {
+                url: d.0.clone(), auth: gush.npmrc.header_for(auth, d.0), integrity: d.1.clone(),
+                key: key.clone(), label: "${src.0}@${src.1}", bins: [], store: store.clone(), salt, base: o.dir.clone(),
+            })
+        }
+    }
+    let outs = std.tasks.for_n_bounded(jobs.len(), std.num.max(o.jobs, 1)) { i => fetch_and_store(jobs[i], i) }
+    for k in 0..outs.len() {
+        if !outs[k].ok { fail InstallError { message: outs[k].reason.clone() } }
+    }
+    // Patched copies, kept in the store under their own keys.
+    let patched_done: Set<str> = []
+    for real_loc in source_keys {
+        let src = sources.lookup(real_loc) ?? ("", "", "")
+        let kk = keys.lookup(real_loc) ?? ("", "")
+        if kk.0 == kk.1 || gush.store.has(store, kk.1) || !patched_done.insert(kk.1.clone()) { continue }
+        let base = gush.store.package_dir(store, kk.0)
+        let tmp_root = std.path.join(store, "tmp")
+        std.sys.Fs.make_dir_all(tmp_root)?
+        let tmp = std.path.join(tmp_root, "patch-${kk.1}-$salt")
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
+        gush.store.copy_tree(base, tmp)?
+        let problem = if src.2.starts_with("yarn-builtin:") { gush.berrypatch.apply_builtin(tmp, builtin_name(src.2), src.1) } else { apply_patch(tmp, std.path.join(project, src.2)) }
+        if !problem.is_empty() {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            fail InstallError { message: "could not apply ${src.2} to ${src.0}@${src.1}: $problem" }
+        }
+        let final_dir = gush.store.package_dir(store, kk.1)
+        std.sys.Fs.make_dir_all(std.path.parent(final_dir) ?? store.clone())?
+        std.sys.Fs.rename(tmp, final_dir) catch {
+            std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_tree(tmp) }
+        }
+    }
+
+    // What Yarn would unplug (PnpLinker.shouldBeUnplugged), and whether ESM needs the loader.
+    let meta = read_dependencies_meta(pj)
+    let facts: Map<str, PkgFacts> = Map.new()
+    let inp = gush.berrypnp.Input { project: project.clone(), lock: lock.clone(), roots: roots.clone(), order: order.clone() }
+    folders.for_each { loc, f => inp.folders.insert(loc.clone(), f.clone()) }
+    for f in inp.folders.keys_view() {
+        let wpj = std.sys.Fs.read(std.path.join(std.path.join(project, inp.folders.lookup(f) ?? ""), "package.json")) ?? []
+        let t: Option<str> = try { std.json.Cursor.new(wpj).str_or("type", "")? }
+        if (t ?? "") == "module" { inp.esm_needed = true }
+    }
+    let out = gush.lock.Lock { version: 3, state_file: ".yarn/.gush-state" }
+    let _r: Option<()> = try {
+        gush.lock.read_specs(std.json.Cursor.new(pj), mut out.root_specs)?
+    }
+    let unplugged_names: Set<str> = []
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        if p.soft { continue }
+        let is_virtual = p.reference.starts_with("virtual:")
+        // Packages with peers stand for their virtual instances; they are never unplugged.
+        if !is_virtual && !p.peers.is_empty() { continue }
+        let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        let off = disabled.contains(real_loc)
+        let kk = keys.lookup(real_loc) ?? ("", "")
+        let dir = gush.store.package_dir(store_real, kk.1)
+        if !off && !facts.contains(real_loc) { facts.insert(real_loc.clone(), read_facts(dir)) }
+        let fx = if off { PkgFacts {} } else { facts.lookup(real_loc) ?? PkgFacts {} }
+        if fx.module_type { inp.esm_needed = true }
+        let (built, unplug_meta) = dependency_meta(meta, p.name, p.version)
+        let has_build = !fx.scripts.is_empty() || (fx.binding_gyp && !fx.scripts.contains("install"))
+        let build_runs = has_build && built != "false" && (scripts_enabled || built == "true") && !off
+        let unplug = if !unplug_meta.is_empty() { unplug_meta == "true" }
+            else if p.name == "open" || p.name == "opn" { true }
+            else if !p.conditions.is_empty() { true }
+            else if !fx.prefer_unplugged.is_empty() { fx.prefer_unplugged == "true" }
+            else { build_runs || fx.extract_hint }
+        if !off { inp.dirs.insert(real_loc.clone(), dir) }
+        if !unplug { continue }
+        inp.unplugged.insert(loc.clone())
+        let slug = gush.berrypnp.slug(loc)
+        unplugged_names.insert(slug.clone())
+        if off { continue }
+        let src = sources.lookup(real_loc) ?? ("", "", "")
+        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let rel = "${s.unplugged_folder}/$slug/node_modules/${p.name}"
+        out.entries.push(gush.lock.Entry {
+            path: rel.clone(), name: src.0.clone(), version: src.1.clone(), resolved: d.0.clone(), integrity: d.1.clone(),
+            has_install_script: build_runs, patch_file: src.2.clone(),
+        })
+        // Yarn marks a finished unplugged copy with `.ready` (and copies it again without one).
+        out.after_files.push(("$rel/.ready", ""))
+    }
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        if !p.soft { continue }
+        let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if !inp.folders.contains(real_loc) {
+            fail InstallError { message: "${p.locator} comes from a source gush can't install from yarn.lock yet" }
+        }
+    }
+
+    // Write the PnP files; the unplugged copies follow from the entries.
+    let gen = gush.berrypnp.generate(inp, s)
+    gush.berrypnp.write(project, gen)?
+    let ws_folders: Vec<str> = []
+    folders.for_each { _, f => ws_folders.push(f.clone()) }
+    remove_node_modules(project, ws_folders)?
+    // Stale unplugged folders go, as Yarn removes them.
+    let up = std.path.join(project, s.unplugged_folder)
+    if unplugged_names.len() == 0 {
+        if std.sys.Fs.exists(up)? { std.sys.Fs.remove_tree(up)? }
+    } else if std.sys.Fs.exists(up)? {
+        for e in std.sys.Fs.list(up)? {
+            if !unplugged_names.contains(e.name) { std.sys.Fs.remove_tree(std.path.join(up, e.name))? }
+        }
+    }
+    let req = std.path.join(project, ".pnp.cjs")
+    out.node_options = "--require ${quote_opt(req)}"
+    if gen.loader { out.node_options.push(" --experimental-loader ${quote_opt("file://${std.path.join(project, ".pnp.loader.mjs")}")}") }
+    out
+}
+
+/// A NODE_OPTIONS value, quoted when it has spaces.
+priv fn quote_opt(s: str) -> str {
+    if s.contains(" ") { "\"${s.replace("\"", "\\\"")}\"" } else { s.clone() }
+}
