@@ -967,6 +967,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
             }
         }
     }
+    out.after_files.push(("node_modules/.yarn-state.yml", gush.berrylock.yarn_state(root_loc, kept, out.bin_links)))
     out
 }
 
