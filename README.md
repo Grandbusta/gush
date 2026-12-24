@@ -56,7 +56,7 @@ curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Gush
-git clone <this repo> gush && cd gush
+git clone https://github.com/Grandbusta/gush.git && cd gush
 blood build gush.main -o gush
 mv gush /usr/local/bin/   # or anywhere on your PATH
 ```
