@@ -34,7 +34,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading gush $version for $target..."
-if ! curl -fsSL "$base/$archive" -o "$tmp/$archive"; then
+if ! curl -fsL "$base/$archive" -o "$tmp/$archive"; then
   echo "gush: release $version has no $target binary yet (it may still be building); try again later, or set GUSH_VERSION to an earlier release" >&2
   exit 1
 fi
