@@ -1203,17 +1203,6 @@ priv fn reentry_mine(t: Tree, i: u64) -> bool {
     false
 }
 
-/// True when the project or a workspace depends on `name` directly.
-priv fn direct_of_source(t: Tree, name: str) -> bool {
-    for n in t.nodes {
-        if !n.source || n.inert { continue }
-        for d in n.deps { if d.0 == name { return true } }
-        for d in n.dev_deps { if d.0 == name { return true } }
-        for d in n.optional_deps { if d.0 == name { return true } }
-    }
-    false
-}
-
 priv fn project_id(t: Tree) -> str {
     if t.nodes.is_empty() { return "the root project" }
     let r = t.nodes[0].clone()
