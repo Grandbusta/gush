@@ -137,22 +137,3 @@ blood test --all-reaching   # unit tests
 blood check && blood lint
 blood build gush.main -o gush
 ```
-
-| File | What it does |
-|---|---|
-| `main.blood` | Command line, output |
-| `install.blood` | The install plan: diff, fetch, place, bins, scripts, state |
-| `lock.blood` | `package-lock.json` parsing |
-| `integrity.blood` | SRI hashes (sha512/sha1) |
-| `fetch.blood` | Parallel downloads with retries |
-| `unpack.blood` | Safe `.tgz` extraction |
-| `store.blood` | The shared store, clonefile/hardlink/copy |
-| `npmrc.blood` | Registry tokens from `.npmrc` |
-| `semver.blood` | npm-compatible versions and ranges |
-| `registry.blood` | Package metadata: fetch, cache, pick versions |
-| `resolve.blood` | Builds npm's dependency tree |
-| `lockwrite.blood` | Writes package-lock.json v3 |
-| `project.blood` | package.json reading and editing, workspaces |
-| `add.blood` | install / add / remove / update, git checkouts into the store |
-| `sources.blood` | git, folder and tarball dependency specs |
-| `packlist.blood` | npm's pack rules for git dependencies |
