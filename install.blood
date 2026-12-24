@@ -201,7 +201,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let final_key = key.clone()
         let (patch_id, patch_rel) = if e.link { ("", "") } else if !e.patch_file.is_empty() { (e.patch_file.clone(), e.patch_file.clone()) } else { patch_for(patches, e.name, e.version) }
         let patch_abs = ""
-        if !patch_rel.is_empty() {
+        if patch_rel.starts_with("yarn-builtin:") {
+            // Yarn's built-in compatibility patches (embedded; see berrypatch.blood).
+            patch_abs = patch_rel.clone()
+            final_key = "$key-patch-${gush.berrypatch.builtin_id(builtin_name(patch_rel))}"
+        } else if !patch_rel.is_empty() {
             patch_abs = std.path.join(std.sys.Fs.resolve(o.dir) ?? o.dir.clone(), patch_rel)
             let data = std.sys.Fs.read(patch_abs) catch {
                 std.sys.IoError { .. } => fail InstallError { message: "${e.name}@${e.version}: patch file $patch_rel (from patchedDependencies) is missing" }
@@ -406,7 +410,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let tmp = std.path.join(tmp_root, "patch-${w.key}-$salt")
         if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
         gush.store.copy_tree(base, tmp)?
-        let problem = apply_patch(tmp, w.patch)
+        let problem = if w.patch.starts_with("yarn-builtin:") { gush.berrypatch.apply_builtin(tmp, builtin_name(w.patch), w.entry.version) } else { apply_patch(tmp, w.patch) }
         if !problem.is_empty() {
             let _ = try std.sys.Fs.remove_tree(tmp)
             fail InstallError { message: "could not apply ${w.patch_rel} to ${w.entry.name}@${w.entry.version}: $problem" }
@@ -840,6 +844,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         gush.lock.read_spec_pairs(c, "resolutions", mut rules)?
     }
     gush.berrylock.apply_resolutions(mut lock, rules, root_loc)
+    gush.berrylock.apply_compat_patches(mut lock)
     let ws_locs: Vec<str> = [root_loc.clone()]
     let folders: Map<str, str> = Map.new()
     folders.insert(root_loc.clone(), "")
@@ -941,8 +946,8 @@ priv fn peer_list(p: gush.berrylock.BPkg) -> Vec<str> {
 }
 
 /// A Berry package's registry source (name, version) and patch file ("" if none). Yarn's
-/// built-in compatibility patches (`optional!builtin<...>`) only matter under Plug'n'Play and
-/// are not applied.
+/// built-in compatibility patches (`optional!builtin<compat/...>`) come back as
+/// `yarn-builtin:<name>`.
 priv fn berry_source(p: gush.berrylock.BPkg) -> (str, str, str) fails { InstallError } {
     let r = gush.berrylock.devirtualize(p.reference)
     if r.starts_with("npm:") {
@@ -970,7 +975,9 @@ priv fn berry_source(p: gush.berrylock.BPkg) -> (str, str, str) fails { InstallE
         let (bn, br) = gush.berrylock.split_locator(base)
         if !br.starts_with("npm:") { fail InstallError { message: "${p.locator}: gush only patches registry packages" } }
         let ver_view: view str = br[4..]
-        let file = if patch_path.contains("builtin<") { "" }
+        let file = if patch_path.starts_with("optional!builtin<compat/") || patch_path.starts_with("builtin<compat/") {
+                "yarn-builtin:${patch_path.replace("optional!", "").replace("builtin<compat/", "").replace(">", "")}" }
+            else if patch_path.contains("builtin<") { "" }
             else if patch_path.starts_with("~/") { let x: view str = patch_path[2..]
                 x.to_owned() }
             else { std.path.normalize(patch_path) }
@@ -1003,6 +1010,12 @@ pub fn read_patches(manifest: [u8]) -> Vec<(str, str)> {
         }
     }
     out
+}
+
+/// `yarn-builtin:typescript` -> `typescript`.
+priv fn builtin_name(marker: str) -> str {
+    let v: view str = marker[13..]
+    v.to_owned()
 }
 
 /// The patch for `name@version`: an exact `name@version` entry first, then a `name@range`

@@ -110,6 +110,22 @@ pub fn apply_resolutions(mut lock: BLock, rules: [(str, str)], root: str) {
     }
 }
 
+/// Yarn's plugin-compat wraps every `fsevents`, `resolve` and `typescript` dependency in its
+/// built-in patch (`name@patch:name@<range>#optional!builtin<compat/name>`); the lockfile keeps
+/// the dependency unwrapped, so the wrap is redone here wherever the lockfile has it.
+pub fn apply_compat_patches(mut lock: BLock) {
+    for p in mut lock.pkgs {
+        for d in mut p.deps {
+            if d.0 != "fsevents" && d.0 != "resolve" && d.0 != "typescript" { continue }
+            let cand = "${d.0}@patch:${patch_enc(d.1)}#optional!builtin<compat/${d.0}>"
+            if lock.res.contains(cand) { d.1 = cand }
+        }
+    }
+}
+
+/// Yarn's range encoding (structUtils.makeRange) for a patch source.
+pub fn patch_enc(s: str) -> str { s.replace("%", "%25").replace(":", "%3A").replace("#", "%23") }
+
 priv fn name_of(key: str) -> str { split_locator(key).0 }
 priv fn range_of(key: str) -> str { split_locator(key).1 }
 
