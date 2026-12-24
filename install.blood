@@ -64,6 +64,25 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         gush.lock.LockError.Json { at, expected } => fail InstallError { message: "package-lock.json is not valid JSON (at byte $at, expected $expected)" },
     }
 
+    // npm ci refuses a lockfile that no longer matches package.json; so does gush.
+    let manifest_path = std.path.join(o.dir, "package.json")
+    if !std.sys.Fs.exists(manifest_path)? {
+        fail InstallError { message: "no package.json in ${o.dir}" }
+    }
+    let manifest_specs: Map<str, str> = Map.new()
+    let manifest_text = std.sys.Fs.read(manifest_path)?
+    let read_ok = try {
+        gush.lock.read_specs(std.json.Cursor.new(manifest_text), mut manifest_specs)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !read_ok { fail InstallError { message: "package.json is not valid JSON" } }
+    let drift = gush.lock.spec_mismatch(manifest_specs, lock.root_specs)
+    if !drift.is_empty() {
+        fail InstallError { message: "package.json and package-lock.json are out of sync: $drift.\nRun `npm install` to update the lockfile, then run gush again." }
+    }
+
     // 1. Decide what belongs in node_modules.
     let wants: Vec<Want> = []
     let desired: Map<str, str> = Map.new()
@@ -425,7 +444,7 @@ pub fn clean_rel(p: str) -> str {
     std.path.normalize(p)
 }
 
-priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { std.sys.Fs, gush.store.Sys } fails { std.sys.IoError } {
     if cmd.is_empty() || cmd.contains("/") || cmd == ".." { return }
     let bin_dir = std.path.join(std.path.join(root, gush.lock.parent_modules_dir(e.path)), ".bin")
     std.sys.Fs.make_dir_all(bin_dir)?
@@ -433,6 +452,7 @@ priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { s
     remove_path(link)?
     let rel = "../${e.name}/${clean_rel(target)}"
     std.sys.Fs.symlink(rel, link)?
+    gush.store.make_executable(std.path.join(bin_dir, rel))
 }
 
 /// The (event, script) pairs to run for a package, in order, from its package.json.

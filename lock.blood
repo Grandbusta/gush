@@ -30,6 +30,8 @@ pub struct Entry {
 pub struct Lock {
     pub version: u64
     pub root_name: str = ""
+    /// The project's declared dependencies as the lockfile recorded them: "group name" -> spec.
+    pub root_specs: Map<str, str> = Map.new()
     pub entries: Vec<Entry> = []
 }
 
@@ -58,16 +60,24 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
         fail LockError.Unsupported { version }
     }
     let lock = Lock { version }
+    // Workspace folders ("packages/a") carry the bins of their link entries.
+    let ws_bins: Map<str, Vec<(str, str)>> = Map.new()
     let pk = packages
     while pk.next_field()? is .Some(f) {
         let key = std.text.from_utf8_slice(f.key_raw) ?? ""
         let v = f.value
         if key.is_empty() {
             lock.root_name = v.str_or("name", "")?
+            read_specs(v, mut lock.root_specs)?
             continue
         }
         // Workspace sources ("packages/a") are already on disk; only node_modules paths install.
         if !key.starts_with("node_modules/") && !key.contains("/node_modules/") {
+            if v.opt_field("bin")? is .Some(b) {
+                let bins: Vec<(str, str)> = []
+                read_bins(b, v.str_or("name", name_from_path(key))?, mut bins)?
+                ws_bins.insert(key.clone(), bins)
+            }
             continue
         }
         let e = Entry {
@@ -102,6 +112,11 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
         }
         lock.entries.push(move e)
     }
+    for e in mut lock.entries {
+        if e.link && e.bins.is_empty() {
+            if ws_bins.get_view(e.resolved) is .Some(b) { e.bins = b.to_owned() }
+        }
+    }
     lock
 }
 
@@ -114,6 +129,46 @@ priv fn read_strs(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } 
     while it.next_elem()? is .Some(x) {
         out.push(x.as_str()?)
     }
+}
+
+/// The dependency groups that must agree between package.json and the lockfile.
+pub const SPEC_GROUPS: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+
+/// Reads every dependency group of a package.json-shaped object into "group name" -> spec.
+pub fn read_specs(c: std.json.Cursor, mut out: Map<str, str>) fails { std.json.Bad } {
+    for group in SPEC_GROUPS {
+        if c.opt_field(group)? is .Some(d) {
+            let it = d
+            while it.next_field()? is .Some(f) {
+                let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+                let spec = if f.value.kind()? == std.json.Kind.Str { f.value.as_str()? } else { "" }
+                out.insert("$group $name", spec)
+            }
+        }
+    }
+}
+
+/// The first difference between package.json's declared dependencies and the lockfile's,
+/// as a sentence, or empty when they agree.
+pub fn spec_mismatch(manifest: Map<str, str>, locked: Map<str, str>) -> str {
+    let found = ""
+    manifest.for_each { k, v =>
+        if found.is_empty() {
+            match locked.lookup(k) {
+                .Some(lv) => {
+                    if lv != v { found = "$k is \"$v\" in package.json but \"$lv\" in package-lock.json" }
+                }
+                .None => { found = "$k is in package.json but not in package-lock.json" }
+            }
+        }
+    }
+    if !found.is_empty() { return found }
+    locked.for_each { k, _ =>
+        if found.is_empty() && !manifest.contains(k) {
+            found = "$k is in package-lock.json but no longer in package.json"
+        }
+    }
+    found
 }
 
 priv fn read_keys(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
@@ -233,6 +288,20 @@ test "v1 lockfiles are reported as unsupported" {
         LockError.Json { .. } => 99,
     }
     assert v == 1
+}
+
+test "spots package.json drift" {
+    let m: Map<str, str> = Map.new()
+    let l: Map<str, str> = Map.new()
+    m.insert("dependencies a", "^1.0.0")
+    l.insert("dependencies a", "^1.0.0")
+    assert spec_mismatch(m, l).is_empty()
+    m.insert("devDependencies b", "^2.0.0")
+    assert spec_mismatch(m, l).contains("not in package-lock.json")
+    l.insert("devDependencies b", "^1.0.0")
+    assert spec_mismatch(m, l).contains("\"^1.0.0\" in package-lock.json")
+    m.remove("devDependencies b")
+    assert spec_mismatch(m, l).contains("no longer in package.json")
 }
 
 test "path helpers" {

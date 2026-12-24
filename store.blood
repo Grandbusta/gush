@@ -4,6 +4,25 @@ namespace gush.store
 shareable extern service Sys {
     /// macOS `clonefile(2)`: a copy-on-write clone of a file or a whole folder tree.
     fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
+    /// POSIX `chmod(2)`.
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+/// Makes the file at `path` executable by everyone who can read it (like `chmod +x`).
+/// Best effort: missing files are left alone.
+pub fn make_executable(path: str) needs { std.sys.Fs, Sys } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return
+    }
+    let mode = st.mode.to_u32() & 0o7777
+    if (mode & 0o111) == 0o111 { return }
+    let want = mode | ((mode & 0o444) >> 2)
+    provide { std.mem.Arena } {
+        let _done: Option<i32> = try {
+            let p = std.ffi.CStr.from_str(path)?
+            Sys.chmod(p, want)?
+        }
+    }
 }
 
 /// How a package got from the store into a project.

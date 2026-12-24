@@ -2,7 +2,7 @@ Package {
     name: "gush"
     version: "0.1.0"
     entry: "gush.main"
-    ffi: Ffi { symbols: ["clonefile"] }
+    ffi: Ffi { symbols: ["clonefile", "chmod"] }
     deps: [
         Dep { name: "tar", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
