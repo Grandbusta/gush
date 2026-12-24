@@ -57,15 +57,22 @@ pub struct Args {
     pub exact: bool = false
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
+    /// Options of the inspection commands (ls, why, outdated, audit, licenses, sbom).
+    pub flags: Vec<str> = []
     pub error: str = ""
 }
 
 /// Gush's own command names (anything else is taken as a script name).
 pub fn is_command(t: str) -> bool {
-    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version"] {
+    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version", "ls", "list", "why", "explain", "outdated", "audit", "licenses", "sbom"] {
         if c == t { return true }
     }
     false
+}
+
+/// Commands that report on the installed tree.
+pub fn is_inspect(c: str) -> bool {
+    c == "ls" || c == "list" || c == "why" || c == "explain" || c == "outdated" || c == "audit" || c == "licenses" || c == "sbom"
 }
 
 /// Turns argv (without the program name) into [[Args]].
@@ -98,6 +105,10 @@ pub fn parse_args(argv: [str]) -> Args {
         }
         if runner && !t.starts_with("-") {
             a.target = t
+            continue
+        }
+        if is_inspect(a.command) && t.starts_with("-") && t != "-C" && t != "--dir" && t != "-h" && t != "--help" {
+            a.flags.push(t)
             continue
         }
         if t == "--omit=dev" || t == "--production" || t == "--prod" {
@@ -154,6 +165,8 @@ pub fn parse_args(argv: [str]) -> Args {
     if a.command == "rm" || a.command == "uninstall" || a.command == "un" || a.command == "r" { a.command = "remove" }
     if a.command == "up" || a.command == "upgrade" { a.command = "update" }
     if a.command == "x" || a.command == "dlx" { a.command = "exec" }
+    if a.command == "list" { a.command = "ls" }
+    if a.command == "explain" { a.command = "why" }
     if a.command == "exec" && a.target.is_empty() && a.error.is_empty() { a.error = "exec needs a command to run" }
     if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
     if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
@@ -176,6 +189,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if a.command == "store" { return store_command(a.sub) }
     if a.command == "run" || a.command == "run-script" { return run_command(a) }
+    if a.command == "ls" || a.command == "why" || a.command == "licenses" || a.command == "sbom" {
+        return gush.inspect.main(a.command, a.install.dir, a.packages, a.flags)
+    }
     // Network setup shared by everything that downloads: proxy, extra CA certificates.
     let net = net_setup(a.install.dir) catch {
         gush.proxy.ProxyError { message } => {

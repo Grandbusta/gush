@@ -1,0 +1,1222 @@
+namespace gush.inspect
+
+// The installed dependency tree, read from disk: the project, its workspaces, and every
+// package folder reachable from them by Node's resolution rules (so it works for npm, Yarn
+// and Bun's hoisted layouts as well as pnpm's symlinked one).
+
+/// Something that keeps the tree from being read.
+@derive(Show)
+pub struct InspectError {
+    pub message: str
+}
+
+/// One dependency edge: what a package asks for and what it gets.
+pub struct Dep {
+    pub name: str
+    pub spec: str
+    /// `prod`, `dev`, `optional`, `peer`, `peerOptional` or `workspace`.
+    pub kind: str
+    /// The package it resolves to, or `std.u64.MAX` when missing.
+    pub to: u64 = std.u64.MAX
+    /// Resolved through a symlink to a folder outside any node_modules (a workspace or
+    /// `link:` dependency).
+    pub link: bool = false
+    /// The installed version doesn't satisfy `spec`.
+    pub invalid: bool = false
+    /// It doesn't, but the project overrides this package (`overrides`, `resolutions`,
+    /// `pnpm.overrides`).
+    pub overridden: bool = false
+}
+
+/// One installed package folder.
+pub struct Pkg {
+    /// Absolute folder, symlinks resolved.
+    pub real: str
+    /// The folder relative to the project ("" for the project itself).
+    pub loc: str
+    /// The name it's installed under (the alias for `npm:` aliases).
+    pub name: str
+    pub pkg_name: str = ""
+    pub version: str = ""
+    pub license: str = ""
+    pub author: str = ""
+    pub homepage: str = ""
+    pub description: str = ""
+    pub resolved: str = ""
+    pub integrity: str = ""
+    pub root: bool = false
+    pub workspace: bool = false
+    pub extraneous: bool = false
+    pub dev: bool = false
+    pub optional: bool = false
+    pub peer: bool = false
+    pub dev_optional: bool = false
+    pub deps: Vec<Dep> = []
+    /// For extraneous packages: the package whose folder holds it.
+    pub holder: u64 = std.u64.MAX
+    pub has_manifest: bool = true
+}
+
+pub struct Tree {
+    /// The project folder, symlinks resolved.
+    pub dir: str
+    pub pkgs: Vec<Pkg> = []
+    pub by_real: Map<str, u64> = Map.new()
+    pub workspaces: Vec<u64> = []
+    /// Edges into each package: (from package, index into its deps).
+    pub ins: Vec<Vec<(u64, u64)>> = []
+    pub catalogs: gush.project.Catalogs = gush.project.Catalogs {}
+    /// Which lockfile the project has (`package-lock.json`, `pnpm-lock.yaml`, ...), or "".
+    pub lockfile: str = ""
+    /// Package names the project overrides.
+    pub overridden: Vec<str> = []
+}
+
+const NONE: u64 = 18446744073709551615
+
+/// Reads the installed tree of the project in `dir`.
+pub fn load(dir: str) -> Tree needs { std.sys.Fs } fails { InspectError } {
+    let root_real = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir }) catch {
+        std.sys.IoError { .. } => fail InspectError { message: "can't find the folder $dir" }
+    }
+    let manifest = std.sys.Fs.read(std.path.join(root_real, "package.json")) catch {
+        std.sys.IoError { .. } => fail InspectError { message: "no package.json in $root_real" }
+    }
+    let t = Tree { dir: root_real.clone() }
+    t.catalogs = gush.project.catalogs(manifest)
+    for f in ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lock", "yarn.lock"] {
+        if t.lockfile.is_empty() && (std.sys.Fs.exists(std.path.join(root_real, f)) ?? false) { t.lockfile = f.clone() }
+    }
+    let ws_yaml = std.sys.Fs.read(std.path.join(root_real, "pnpm-workspace.yaml")) ?? []
+    read_yaml_catalogs(ws_yaml, mut t.catalogs)
+    t.overridden = override_names(manifest, ws_yaml)
+    let root = add_pkg(mut t, root_real.clone(), "")
+    t.pkgs[root].root = true
+    // Workspaces: package.json `workspaces`, or pnpm-workspace.yaml `packages`.
+    let globs = gush.project.workspace_globs(manifest)
+    if globs.is_empty() { globs = yaml_packages(ws_yaml) }
+    let kept: Vec<str> = []
+    for g in globs { if !g.starts_with("!") && g != "." && g != "./" { kept.push(g.clone()) } }
+    for folder in gush.project.expand_workspaces(root_real, kept) {
+        let real = std.sys.Fs.resolve(std.path.join(root_real, folder)) ?? std.path.join(root_real, folder)
+        if t.by_real.contains(real) { continue }
+        let w = add_pkg(mut t, real, "")
+        t.pkgs[w].workspace = true
+        t.workspaces.push(w)
+    }
+    // Resolve every package's dependencies, breadth first from the project.
+    let at: u64 = 0
+    while at < t.pkgs.len() {
+        resolve_deps(mut t, at)
+        at += 1
+        if at == t.pkgs.len() { find_extraneous(mut t) }
+    }
+    mark_extraneous(mut t)
+    finish(mut t)
+    read_lock_info(mut t)
+    t
+}
+
+/// Adds the package folder `real` (if new) and returns its index. `name` is the name it's
+/// installed under ("" = its package.json name).
+priv fn add_pkg(mut t: Tree, real: str, name: str) -> u64 needs { std.sys.Fs } {
+    if t.by_real.lookup(real) is .Some(i) { return i }
+    let loc = rel_loc(t.dir, real)
+    let p = Pkg { real: real.clone(), loc, name: name.clone() }
+    let text = std.sys.Fs.read(std.path.join(real, "package.json")) ?? []
+    if text.is_empty() { p.has_manifest = false }
+    read_info(text, mut p)
+    if p.name.is_empty() { p.name = if p.pkg_name.is_empty() { std.path.file_name(real) ?? "" } else { p.pkg_name.clone() } }
+    let i = t.pkgs.len()
+    t.pkgs.push(p)
+    t.ins.push([])
+    t.by_real.insert(real.clone(), i)
+    i
+}
+
+/// `real` relative to the project folder.
+pub fn rel_loc(root: str, real: str) -> str {
+    if real == root { return "" }
+    if real.starts_with("$root/") {
+        let tail: view str = real[root.len() + 1..]
+        return tail.to_owned()
+    }
+    std.path.relative(root, real)
+}
+
+/// Name, version, license and other facts from a package.json.
+priv fn read_info(text: [u8], mut p: Pkg) {
+    if text.is_empty() { return }
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        p.pkg_name = c.str_or("name", "")?
+        p.version = c.str_or("version", "")?
+        p.description = c.str_or("description", "")?
+        p.homepage = c.str_or("homepage", "")?
+        p.license = license_of(c)?
+        if c.opt_field("author")? is .Some(a) {
+            if a.kind()? == std.json.Kind.Str { p.author = a.as_str()? }
+            else if a.kind()? == std.json.Kind.Object { p.author = a.str_or("name", "")? }
+        }
+        if p.resolved.is_empty() { p.resolved = c.str_or("_resolved", "")? }
+        if p.integrity.is_empty() { p.integrity = c.str_or("_integrity", "")? }
+    }
+}
+
+/// The `license` field (a string or `{ "type": ... }`), or the old `licenses` array joined
+/// with " OR ". Empty when there's none.
+pub fn license_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.opt_field("license")? is .Some(l) {
+        if l.kind()? == std.json.Kind.Str { return l.as_str()? }
+        if l.kind()? == std.json.Kind.Object { return l.str_or("type", "")? }
+    }
+    if c.opt_field("licenses")? is .Some(ls) {
+        let names: Vec<str> = []
+        if ls.kind()? == std.json.Kind.Array {
+            let it = ls
+            while it.next_elem()? is .Some(x) {
+                if x.kind()? == std.json.Kind.Str { names.push(x.as_str()?) }
+                else if x.kind()? == std.json.Kind.Object { names.push(x.str_or("type", "")?) }
+            }
+        } else if ls.kind()? == std.json.Kind.Str {
+            names.push(ls.as_str()?)
+        } else if ls.kind()? == std.json.Kind.Object {
+            names.push(ls.str_or("type", "")?)
+        }
+        return std.text.join(names, " OR ")
+    }
+    ""
+}
+
+/// A package's dependency list as npm builds its edges: peer, peerOptional, prod, optional
+/// and (for the project and workspaces) dev, a later group replacing an earlier entry.
+pub fn manifest_deps(text: [u8], top: bool) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        let peer_opt: Vec<str> = []
+        if c.opt_field("peerDependenciesMeta")? is .Some(meta) {
+            if meta.kind()? == std.json.Kind.Object {
+                let it = meta
+                while it.next_field()? is .Some(f) {
+                    if f.value.kind()? == std.json.Kind.Object && f.value.bool_or("optional", false)? {
+                        peer_opt.push(std.text.from_utf8_slice(f.key_raw) ?? "")
+                    }
+                }
+            }
+        }
+        let peers: Vec<(str, str)> = []
+        gush.lock.read_spec_pairs(c, "peerDependencies", mut peers)?
+        for p in peers { if !peer_opt.contains(p.0) { put_dep(mut out, p.0, p.1, "peer") } }
+        for p in peers { if peer_opt.contains(p.0) { put_dep(mut out, p.0, p.1, "peerOptional") } }
+        let prod: Vec<(str, str)> = []
+        gush.lock.read_spec_pairs(c, "dependencies", mut prod)?
+        for p in prod { put_dep(mut out, p.0, p.1, "prod") }
+        let opt: Vec<(str, str)> = []
+        gush.lock.read_spec_pairs(c, "optionalDependencies", mut opt)?
+        for p in opt { put_dep(mut out, p.0, p.1, "optional") }
+        if top {
+            let dev: Vec<(str, str)> = []
+            gush.lock.read_spec_pairs(c, "devDependencies", mut dev)?
+            for p in dev { put_dep(mut out, p.0, p.1, "dev") }
+        }
+    }
+    out
+}
+
+priv fn put_dep(mut out: Vec<(str, str, str)>, name: str, spec: str, kind: str) {
+    out.retain { d => d.0 != name }
+    out.push((name.clone(), spec.clone(), kind.clone()))
+}
+
+/// Resolves package `i`'s dependencies to installed folders.
+priv fn resolve_deps(mut t: Tree, i: u64) needs { std.sys.Fs } {
+    let real = t.pkgs[i].real.clone()
+    let top = t.pkgs[i].root || t.pkgs[i].workspace
+    let text = std.sys.Fs.read(std.path.join(real, "package.json")) ?? []
+    let wanted = manifest_deps(text, top)
+    let deps: Vec<Dep> = []
+    // The project depends on each workspace (npm's `workspace` edges).
+    if t.pkgs[i].root {
+        for w in t.workspaces.clone() {
+            let d = Dep { name: t.pkgs[w].name.clone(), spec: "file:${t.pkgs[w].loc}", kind: "workspace", to: w, link: true }
+            deps.push(d)
+        }
+    }
+    for want in wanted {
+        let (name, spec, kind) = want
+        let dup = false
+        for d in deps { if d.name == name { dup = true } }
+        if dup { continue }
+        let d = Dep { name: name.clone(), spec: spec.clone(), kind: kind.clone() }
+        let found = find_dep(real, name, t.dir)
+        if !found.is_empty() {
+            let target = std.sys.Fs.resolve(found) ?? found.clone()
+            let is_link = match try std.sys.Fs.lstat(found) {
+                .Ok(st) => st.kind is .Symlink
+                .Err(_) => false
+            }
+            let rel = rel_loc(t.dir, target)
+            d.link = is_link && !rel.starts_with("node_modules/") && !rel.contains("/node_modules/")
+            d.to = add_pkg(mut t, target, name)
+            d.invalid = !satisfied(t, d.to, name, spec)
+            if d.invalid && t.overridden.contains(name) {
+                d.invalid = false
+                d.overridden = true
+            }
+        }
+        deps.push(d)
+    }
+    for k in 0..deps.len() {
+        if deps[k].to != NONE { t.ins[deps[k].to].push((i, k)) }
+    }
+    t.pkgs[i].deps = deps
+}
+
+/// Node's lookup: `<dir>/node_modules/<name>` from the package's folder up to the project.
+pub fn find_dep(from: str, name: str, stop: str) -> str needs { std.sys.Fs } {
+    let dir = from.clone()
+    loop {
+        let base = std.path.file_name(dir) ?? ""
+        if base != "node_modules" {
+            let cand = std.path.join(std.path.join(dir, "node_modules"), name)
+            if std.sys.Fs.exists(cand) ?? false { return cand }
+        }
+        if dir == stop || dir == "/" || dir.is_empty() { return "" }
+        let up = std.path.parent(dir) ?? "/"
+        if up == dir { return "" }
+        dir = up
+    }
+}
+
+/// The names of packages the project overrides: npm `overrides` (at any depth), Yarn
+/// `resolutions`, pnpm `pnpm.overrides` and pnpm-workspace.yaml `overrides`.
+pub fn override_names(manifest: [u8], ws_yaml: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        if c.opt_field("overrides")? is .Some(o) { override_keys(o, mut out)? }
+        if c.opt_field("resolutions")? is .Some(o) { override_keys(o, mut out)? }
+        if c.opt_field("pnpm")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Object {
+                if p.opt_field("overrides")? is .Some(o) { override_keys(o, mut out)? }
+            }
+        }
+    }
+    if !ws_yaml.is_empty() {
+        let _y: Option<()> = try {
+            let doc = yaml.parse_bytes(ws_yaml)?
+            if doc.root_id() is .Some(root) {
+                if doc.get(root, "overrides") is .Some(o) {
+                    for kv in yaml_pairs(doc, o) { push_override(mut out, kv.0) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn override_keys(o: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    if o.kind()? != std.json.Kind.Object { return }
+    let it = o
+    while it.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if key == "." { continue }
+        push_override(mut out, key)
+        if f.value.kind()? == std.json.Kind.Object { override_keys(f.value, mut out)? }
+    }
+}
+
+/// `foo`, `foo@1`, `**/foo`, `parent/foo`, `bar>foo`, `@s/x@^2` -> the overridden name.
+priv fn push_override(mut out: Vec<str>, key: str) {
+    let k = key.clone()
+    let gt = std.text.rfind(k, ">") ?? std.u64.MAX
+    if gt != std.u64.MAX {
+        let tail: view str = k[gt + 1..]
+        k = tail.to_owned()
+    }
+    // Yarn paths: the last package in `a/b/@s/c`.
+    let parts = k.split("/")
+    if parts.len() > 1 {
+        let n = parts.len()
+        k = if n >= 2 && parts[n - 2].starts_with("@") { "${parts[n - 2]}/${parts[n - 1]}" } else { parts[n - 1].clone() }
+    }
+    let (name, _) = gush.project.split_spec(k)
+    if !name.is_empty() && !out.contains(name) { out.push(name) }
+}
+
+/// Does package `to` satisfy `spec` (as asked for under `name`)?
+priv fn satisfied(t: Tree, to: u64, name: str, spec: str) -> bool {
+    let p = t.pkgs[to].clone()
+    if !p.has_manifest { return false }
+    let s = spec.trim()
+    if s.starts_with("catalog:") {
+        s = gush.project.expand_catalog(name, s, t.catalogs) catch {
+            gush.project.ProjectError { .. } => return true
+        }
+    }
+    if s.starts_with("npm:") {
+        let rest_view: view str = s[4..]
+        let (real, range) = gush.project.split_spec(rest_view.to_owned())
+        if real != p.pkg_name { return false }
+        s = range
+    }
+    if s.is_empty() || s == "*" { return true }
+    if !gush.semver.is_range(s) { return true }
+    if p.version.is_empty() { return false }
+    gush.semver.satisfies_str(s, p.version)
+}
+
+/// Every real package folder under the project's (and workspaces') node_modules, so
+/// folders nothing depends on are part of the tree too.
+priv fn find_extraneous(mut t: Tree) needs { std.sys.Fs } {
+    let holders: Vec<u64> = [0]
+    for w in t.workspaces { holders.push(w) }
+    let k: u64 = 0
+    while k < holders.len() {
+        let h = holders[k]
+        k += 1
+        let nm = std.path.join(t.pkgs[h].real, "node_modules")
+        for folder in package_folders(nm) {
+            let real = std.sys.Fs.resolve(folder) ?? folder.clone()
+            let i = add_pkg(mut t, real, "")
+            // Nested node_modules of a package inside this project's tree.
+            if !holders.contains(i) { holders.push(i) }
+        }
+    }
+}
+
+/// npm's "extraneous": packages the project doesn't reach (an optional peer dependency
+/// alone doesn't keep a package), each listed under the package whose folder holds it.
+priv fn mark_extraneous(mut t: Tree) {
+    let kept = reach(t, ["peerOptional"])
+    for i in 0..t.pkgs.len() {
+        if kept.contains(i) || t.pkgs[i].root || t.pkgs[i].workspace { continue }
+        t.pkgs[i].extraneous = true
+        let real = t.pkgs[i].real.clone()
+        let cut = std.text.rfind(real, "/node_modules/") ?? std.u64.MAX
+        let holder: u64 = 0
+        if cut != std.u64.MAX {
+            let up: view str = real[..cut]
+            holder = t.by_real.lookup(up.to_owned()) ?? 0
+        }
+        t.pkgs[i].holder = holder
+    }
+}
+
+/// The real (non-symlink) package folders directly in a node_modules folder, scopes
+/// included; dot-folders (.bin, .pnpm, .cache) are skipped.
+pub fn package_folders(nm: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(nm) ?? []
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir && !e.name.starts_with(".") { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        let p = std.path.join(nm, n)
+        if n.starts_with("@") {
+            let inner: Vec<str> = []
+            for e in std.sys.Fs.list(p) ?? [] { if e.kind is .Dir && !e.name.starts_with(".") { inner.push(e.name.clone()) } }
+            inner.sort()
+            for m in inner { out.push(std.path.join(p, m)) }
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Dependency flags (dev, optional, peer) from which kinds of edges reach each package.
+priv fn finish(mut t: Tree) {
+    let prod = reach(t, ["dev"])
+    let nonopt = reach(t, ["optional", "peerOptional"])
+    let nonpeer = reach(t, ["peer", "peerOptional"])
+    let strict = reach(t, ["dev", "optional", "peerOptional"])
+    for i in 0..t.pkgs.len() {
+        if t.pkgs[i].root || t.pkgs[i].workspace || t.pkgs[i].extraneous { continue }
+        t.pkgs[i].dev = !prod.contains(i)
+        t.pkgs[i].optional = !nonopt.contains(i)
+        t.pkgs[i].peer = !nonpeer.contains(i)
+        t.pkgs[i].dev_optional = !strict.contains(i) && !t.pkgs[i].dev && !t.pkgs[i].optional
+    }
+}
+
+/// Packages reachable from the project and workspaces without crossing `skip` edges.
+pub fn reach(t: Tree, skip: Vec<str>) -> Set<u64> {
+    let seen: Set<u64> = []
+    let queue: Vec<u64> = [0]
+    seen.insert(0)
+    for w in t.workspaces {
+        if seen.insert(w) { queue.push(w) }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        for d in t.pkgs[i].deps {
+            if d.to == NONE || skip.contains(d.kind) { continue }
+            if seen.insert(d.to) { queue.push(d.to) }
+        }
+    }
+    seen
+}
+
+/// Tarball URLs and integrity hashes from the project's lockfile, for packages that don't
+/// carry them in their package.json.
+priv fn read_lock_info(mut t: Tree) needs { std.sys.Fs } {
+    let by_loc: Map<str, (str, str)> = Map.new()
+    let by_id: Map<str, (str, str)> = Map.new()
+    let hidden = std.sys.Fs.read(std.path.join(t.dir, "node_modules/.package-lock.json")) ?? []
+    let text = if hidden.is_empty() { std.sys.Fs.read(std.path.join(t.dir, t.lockfile)) ?? [] } else { hidden }
+    if t.lockfile == "package-lock.json" || t.lockfile == "npm-shrinkwrap.json" || !hidden.is_empty() {
+        npm_lock_info(text, mut by_loc)
+    } else if t.lockfile == "pnpm-lock.yaml" {
+        pnpm_lock_info(text, mut by_id)
+    } else if t.lockfile == "yarn.lock" {
+        yarn_lock_info(std.text.from_utf8_slice(text) ?? "", mut by_id)
+    } else if t.lockfile == "bun.lock" {
+        bun_lock_info(text, mut by_id)
+    }
+    for i in 0..t.pkgs.len() {
+        let p = t.pkgs[i].clone()
+        let info = match by_loc.lookup(p.loc) {
+            .Some(x) => x
+            .None => by_id.lookup("${p.pkg_name}@${p.version}") ?? ("", "")
+        }
+        if t.pkgs[i].resolved.is_empty() { t.pkgs[i].resolved = info.0.clone() }
+        if t.pkgs[i].integrity.is_empty() { t.pkgs[i].integrity = info.1.clone() }
+    }
+}
+
+priv fn npm_lock_info(text: [u8], mut out: Map<str, (str, str)>) {
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        let .Some(pk) = c.opt_field("packages")? else { return }
+        let it = pk
+        while it.next_field()? is .Some(f) {
+            if f.value.kind()? != std.json.Kind.Object { continue }
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let resolved = f.value.str_or("resolved", "")?
+            let integrity = f.value.str_or("integrity", "")?
+            if !resolved.is_empty() || !integrity.is_empty() { out.insert(key, (resolved, integrity)) }
+        }
+    }
+}
+
+priv fn pnpm_lock_info(text: [u8], mut out: Map<str, (str, str)>) {
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        let .Some(root) = doc.root_id() else { return }
+        let .Some(pk) = doc.get(root, "packages") else { return }
+        for kv in yaml_pairs(doc, pk) {
+            let (name, version) = gush.pnpmlock.split_key(kv.0)
+            let .Some(res) = doc.get(kv.1, "resolution") else { continue }
+            let integrity = match doc.get(res, "integrity") { .Some(x) => doc.as_str(x) ?? "", .None => "" }
+            let tarball = match doc.get(res, "tarball") { .Some(x) => doc.as_str(x) ?? "", .None => "" }
+            out.insert("$name@$version", (tarball, integrity))
+        }
+    }
+}
+
+priv fn yarn_lock_info(text: str, mut out: Map<str, (str, str)>) {
+    // Yarn 1: `  version "x"`, `  resolved "url#sha1"`, `  integrity sha512-...` under each
+    // entry; the entry's name comes from its first pattern.
+    let name = ""
+    let version = ""
+    let resolved = ""
+    let integrity = ""
+    for line in text.lines() {
+        if !line.starts_with(" ") && line.ends_with(":") && !line.starts_with("#") {
+            if !name.is_empty() && !version.is_empty() { out.insert("$name@$version", (resolved.clone(), integrity.clone())) }
+            let first = line.split(",")[0].trim().replace("\"", "")
+            name = gush.yarnlock.pattern_name(first)
+            version = ""
+            resolved = ""
+            integrity = ""
+            continue
+        }
+        let l = line.trim()
+        if l.starts_with("version ") { version = unquote_yarn(l, 8) }
+        else if l.starts_with("version: ") { version = unquote_yarn(l, 9) }
+        else if l.starts_with("resolved ") {
+            resolved = unquote_yarn(l, 9)
+            let hash = resolved.find("#") ?? std.u64.MAX
+            if hash != std.u64.MAX {
+                let head: view str = resolved[..hash]
+                resolved = head.to_owned()
+            }
+        }
+        else if l.starts_with("integrity ") { integrity = unquote_yarn(l, 10) }
+    }
+    if !name.is_empty() && !version.is_empty() { out.insert("$name@$version", (resolved, integrity)) }
+}
+
+priv fn unquote_yarn(l: str, from: u64) -> str {
+    let v: view str = l[from..]
+    v.to_owned().trim().replace("\"", "")
+}
+
+priv fn bun_lock_info(text: [u8], mut out: Map<str, (str, str)>) {
+    let clean = gush.bunlock.strip_trailing_commas(text)
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(clean)
+        let .Some(pk) = c.opt_field("packages")? else { return }
+        let it = pk
+        while it.next_field()? is .Some(f) {
+            if f.value.kind()? != std.json.Kind.Array { continue }
+            let parts: Vec<str> = []
+            let e = f.value
+            while e.next_elem()? is .Some(x) {
+                parts.push(if x.kind()? == std.json.Kind.Str { x.as_str()? } else { "" })
+            }
+            if parts.is_empty() { continue }
+            let (name, version) = gush.pnpmlock.split_key(parts[0])
+            let integrity = if parts.len() >= 4 { parts[3].clone() } else { "" }
+            let resolved = if parts.len() >= 2 && parts[1].starts_with("http") { parts[1].clone() } else { "" }
+            out.insert("$name@$version", (resolved, integrity))
+        }
+    }
+}
+
+/// pnpm-workspace.yaml `packages`.
+priv fn yaml_packages(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        let .Some(root) = doc.root_id() else { return out }
+        let .Some(p) = doc.get(root, "packages") else { return out }
+        if doc.kind(p) == yaml.NodeKind.Seq {
+            let c = doc.first_child(p)
+            while c is .Some(x) {
+                out.push(doc.as_str(x) ?? "")
+                c = doc.next_child(p, x)
+            }
+        }
+    }
+    out
+}
+
+/// pnpm-workspace.yaml `catalog` and `catalogs.<name>`.
+priv fn read_yaml_catalogs(text: [u8], mut c: gush.project.Catalogs) {
+    if text.is_empty() { return }
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        let .Some(root) = doc.root_id() else { return }
+        if doc.get(root, "catalog") is .Some(def) {
+            for kv in yaml_pairs(doc, def) { c.entries.push(("", kv.0.clone(), doc.as_str(kv.1) ?? "")) }
+        }
+        if doc.get(root, "catalogs") is .Some(named) {
+            for cat in yaml_pairs(doc, named) {
+                for kv in yaml_pairs(doc, cat.1) { c.entries.push((cat.0.clone(), kv.0.clone(), doc.as_str(kv.1) ?? "")) }
+            }
+        }
+    }
+}
+
+priv fn yaml_pairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        out.push((doc.as_str(key) ?? "", val))
+        k = doc.next_child(id, val)
+    }
+    out
+}
+
+/// `name@version`, or `alias@npm:real@version` for an aliased install.
+pub fn Tree.pkgid(t: Tree, i: u64) -> str {
+    let p = t.pkgs[i].clone()
+    if !p.pkg_name.is_empty() && p.pkg_name != p.name && !p.root && !p.workspace {
+        return "${p.name}@npm:${p.pkg_name}@${p.version}"
+    }
+    "${p.name}@${p.version}"
+}
+
+/// Packages matching a command-line spec: `name`, `name@range`, or a location
+/// (`node_modules/a/node_modules/b`).
+pub fn Tree.matching(t: Tree, arg: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (name, range) = gush.project.split_spec(arg)
+    for i in 0..t.pkgs.len() {
+        let p = t.pkgs[i].clone()
+        if p.loc == arg && !arg.is_empty() {
+            out.push(i)
+            continue
+        }
+        if p.name != name && p.pkg_name != name { continue }
+        if !range.is_empty() && gush.semver.is_range(range) && !gush.semver.satisfies_str(range, p.version) { continue }
+        out.push(i)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// gush ls
+
+/// What `gush ls` shows.
+pub struct LsOptions {
+    /// How deep below the direct dependencies to go (0 = direct dependencies only).
+    pub depth: u64 = 0
+    pub all: bool = false
+    pub json: bool = false
+    pub omit_dev: bool = false
+    pub only_dev: bool = false
+    pub omit_optional: bool = false
+    pub omit_peer: bool = false
+    pub unicode: bool = true
+    /// Show only branches leading to these packages.
+    pub filters: Vec<str> = []
+}
+
+/// One line of the tree: a package (deduped or not) or a missing dependency.
+pub struct Item {
+    pub pkg: u64 = 18446744073709551615
+    pub name: str = ""
+    pub spec: str = ""
+    pub from: u64 = 0
+    pub optional: bool = false
+    pub link: bool = false
+    pub deduped: bool = false
+    pub key: str = ""
+}
+
+/// The rendered tree (text or JSON) and the problems found on the way.
+pub struct LsResult {
+    pub out: str = ""
+    pub problems: Vec<str> = []
+    pub matched: bool = true
+}
+
+priv struct LsState {
+    pub seen: Set<u64>
+    pub problems: Vec<str> = []
+    pub keep: Set<u64>
+    pub filtering: bool = false
+}
+
+/// `gush ls`: the tree like `npm ls`.
+pub fn ls(t: Tree, o: LsOptions) -> LsResult {
+    let st = LsState { seen: Set.new<u64>(), keep: Set.new<u64>() }
+    st.filtering = !o.filters.is_empty()
+    let res = LsResult {}
+    if st.filtering {
+        let targets: Vec<u64> = []
+        for f in o.filters { for i in t.matching(f) { if !targets.contains(i) { targets.push(i) } } }
+        st.keep = ancestors(t, targets)
+        res.matched = !targets.is_empty()
+    }
+    st.seen.insert(0)
+    // Like npm, children are listed (and marked seen) breadth first, so a package is shown
+    // in full at its shallowest place and "deduped" deeper down.
+    let items: Vec<Item> = [Item { pkg: 0 }]
+    let kids: Vec<Vec<u64>> = [[]]
+    let levels: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < items.len() {
+        let it = items[at].clone()
+        let level = levels[at]
+        if at == 0 || expands(t, o, it, level, st) {
+            let list = children(t, o, it.pkg, mut st)
+            let ids: Vec<u64> = []
+            for c in move list {
+                ids.push(items.len())
+                items.push(c)
+                kids.push([])
+                levels.push(level + 1)
+            }
+            kids[at] = ids
+        }
+        at += 1
+    }
+    if o.json {
+        let body = json_node(t, items, kids, 0, mut st)
+        res.out = std.json.format_pretty(body) ?? body
+        res.out.push("\n")
+    } else {
+        let out = "${t.pkgid(0)} ${t.dir}\n"
+        let top = kids[0].clone()
+        if top.is_empty() {
+            out.push(if o.unicode { "└── (empty)\n" } else { "`-- (empty)\n" })
+        }
+        for k in 0..top.len() {
+            text_item(t, o, items, kids, top[k], "", k + 1 == top.len(), mut out, mut st)
+        }
+        out.push("\n")
+        res.out = out
+    }
+    res.problems = st.problems
+    res
+}
+
+/// Every package from which one of `targets` can be reached (the targets included).
+priv fn ancestors(t: Tree, targets: [u64]) -> Set<u64> {
+    let keep: Set<u64> = []
+    let queue: Vec<u64> = []
+    for x in targets { if keep.insert(x) { queue.push(x) } }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        for e in t.ins[i] { if keep.insert(e.0) { queue.push(e.0) } }
+        if t.pkgs[i].extraneous && t.pkgs[i].holder != NONE {
+            if keep.insert(t.pkgs[i].holder) { queue.push(t.pkgs[i].holder) }
+        }
+    }
+    keep
+}
+
+/// The children of package `i`, sorted, each marked deduped when listed before.
+priv fn children(t: Tree, o: LsOptions, i: u64, mut st: LsState) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let top = t.pkgs[i].root || t.pkgs[i].workspace
+    let listed: Set<u64> = []
+    for d in t.pkgs[i].deps {
+        if d.kind == "dev" && o.omit_dev { continue }
+        if top && o.only_dev && d.kind != "dev" { continue }
+        if (d.kind == "optional" || d.kind == "peerOptional") && o.omit_optional { continue }
+        if (d.kind == "peer" || d.kind == "peerOptional") && o.omit_peer { continue }
+        if d.to == NONE {
+            if st.filtering { continue }
+            let opt = d.kind == "optional" || d.kind == "peerOptional"
+            items.push(Item { name: d.name.clone(), spec: d.spec.clone(), from: i, optional: opt, key: "${d.name}@${d.spec}" })
+            continue
+        }
+        if st.filtering && !st.keep.contains(d.to) { continue }
+        if !listed.insert(d.to) { continue }
+        items.push(Item { pkg: d.to, from: i, link: d.link, key: t.pkgid(d.to) })
+    }
+    // Extraneous packages kept in this one's folder.
+    for k in 0..t.pkgs.len() {
+        if t.pkgs[k].extraneous && t.pkgs[k].holder == i && !listed.contains(k) {
+            if st.filtering && !st.keep.contains(k) { continue }
+            items.push(Item { pkg: k, from: i, key: t.pkgid(k) })
+        }
+    }
+    items.sort_by { a, b => gush.yarnlock.locale_cmp(a.key, b.key) }
+    for it in mut items {
+        if it.pkg == NONE { continue }
+        if !st.seen.insert(it.pkg) { it.deduped = true }
+    }
+    items
+}
+
+/// The text of one line, without tree drawing; records its problems.
+priv fn label(t: Tree, it: Item, mut st: LsState) -> str {
+    if it.pkg == NONE {
+        let what = if it.optional { "UNMET OPTIONAL DEPENDENCY" } else { "UNMET DEPENDENCY" }
+        if !it.optional { add_problem(mut st, "missing: ${it.name}@${it.spec}, required by ${t.pkgid(it.from)}") }
+        return "$what ${it.name}@${it.spec}"
+    }
+    let p = t.pkgs[it.pkg].clone()
+    let s = t.pkgid(it.pkg)
+    if it.deduped { s.push(" deduped") }
+    let inv = invalid_text(t, it.pkg)
+    if !inv.is_empty() {
+        s.push(" invalid: $inv")
+        add_problem(mut st, "invalid: ${t.pkgid(it.pkg)} ${p.real}")
+    }
+    // Like npm, a deduped line doesn't repeat "extraneous".
+    if p.extraneous && !it.deduped {
+        s.push(" extraneous")
+        add_problem(mut st, "extraneous: ${t.pkgid(it.pkg)} ${p.real}")
+    }
+    if overridden(t, it.pkg) { s.push(" overridden") }
+    if it.link || p.workspace { s.push(" -> ./${p.loc}") }
+    s
+}
+
+/// Is a package here because the project overrides it?
+pub fn overridden(t: Tree, i: u64) -> bool {
+    for e in t.ins[i] { if t.pkgs[e.0].deps[e.1].overridden { return true } }
+    false
+}
+
+/// `"^2.0.0" from the root project, "^1" from node_modules/x` for edges the package
+/// doesn't satisfy; empty when it satisfies them all.
+pub fn invalid_text(t: Tree, i: u64) -> str {
+    let parts: Vec<str> = []
+    for e in t.ins[i] {
+        let d = t.pkgs[e.0].deps[e.1].clone()
+        if !d.invalid { continue }
+        let from = if t.pkgs[e.0].root { "the root project" } else { t.pkgs[e.0].loc.clone() }
+        parts.push("\"${d.spec}\" from $from")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn add_problem(mut st: LsState, p: str) {
+    if !st.problems.contains(p) { st.problems.push(p.clone()) }
+}
+
+/// Does this item get its children listed?
+priv fn expands(t: Tree, o: LsOptions, it: Item, level: u64, st: LsState) -> bool {
+    if it.pkg == NONE || it.deduped { return false }
+    if st.filtering || o.all { return true }
+    let _ = t
+    level <= o.depth
+}
+
+priv fn text_item(t: Tree, o: LsOptions, items: [Item], kids: [Vec<u64>], k: u64, prefix: str, last: bool, mut out: str, mut st: LsState) {
+    let text = label(t, items[k], mut st)
+    let mine = kids[k].clone()
+    let branch = if o.unicode {
+        if last { if mine.is_empty() { "└── " } else { "└─┬ " } } else { if mine.is_empty() { "├── " } else { "├─┬ " } }
+    } else {
+        if last { "`-- " } else { "+-- " }
+    }
+    out.push("$prefix$branch$text\n")
+    let next = if last { "$prefix  " } else { if o.unicode { "$prefix│ " } else { "$prefix| " } }
+    for j in 0..mine.len() {
+        text_item(t, o, items, kids, mine[j], next, j + 1 == mine.len(), mut out, mut st)
+    }
+}
+
+priv fn json_node(t: Tree, items: [Item], kids: [Vec<u64>], k: u64, mut st: LsState) -> str {
+    let it = items[k].clone()
+    let is_root = k == 0
+    if it.pkg == NONE {
+        let _ = label(t, it, mut st)
+        if it.optional { return "{}" }
+        return "{\"required\":${jq(it.spec)},\"missing\":true,\"problems\":[${jq("missing: ${it.name}@${it.spec}, required by ${t.pkgid(it.from)}")}]}"
+    }
+    let p = t.pkgs[it.pkg].clone()
+    if it.deduped {
+        let _ = label(t, it, mut st)
+        return "{\"version\":${jq(p.version)}}"
+    }
+    let fields: Vec<str> = []
+    let own: Vec<str> = []
+    fields.push("\"version\":${jq(p.version)}")
+    if is_root {
+        fields.push("\"name\":${jq(p.name)}")
+    } else {
+        let resolved = if it.link || p.workspace { "file:${std.path.relative(t.pkgs[it.from].real, p.real)}" } else { p.resolved.clone() }
+        if !resolved.is_empty() { fields.push("\"resolved\":${jq(resolved)}") }
+        fields.push("\"overridden\":${overridden(t, it.pkg)}")
+        if p.pkg_name != p.name && !p.pkg_name.is_empty() { fields.push("\"name\":${jq(p.pkg_name)}") }
+        let _ = label(t, it, mut st)
+        if p.extraneous {
+            fields.push("\"extraneous\":true")
+            own.push(jq("extraneous: ${t.pkgid(it.pkg)} ${p.real}"))
+        }
+        let inv = invalid_text(t, it.pkg)
+        if !inv.is_empty() {
+            fields.push("\"invalid\":${jq(inv)}")
+            own.push(jq("invalid: ${t.pkgid(it.pkg)} ${p.real}"))
+        }
+    }
+    let deps: Vec<str> = []
+    for c in kids[k] {
+        let ci = items[c].clone()
+        let name = if ci.pkg == NONE { ci.name.clone() } else { t.pkgs[ci.pkg].name.clone() }
+        deps.push("${jq(name)}:${json_node(t, items, kids, c, mut st)}")
+    }
+    if is_root { for pr in st.problems { own.push(jq(pr)) } }
+    if !own.is_empty() { fields.push("\"problems\":[${std.text.join(own, ",")}]") }
+    if !deps.is_empty() { fields.push("\"dependencies\":{${std.text.join(deps, ",")}}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// Does the environment ask for UTF-8 (npm's test for tree-drawing characters)?
+pub fn utf8_locale() -> bool needs { std.sys.Env } {
+    for v in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let s = std.sys.Env.var(v) ?? ""
+        if s.is_empty() { continue }
+        let u = s.replace("utf", "UTF")
+        return u.ends_with("UTF-8") || u.ends_with("UTF8")
+    }
+    false
+}
+
+priv fn jq(s: str) -> str { std.json.encode(s) }
+
+// ---------------------------------------------------------------------------------------
+// Command line
+
+/// Options shared by the inspection commands, from their flags.
+pub struct Flags {
+    pub ls: LsOptions = LsOptions {}
+    pub json: bool = false
+    pub long: bool = false
+    pub omit_dev: bool = false
+    pub omit_optional: bool = false
+    pub only_dev: bool = false
+    pub audit_level: str = "low"
+    pub format: str = "cyclonedx"
+    pub sbom_type: str = "library"
+    pub error: str = ""
+}
+
+/// Reads the flags of `ls`, `why`, `outdated`, `audit`, `licenses` and `sbom`.
+pub fn parse_flags(command: str, flags: [str]) -> Flags {
+    let f = Flags {}
+    for raw in flags {
+        let (k, v) = split_flag(raw)
+        if k == "--json" { f.json = true }
+        else if k == "--long" || k == "-l" { f.long = true }
+        else if k == "--all" || k == "-a" { f.ls.all = true }
+        else if k == "--depth" {
+            if v == "Infinity" || v == "infinity" { f.ls.all = true }
+            else {
+                let n = std.num.parse_u64(v) ?? std.u64.MAX
+                if n == std.u64.MAX { f.error = "--depth needs a number"; return f }
+                f.ls.depth = n
+            }
+        }
+        else if k == "--prod" || k == "--production" || (k == "--omit" && v == "dev") { f.omit_dev = true }
+        else if k == "--omit" && v == "optional" { f.omit_optional = true }
+        else if k == "--omit" && v == "peer" { f.ls.omit_peer = true }
+        else if k == "--dev" || (k == "--include" && v == "dev") { f.only_dev = true }
+        else if k == "--audit-level" {
+            if v != "info" && v != "low" && v != "moderate" && v != "high" && v != "critical" && v != "none" { f.error = "--audit-level must be low, moderate, high or critical"; return f }
+            f.audit_level = v
+        }
+        else if k == "--format" || k == "--sbom-format" {
+            if v != "cyclonedx" && v != "spdx" { f.error = "--format must be cyclonedx or spdx"; return f }
+            f.format = v
+        }
+        else if k == "--sbom-type" { f.sbom_type = v }
+        else { f.error = "unknown option $raw for $command"; return f }
+    }
+    f.ls.json = f.json
+    f.ls.omit_dev = f.omit_dev
+    f.ls.only_dev = f.only_dev
+    f.ls.omit_optional = f.omit_optional
+    f
+}
+
+priv fn split_flag(raw: str) -> (str, str) {
+    let eq = raw.find("=") ?? std.u64.MAX
+    if eq == std.u64.MAX { return (raw.clone(), "") }
+    let k: view str = raw[..eq]
+    let v: view str = raw[eq + 1..]
+    (k.to_owned(), v.to_owned())
+}
+
+/// Runs `ls`, `why`, `licenses` or `sbom` for the project in `dir`; returns the exit code.
+pub fn main(command: str, dir: str, args: [str], flags: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let f = parse_flags(command, flags)
+    if !f.error.is_empty() {
+        std.sys.Stdio.eprintln("gush: ${f.error}")
+        return 2
+    }
+    let t = load(dir) catch {
+        InspectError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
+    }
+    if command == "ls" {
+        let o = f.ls.clone()
+        o.unicode = utf8_locale()
+        o.filters = args.to_vec()
+        let r = ls(t, o)
+        let _ = try std.sys.Stdio.write_out(r.out)
+        if !o.json { for p in r.problems { std.sys.Stdio.eprintln("gush: $p") } }
+        if !r.problems.is_empty() || !r.matched { return 1 }
+        return 0
+    }
+    if command == "why" {
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("gush: why needs a package name")
+            return 2
+        }
+        let found: Vec<u64> = []
+        for a in args { for i in t.matching(a) { if !found.contains(i) && !t.pkgs[i].root { found.push(i) } } }
+        if found.is_empty() {
+            std.sys.Stdio.eprintln("gush: no installed package matches ${std.text.join(args.to_vec(), " ")}")
+            return 1
+        }
+        let _ = try std.sys.Stdio.write_out(if f.json { why_json(t, found) } else { why_text(t, found) })
+        return 0
+    }
+    if command == "licenses" {
+        let _ = try std.sys.Stdio.write_out(gush.sbom.licenses(t, f))
+        return 0
+    }
+    if command == "sbom" {
+        let now = std.sys.Clock.wall().ns
+        let _ = try std.sys.Stdio.write_out(gush.sbom.sbom(t, f, now))
+        return 0
+    }
+    std.sys.Stdio.eprintln("gush: unknown command $command")
+    2
+}
+
+// ---------------------------------------------------------------------------------------
+// gush why
+
+/// npm's `explain` structure: a package and the edges into it, each with an explanation of
+/// the package it comes from. Built once per package (as npm caches it).
+priv struct Ex {
+    pub pkg: u64
+    pub is_root: bool = false
+    /// Has its location and dependents (false when cut off to avoid a cycle).
+    pub full: bool = false
+    /// (from package, dep index, explanation of `from`)
+    pub deps: Vec<(u64, u64, u64)> = []
+    /// Workspaces: the edges into their node_modules link.
+    pub link_deps: Vec<(u64, u64, u64)> = []
+}
+
+priv struct Explainer {
+    pub exs: Vec<Ex> = []
+    pub memo: Map<u64, u64> = Map.new()
+}
+
+priv fn explain(mut ex: Explainer, t: Tree, pkg: u64, seen: Vec<u64>) -> u64 {
+    if ex.memo.lookup(pkg) is .Some(k) { return k }
+    let k = ex.exs.len()
+    ex.exs.push(Ex { pkg })
+    ex.memo.insert(pkg, k)
+    if t.pkgs[pkg].root {
+        ex.exs[k].is_root = true
+        return k
+    }
+    if seen.contains(pkg) { return k }
+    ex.exs[k].full = true
+    let next = seen.clone()
+    next.push(pkg)
+    let edges = sorted_ins(t, pkg)
+    let out: Vec<(u64, u64, u64)> = []
+    for e in edges {
+        let d = t.pkgs[e.0].deps[e.1].clone()
+        if d.invalid && !t.pkgs[e.0].root { continue }
+        let fk = explain(mut ex, t, e.0, next)
+        out.push((e.0, e.1, fk))
+    }
+    if t.pkgs[pkg].workspace { ex.exs[k].link_deps = out } else { ex.exs[k].deps = out }
+    k
+}
+
+/// Edges into `pkg`, the project's first, then by the depending package's location.
+priv fn sorted_ins(t: Tree, pkg: u64) -> Vec<(u64, u64)> {
+    let v = t.ins[pkg].clone()
+    v.sort_by { a, b =>
+        let ra = t.pkgs[a.0].root
+        let rb = t.pkgs[b.0].root
+        if ra != rb { if ra { Ordering.Less } else { Ordering.Greater } } else { gush.yarnlock.locale_cmp(t.pkgs[a.0].loc, t.pkgs[b.0].loc) }
+    }
+    v
+}
+
+/// The flags npm prints after a package's name in `explain`.
+priv fn node_flags(t: Tree, i: u64) -> str {
+    let p = t.pkgs[i].clone()
+    let f: Vec<str> = []
+    if p.extraneous { f.push("extraneous") }
+    if p.dev { f.push("dev") }
+    if p.optional { f.push("optional") }
+    if p.peer { f.push("peer") }
+    if f.is_empty() { "" } else { " ${std.text.join(f, " ")}" }
+}
+
+/// `gush why` as text, like `npm explain`.
+pub fn why_text(t: Tree, found: [u64]) -> str {
+    let ex = Explainer {}
+    let parts: Vec<str> = []
+    for i in sort_by_loc(t, found) {
+        let k = explain(mut ex, t, i, [])
+        let s = "${t.pkgid(i)}${node_flags(t, i)}\n${t.pkgs[i].loc}"
+        s.push(dependents_text(t, ex, k))
+        parts.push(s)
+    }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn sort_by_loc(t: Tree, found: [u64]) -> Vec<u64> {
+    let v = found.to_vec()
+    v.sort_by { a, b => gush.yarnlock.locale_cmp(t.pkgs[a].loc, t.pkgs[b].loc) }
+    v
+}
+
+/// "\n  <edge>\n  <edge>" for an explanation's dependents and workspace links.
+priv fn dependents_text(t: Tree, ex: Explainer, k: u64) -> str {
+    let e = ex.exs[k].clone()
+    let s = ""
+    if !e.deps.is_empty() {
+        let lines: Vec<str> = []
+        for d in e.deps { lines.push(edge_text(t, ex, d)) }
+        s.push(indent("\n${std.text.join(lines, "\n")}"))
+    }
+    if t.pkgs[e.pkg].workspace && e.full {
+        let p = t.pkgs[e.pkg].clone()
+        let link = "${t.pkgid(e.pkg)}\nnode_modules/${p.name}"
+        let lines: Vec<str> = []
+        for d in e.link_deps { lines.push(edge_text(t, ex, d)) }
+        if !lines.is_empty() { link.push(indent("\n${std.text.join(lines, "\n")}")) }
+        s.push(indent("\n$link"))
+    }
+    s
+}
+
+priv fn edge_text(t: Tree, ex: Explainer, d: (u64, u64, u64)) -> str {
+    let dep = t.pkgs[d.0].deps[d.1].clone()
+    let what = if dep.kind == "workspace" {
+        "workspace ${t.pkgs[dep.to].loc}"
+    } else {
+        let prefix = if dep.kind == "prod" { "" } else { "${dep.kind} " }
+        "$prefix${dep.name}@\"${dep.spec}\""
+    }
+    "$what from ${from_text(t, ex, d.2)}"
+}
+
+priv fn from_text(t: Tree, ex: Explainer, k: u64) -> str {
+    let e = ex.exs[k].clone()
+    if e.is_root { return "the root project" }
+    let s = t.pkgid(e.pkg)
+    if !e.full { return s }
+    s.push("\n${t.pkgs[e.pkg].loc}")
+    s.push(dependents_text(t, ex, k))
+    s
+}
+
+priv fn indent(s: str) -> str {
+    s.replace("\n", "\n  ")
+}
+
+/// `gush why --json`, like `npm explain --json`.
+pub fn why_json(t: Tree, found: [u64]) -> str {
+    let ex = Explainer {}
+    let parts: Vec<str> = []
+    for i in sort_by_loc(t, found) {
+        let k = explain(mut ex, t, i, [])
+        let p = t.pkgs[i].clone()
+        let body = node_json(t, ex, k)
+        // Top-level flags, as npm adds them.
+        let tail = ",\"dev\":${p.dev},\"optional\":${p.optional},\"devOptional\":${p.dev_optional || p.dev || p.optional},\"peer\":${p.peer},\"bundled\":false,\"overridden\":false}"
+        let trimmed: view str = body[..body.len() - 1]
+        parts.push("${trimmed.to_owned()}$tail")
+    }
+    let raw = "[${std.text.join(parts, ",")}]"
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+priv fn node_json(t: Tree, ex: Explainer, k: u64) -> str {
+    let e = ex.exs[k].clone()
+    if e.is_root { return "{\"location\":${jq(t.dir)}}" }
+    let p = t.pkgs[e.pkg].clone()
+    let f: Vec<str> = ["\"name\":${jq(p.name)}", "\"version\":${jq(p.version)}"]
+    if !e.full { return "{${std.text.join(f, ",")}}" }
+    f.push("\"location\":${jq(p.loc)}")
+    f.push("\"isWorkspace\":${p.workspace}")
+    let deps: Vec<str> = []
+    for d in e.deps { deps.push(edge_json(t, ex, d)) }
+    f.push("\"dependents\":[${std.text.join(deps, ",")}]")
+    if p.workspace {
+        let ld: Vec<str> = []
+        for d in e.link_deps { ld.push(edge_json(t, ex, d)) }
+        f.push("\"linksIn\":[{\"name\":${jq(p.name)},\"version\":${jq(p.version)},\"location\":${jq("node_modules/${p.name}")},\"isWorkspace\":true,\"dependents\":[${std.text.join(ld, ",")}]}]")
+    }
+    "{${std.text.join(f, ",")}}"
+}
+
+priv fn edge_json(t: Tree, ex: Explainer, d: (u64, u64, u64)) -> str {
+    let dep = t.pkgs[d.0].deps[d.1].clone()
+    let spec = if dep.kind == "workspace" { "file:${t.pkgs[dep.to].real}" } else { dep.spec.clone() }
+    "{\"type\":${jq(dep.kind)},\"name\":${jq(dep.name)},\"spec\":${jq(spec)},\"from\":${node_json(t, ex, d.2)}}"
+}
