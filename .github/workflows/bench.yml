@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bench:
+  linux:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -34,26 +34,37 @@ jobs:
         include:
           - { name: Linux x64, os: ubuntu-24.04, target: linux-x64 }
           - { name: Linux arm64, os: ubuntu-24.04-arm, target: linux-arm64 }
-          - { name: macOS arm64, os: macos-15, target: macos-arm64, optional: true }
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Skip macOS unless asked
-        if: matrix.optional && !inputs.macos
-        run: echo "skipped" && exit 0
       - uses: actions/checkout@v7
-        if: ${{ !matrix.optional || inputs.macos }}
       - uses: ./.github/actions/build
-        if: ${{ !matrix.optional || inputs.macos }}
         with:
           target: ${{ matrix.target }}
           blood-version: ${{ env.BLOOD_VERSION }}
       - uses: oven-sh/setup-bun@v2
-        if: ${{ !matrix.optional || inputs.macos }}
         with:
           bun-version: 1.5.x
       - name: pnpm and Yarn
-        if: ${{ !matrix.optional || inputs.macos }}
         run: npm install -g pnpm@10 yarn@1
       - name: Benchmark
-        if: ${{ !matrix.optional || inputs.macos }}
+        run: bash benchmarks/bench.sh ./gush "${{ inputs.package_json }}"
+
+  # Only when run by hand with "Also run on macOS": a job-level condition is checked before a
+  # runner is requested, so push runs never wait in the macOS queue.
+  macos:
+    name: macOS arm64
+    if: ${{ inputs.macos }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build
+        with:
+          target: macos-arm64
+          blood-version: ${{ env.BLOOD_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.x
+      - name: pnpm and Yarn
+        run: npm install -g pnpm@10 yarn@1
+      - name: Benchmark
         run: bash benchmarks/bench.sh ./gush "${{ inputs.package_json }}"
