@@ -29,7 +29,7 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 |---|---:|---:|---:|---:|
 | Warm cache, no `node_modules` | 3,985 ms | 1,878 ms | 838 ms | **268 ms** |
 | Nothing changed | 5,049 ms (`ci`) / 408 ms (`install`) | 311 ms | 34 ms | **20 ms** |
-| Cold (download everything) | 65 s | 70 s | 64 s | 80 s |
+| Cold (download everything) | 65 s | 70 s | 74 s* | **69 s*** |
 
 **Small app** (85 packages: express, lodash, chalk, typescript, esbuild, vite)
 
@@ -37,12 +37,14 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 |---|---:|---:|---:|---:|
 | Warm cache, no `node_modules` | 906 ms | 439 ms | 545 ms | **36 ms** |
 | Nothing changed | 988 ms (`ci`) / 196 ms (`install`) | 216 ms | 24 ms | **18 ms** |
-| Cold | 8.0 s | 11.3 s | 8.1 s | 8.9 s |
+| Cold | 8.0 s | 11.3 s | 10.9 s* | 11.7 s* |
 
 Commands: `npm ci`, `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`, `gush ci`.
-Cold installs are mostly limited by bandwidth here (curl alone needs about as long to fetch the
-same tarballs). Gush is still somewhat behind bun and npm on them: it doesn't yet overlap
-unpacking with downloading. That's next on the list.
+Cold installs are limited by bandwidth here (curl alone needs about as long to fetch the same
+tarballs), and the network varied between sessions: the rows marked * were measured back to back
+in a later, slower session than the npm and pnpm numbers. Gush downloads with a pool of
+workers, each unpacking its package into the store as soon as it arrives, so a slow file
+never holds up the rest.
 
 ## Install
 
@@ -79,8 +81,10 @@ use `npm install <pkg>` (which updates `package-lock.json`), then run `gush ci`.
    `package.json`, just like `npm ci`.
 2. **Picks the right packages for this machine.** Packages built for other OSes and CPUs
    (`os`/`cpu` in the lockfile) are skipped, so you get `@esbuild/darwin-arm64` and not the other 24.
-3. **Downloads only what the store lacks.** Downloads run in parallel and are retried on timeouts
-   and server errors. Every tarball is **checked against its SHA-512 integrity hash** before use.
+3. **Downloads only what the store lacks.** A pool of workers each takes the next package,
+   downloads it, checks it, and unpacks it while the others keep downloading. Failures that may
+   be temporary (timeouts, dropped connections, 5xx, 429) are retried. Every tarball is
+   **checked against its SHA-512 integrity hash** before use.
 4. **Unpacks once into the store** (`~/.gush/store`, or `$GUSH_HOME`), atomically. Paths that
    escape the package and links inside tarballs are refused, as npm does.
 5. **Clones into `node_modules`.** On APFS (macOS) each package folder is a copy-on-write

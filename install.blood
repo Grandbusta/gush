@@ -43,7 +43,6 @@ pub struct InstallError {
 }
 
 const STATE_FILE: str = ".gush-state"
-const BATCH: u64 = 64
 
 /// One package to place, with its store key.
 priv struct Want {
@@ -172,51 +171,43 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     let auth = gush.npmrc.load(o.dir)
     let salt = std.sys.Clock.now()
-    let start: u64 = 0
-    while start < fetch.len() {
-        if o.progress {
-            show_progress("Downloading ${start}/${fetch.len()} packages (${format_size(sum.downloaded_bytes)})")
+    // A pool of workers, each taking the next package: download, check its hash, unpack it
+    // into the store, repeat. The link stays busy (no batch waits for its slowest file),
+    // unpacking overlaps with the downloads still in flight, and memory holds one tarball
+    // per worker.
+    let jobs: Vec<FetchJob> = []
+    for w in fetch {
+        jobs.push(FetchJob {
+            url: w.entry.resolved.clone(),
+            auth: gush.npmrc.header_for(auth, w.entry.resolved),
+            integrity: w.entry.integrity.clone(),
+            key: w.key.clone(),
+            label: "${w.entry.name}@${w.entry.version}",
+            bins: w.entry.bins.clone(),
+            store: store.clone(),
+            salt,
+        })
+    }
+    let done = std.sync.Atomic.new(0u64)
+    let total = jobs.len()
+    let show = o.progress
+    let outcomes = std.tasks.for_n_bounded(total, std.num.max(o.jobs, 1)) { i =>
+        let out = fetch_and_store(jobs[i], i)
+        let n = done.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+        if show { show_progress("Downloading $n/$total packages") }
+        out
+    }
+    for k in 0..outcomes.len() {
+        let w = fetch[k].clone()
+        let oc = outcomes[k].clone()
+        if oc.ok {
+            sum.downloaded += 1
+            sum.downloaded_bytes += oc.bytes
+        } else if oc.fatal || !w.entry.optional {
+            fail InstallError { message: oc.reason }
+        } else {
+            sum.warnings.push("skipped optional ${w.entry.name}: ${oc.reason}")
         }
-        let end = std.num.min(start + BATCH, fetch.len())
-        let urls: Vec<str> = []
-        let headers: Vec<str> = []
-        for i in start..end {
-            urls.push(fetch[i].entry.resolved.clone())
-            headers.push(gush.npmrc.header_for(auth, fetch[i].entry.resolved))
-        }
-        let got = gush.fetch.get_all(urls, headers, o.jobs)
-        let i = start
-        for r in move got {
-            let w = fetch[i].clone()
-            i += 1
-            match move r {
-                .Ok(body) => {
-                    if !w.entry.integrity.is_empty() {
-                        let want = gush.integrity.parse(w.entry.integrity) catch {
-                            gush.integrity.BadIntegrity { .. } => fail InstallError { message: "${w.entry.path}: unreadable integrity" }
-                        }
-                        if !gush.integrity.matches(want, body) {
-                            fail InstallError { message: "${w.entry.name}@${w.entry.version}: the download does not match the integrity hash in package-lock.json (tampered or corrupt). Nothing was installed for it." }
-                        }
-                    }
-                    let files = gush.unpack.read_tgz(body) catch {
-                        gush.unpack.UnpackError { reason } => fail InstallError { message: "${w.entry.name}@${w.entry.version}: $reason" }
-                    }
-                    mark_bins(mut files, w.entry.bins)
-                    gush.store.put(store, w.key, files, salt + i)?
-                    sum.downloaded += 1
-                    sum.downloaded_bytes += body.len()
-                }
-                .Err(e) => {
-                    if w.entry.optional {
-                        sum.warnings.push("skipped optional ${w.entry.name}: ${e.reason}")
-                    } else {
-                        fail InstallError { message: "could not download ${w.entry.name}@${w.entry.version} from ${e.url}: ${e.reason}" }
-                    }
-                }
-            }
-        }
-        start = end
     }
     if o.progress && !fetch.is_empty() { show_progress("") }
 
@@ -588,6 +579,53 @@ priv fn npm_gyp_dir() -> str needs { std.sys.Env, std.sys.Fs } {
         if std.sys.Fs.exists(gyp) ?? false { return gyp }
     }
     ""
+}
+
+/// One package to download into the store.
+priv struct FetchJob {
+    pub url: str
+    pub auth: str
+    pub integrity: str
+    pub key: str
+    pub label: str
+    pub bins: Vec<(str, str)>
+    pub store: str
+    pub salt: u64
+}
+
+/// How one download went.
+priv struct FetchOutcome {
+    pub ok: bool = false
+    pub bytes: u64 = 0
+    pub reason: str = ""
+    /// A failure even an optional package must not skip (a hash mismatch).
+    pub fatal: bool = false
+}
+
+/// Downloads one package, checks it against its integrity hash and unpacks it into the store.
+priv fn fetch_and_store(j: FetchJob, n: u64) -> FetchOutcome needs { http.Client, std.sys.Fs } {
+    let got = gush.fetch.get_one(j.url, j.auth)
+    let body = match move got {
+        .Ok(b) => b
+        .Err(e) => return FetchOutcome { reason: "could not download ${j.label} from ${e.url}: ${e.reason}" }
+    }
+    if !j.integrity.is_empty() {
+        let want = gush.integrity.parse(j.integrity) catch {
+            gush.integrity.BadIntegrity { .. } => return FetchOutcome { reason: "${j.label}: unreadable integrity", fatal: true }
+        }
+        if !gush.integrity.matches(want, body) {
+            return FetchOutcome { reason: "${j.label}: the download does not match the integrity hash in package-lock.json (tampered or corrupt). Nothing was installed for it.", fatal: true }
+        }
+    }
+    let files = gush.unpack.read_tgz(body) catch {
+        gush.unpack.UnpackError { reason } => return FetchOutcome { reason: "${j.label}: $reason", fatal: true }
+    }
+    mark_bins(mut files, j.bins)
+    let stored = try gush.store.put(j.store, j.key, files, j.salt + n)
+    if stored is .Err(_) {
+        return FetchOutcome { reason: "${j.label}: could not write it to the store", fatal: true }
+    }
+    FetchOutcome { ok: true, bytes: body.len() }
 }
 
 /// One package to clone into place.

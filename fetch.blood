@@ -75,6 +75,38 @@ pub fn get_all(urls: [str], auth: [str], max_in_flight: u64) -> Vec<Result<Vec<u
     out
 }
 
+/// Downloads one URL, retrying failures that may be temporary. `auth` is the
+/// `Authorization` header (empty for none).
+pub fn get_one(url: str, auth: str) -> Result<Vec<u8>, FetchError> needs { http.Client } {
+    let last = "not attempted"
+    for attempt in 0..ATTEMPTS {
+        let r = http.ClientRequest.get(url)
+            .with_max_response_bytes(MAX_TARBALL)
+            .with_timeout(timeout())
+        let req = if auth.is_empty() { r } else {
+            let with_auth = try r.clone().with_header("authorization", auth)
+            match move with_auth {
+                .Ok(a) => a
+                .Err(_) => r
+            }
+        }
+        let got = try http.Client.execute(req)
+        match move got {
+            .Ok(resp) => {
+                if resp.status == 200 { return .Ok(resp.body) }
+                last = "HTTP ${resp.status}"
+                if !retryable_status(resp.status) { break }
+            }
+            .Err(e) => {
+                let (reason, retry) = describe(e)
+                last = reason
+                if !retry { break }
+            }
+        }
+    }
+    .Err(FetchError { url: url.clone(), reason: last })
+}
+
 /// Statuses worth asking again for.
 pub fn retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || status >= 500
