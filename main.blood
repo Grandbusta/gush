@@ -18,6 +18,21 @@ const HELP: str = """
       gush exec <cmd> [args]   Run a command from node_modules/.bin, or install it once into
                                a cache and run it, like npx (also: gush x; -p <pkg> to name
                                the package)
+      gush ls [<pkg>...]       Show the installed dependency tree, like npm ls (also: list;
+                               --depth=<n>, --all, --prod, --dev, --json). With package
+                               names, only the branches that lead to them
+      gush why <pkg>...        Show every chain of dependencies that installed a package,
+                               like npm explain (also: explain; --json)
+      gush outdated [<pkg>...] List direct dependencies (of the project and each workspace)
+                               with newer versions: current, wanted, latest (--json, --long)
+      gush audit               Check installed versions against the registry's security
+                               advisories (--json, --audit-level=<low|moderate|high|critical>,
+                               --omit=dev); exits 1 at or above the level
+      gush audit fix           Update vulnerable packages within their declared ranges
+                               (package-lock.json projects), then report what's left
+      gush licenses            Installed packages grouped by license (--json, --prod)
+      gush sbom                Software bill of materials of the installed tree
+                               (--format=cyclonedx|spdx, --omit=dev)
       gush store path          Print where the shared store lives
       gush store status        Show how many packages the store holds
       gush store prune         Delete the whole store (it refills on the next install)
@@ -32,6 +47,9 @@ const HELP: str = """
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
+
+    ls, why, licenses and sbom read node_modules as installed, so they work for projects
+    installed from any lockfile (npm, pnpm, Yarn, Bun), workspaces included.
 
     Gush reads package-lock.json v2/v3, checks every download against its integrity hash,
     keeps one copy of each package in ~/.gush/store (or $$GUSH_HOME), and clones it into
@@ -476,6 +494,20 @@ test "run and exec keep their arguments" {
     assert d.passthrough == ["-f", "tux", "hi"]
     assert !parse_args(["exec"]).error.is_empty()
     assert parse_args(["run"]).target.is_empty()
+}
+
+test "inspection commands keep their flags" {
+    let a = parse_args(["ls", "react", "--all", "--json", "-C", "app"])
+    assert a.command == "ls" && a.packages == ["react"]
+    assert a.flags == ["--all", "--json"]
+    assert a.install.dir == "app"
+    assert parse_args(["list"]).command == "ls"
+    assert parse_args(["explain", "ms"]).command == "why"
+    let b = parse_args(["audit", "fix", "--audit-level=high", "--omit=dev"])
+    assert b.command == "audit" && b.sub == "fix"
+    assert b.flags == ["--audit-level=high", "--omit=dev"]
+    assert !b.install.omit_dev
+    assert parse_args(["sbom", "--format=spdx"]).flags == ["--format=spdx"]
 }
 
 test "rejects unknown flags" {
