@@ -622,6 +622,98 @@ priv fn compact(mut t: Tree) {
     for i in 0..t.nodes.len() { t.by_path.insert(t.nodes[i].path.clone(), i) }
 }
 
+/// npm's `canReplace`: version `v` suits everything that uses node `c`, both the edges
+/// already drawn and packages in the tree (not visited yet) whose declared range for that
+/// name will resolve to `c`.
+priv fn can_replace(t: Tree, c: u64, v: str) -> bool {
+    let name = t.nodes[c].name.clone()
+    if t.nodes[c].source || t.nodes[c].link || t.nodes[c].inert { return false }
+    for x in t.edges {
+        if x.to != c { continue }
+        if !range_allows(name, spec_of(t.nodes[x.from], name, x.kind), v) { return false }
+    }
+    for i in 0..t.nodes.len() {
+        if i == c || t.nodes[i].pruned || t.nodes[i].link || t.nodes[i].inert { continue }
+        let spec = declared_spec(t.nodes[i], name)
+        if spec.is_empty() { continue }
+        if t.find(t.nodes[i].path, name) != .Some(c) { continue }
+        if !range_allows(name, spec, v) { return false }
+    }
+    true
+}
+
+priv fn range_allows(name: str, spec: str, v: str) -> bool {
+    let (_, range) = unalias(name, spec)
+    let r = range.trim()
+    if r.is_empty() || r == "*" { return true }
+    gush.semver.is_range(r) && gush.semver.satisfies_str(r, v)
+}
+
+/// Swaps node `c` to `version` where it stands (its old dependencies go if nothing else
+/// needs them; the walk visits it again for the new ones).
+priv fn replace_in_place(mut t: Tree, c: u64, version: str, p: gush.registry.Packument) -> bool {
+    let got = try p.manifest(version)
+    let m = match move got {
+        .Ok(m) => m
+        .Err(_) => return false
+    }
+    let old = t.nodes[c].clone()
+    let old_deps: Vec<u64> = []
+    for x in t.edges { if x.from == c && x.to != c { old_deps.push(x.to) } }
+    t.edges.retain { x => x.from != c }
+    prune_orphans(mut t, old_deps)
+    t.nodes[c] = Node {
+        path: old.path.clone(), name: old.name.clone(), pkg_name: old.pkg_name.clone(), version: m.version.clone(),
+        resolved: m.tarball.clone(), integrity: m.integrity.clone(), deps: m.deps.clone(), optional_deps: m.optional_deps.clone(),
+        peer_deps: m.peer_deps.clone(), peer_optional: m.peer_optional.clone(), bins: m.bins.clone(), os: m.os.clone(),
+        cpu: m.cpu.clone(), libc: m.libc.clone(), has_install_script: m.has_install_script, engine_node: m.engine_node.clone(),
+        deprecated: m.deprecated_msg.clone(), ov: old.ov,
+    }
+    t.requeue.push(c)
+    true
+}
+
+/// Before a new package `n` settles at `loc`: a required peer of it that is already there
+/// in a version it can't use is replaced by one it can, when everything else using that
+/// copy accepts the replacement too (npm's peer-set REPLACE, which may also go down a
+/// version). Otherwise [[settle]] nests the package deeper as before.
+priv fn replace_for_peers(mut t: Tree, n: Node, loc: str, r: Req, top_mine: bool, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
+    if t.policy.legacy_peer_deps || n.peer_deps.is_empty() { return }
+    let here = child_path(loc, n.name)
+    for d in n.peer_deps {
+        if n.peer_optional.contains(d.0) { continue }
+        let .Some(c) = t.find(here, d.0) else { continue }
+        let (real, range) = unalias(d.0, d.1)
+        if !registry_spec(range) || fits(t.nodes[c], range) { continue }
+        let pr = Req { from: r.from, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer: declared_spec(t.nodes[r.from], d.0) }
+        let _ = swap_peer(mut t, pr, c, real, range, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
+    }
+}
+
+/// Replaces node `c` in place with the version peer edge `r` wants, when everything using
+/// `c` accepts that version (npm's `canReplace`); its own required peers come along.
+priv fn swap_peer(mut t: Tree, r: Req, c: u64, real: str, range: str, top_mine: bool, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
+    if t.nodes[c].pkg_name != real || !registry_spec(range) { return false }
+    if !packs.contains(real) && !failed.contains(real) {
+        let one: Vec<str> = [real.clone()]
+        fetch_all(regs, auth, t.policy, one, mut packs, mut failed)
+        t.fetched += 1
+    }
+    let .Some(p) = packs.get_view(real) else { return false }
+    let (version, clash) = peer_version(t, p, r, real, range)
+    if clash || version.is_empty() || !can_replace(t, c, version) { return false }
+    let pk = p.to_owned()
+    if !replace_in_place(mut t, c, version, pk) { return false }
+    let rn = t.nodes[c].clone()
+    let extra: Vec<u64> = []
+    for pd in rn.peer_deps {
+        if rn.peer_optional.contains(pd.0) { continue }
+        place(mut t, Req { from: c, name: pd.0.clone(), spec: pd.1.clone(), kind: .Peer }, c, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed, mut extra)?
+    }
+    for k in extra { t.requeue.push(k) }
+    true
+}
+
 /// The shallowest folder from `from_loc` up to (not including) `stop` where `name` is free.
 priv fn nest_loc(t: Tree, from_loc: str, stop: str, name: str) -> str {
     let chain: Vec<str> = []
@@ -699,6 +791,11 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         // npm replaces the package in the way when everything that uses it can get its own
         // copy deeper in the tree; otherwise the peer conflicts.
         let j = existing ?? 0
+        // Everything using it accepts the version this peer wants: swap it where it is.
+        if swap_peer(mut t, r, j, real, range, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)? {
+            t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+            return .None
+        }
         let replaced = t.by_path.lookup(path) == .Some(j) && try_replace(mut t, r, j, real, range, regs, auth, mut packs, mut failed)
         if !replaced {
             peer_conflict(mut t, r, top_mine, j, "", packs)?
@@ -739,6 +836,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
     if reuse.is_none() { reuse = reusable(old, by_name, real, range) }
     if reuse is .Some(oi) {
         let n = node_from_entry(old[oi], path, r.name)
+        replace_for_peers(mut t, n, loc, r, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
         n.path = settle(t, peers_for_settle(t, n), loc, from.path, r.name)
         let j = t.add(n)
         t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
@@ -807,6 +905,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         let w = "deprecated ${real}@${m.version}: ${m.deprecated_msg}"
         if !t.warnings.contains(w) { t.warnings.push(w) }
     }
+    replace_for_peers(mut t, n, loc, r, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
     n.path = settle(t, peers_for_settle(t, n), loc, from.path, r.name)
     let j = t.add(n)
     t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
