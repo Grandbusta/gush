@@ -1,0 +1,159 @@
+namespace gush.target
+
+// Installing for another platform: `--os`, `--cpu`, `--libc` (npm's flags), or the
+// project's `supportedArchitectures` (pnpm: pnpm-workspace.yaml or package.json `pnpm`;
+// Yarn: .yarnrc.yml). The choice reaches the installer through GUSH_TARGET_OS,
+// GUSH_TARGET_CPU and GUSH_TARGET_LIBC, which gush.install.node_platform() and friends read.
+
+/// The platform to install for. Empty fields mean this machine's.
+@derive(Eq, Show)
+pub struct Target {
+    pub os: str = ""
+    pub cpu: str = ""
+    pub libc: str = ""
+}
+
+/// The target: the command-line flags first, else the project's `supportedArchitectures`,
+/// else the environment (GUSH_TARGET_*, which the installer reads directly).
+pub fn choose(dir: str, flags: Target) -> Target needs { std.sys.Fs } {
+    let t = supported_architectures(dir)
+    if !flags.os.is_empty() { t.os = flags.os.clone() }
+    if !flags.cpu.is_empty() { t.cpu = flags.cpu.clone() }
+    if !flags.libc.is_empty() { t.libc = flags.libc.clone() }
+    t
+}
+
+/// The environment changes that make the installer use `t`.
+pub fn env_patch(t: Target) -> std.sys.EnvPatch {
+    let p = std.sys.EnvPatch.new()
+    let pairs: Vec<(str, str)> = [("GUSH_TARGET_OS", t.os.clone()), ("GUSH_TARGET_CPU", t.cpu.clone()), ("GUSH_TARGET_LIBC", t.libc.clone())]
+    for kv in pairs {
+        if kv.1.is_empty() { continue }
+        let next = try std.sys.EnvPatch.set(p.clone(), kv.0, kv.1)
+        if next is .Ok(n) { p = n }
+    }
+    p
+}
+
+/// `supportedArchitectures` from pnpm-workspace.yaml, package.json (`pnpm`), or .yarnrc.yml,
+/// with `current` replaced by this machine's value. Lists become comma-separated; a list of
+/// only `current` is left empty (no change).
+pub fn supported_architectures(dir: str) -> Target needs { std.sys.Fs } {
+    let t = Target {}
+    for f in ["pnpm-workspace.yaml", ".yarnrc.yml"] {
+        let text = std.sys.Fs.read(std.path.join(dir, f)) ?? []
+        if text.is_empty() { continue }
+        let found = from_yaml(text)
+        if !found.os.is_empty() || !found.cpu.is_empty() || !found.libc.is_empty() { return found }
+    }
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        if c.opt_field("pnpm")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Object {
+                if p.opt_field("supportedArchitectures")? is .Some(sa) {
+                    if sa.kind()? == std.json.Kind.Object {
+                        let os: Vec<str> = []
+                        let cpu: Vec<str> = []
+                        let libc: Vec<str> = []
+                        if sa.opt_field("os")? is .Some(x) { gush.lock.read_strs(x, mut os)? }
+                        if sa.opt_field("cpu")? is .Some(x) { gush.lock.read_strs(x, mut cpu)? }
+                        if sa.opt_field("libc")? is .Some(x) { gush.lock.read_strs(x, mut libc)? }
+                        t.os = join_list(os, gush.install.host_platform())
+                        t.cpu = join_list(cpu, gush.install.host_arch())
+                        t.libc = join_list(libc, host_libc_name())
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+priv fn from_yaml(text: [u8]) -> Target {
+    let t = Target {}
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        if doc.root_id() is .Some(root) {
+            if doc.get(root, "supportedArchitectures") is .Some(sa) {
+                if doc.get(sa, "os") is .Some(x) { t.os = join_list(strs(doc, x), gush.install.host_platform()) }
+                if doc.get(sa, "cpu") is .Some(x) { t.cpu = join_list(strs(doc, x), gush.install.host_arch()) }
+                if doc.get(sa, "libc") is .Some(x) { t.libc = join_list(strs(doc, x), host_libc_name()) }
+            }
+        }
+    }
+    t
+}
+
+priv fn strs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            out.push(doc.as_str(x) ?? "")
+            c = doc.next_child(id, x)
+        }
+    } else if doc.kind(id) == yaml.NodeKind.Scalar {
+        out.push(doc.as_str(id) ?? "")
+    }
+    out
+}
+
+/// This machine's libc as supportedArchitectures names it (glibc elsewhere than Linux, so
+/// `current` means the common case there).
+priv fn host_libc_name() -> str {
+    "glibc"
+}
+
+/// `[current, linux]` -> `darwin,linux` (on a Mac); `[current]` -> "".
+pub fn join_list(items: [str], current: str) -> str {
+    let out: Vec<str> = []
+    let only_current = true
+    for i in items {
+        let v = if i == "current" { current.clone() } else { only_current = false
+            i.clone() }
+        if !v.is_empty() && !out.contains(v) { out.push(v) }
+    }
+    if only_current { return "" }
+    std.text.join(out, ",")
+}
+
+test "supportedArchitectures lists" {
+    assert join_list(["current"], "darwin") == ""
+    assert join_list(["current", "linux"], "darwin") == "darwin,linux"
+    assert join_list(["linux", "linux"], "darwin") == "linux"
+    let none: Vec<str> = []
+    assert join_list(none, "darwin") == ""
+}
+
+test "reads supportedArchitectures from yaml" {
+    let t = from_yaml(std.bytes.of_str("packages:\n  - a\nsupportedArchitectures:\n  os:\n    - current\n    - linux\n  cpu: [x64]\n"))
+    assert t.os == "${gush.install.host_platform()},linux"
+    assert t.cpu == "x64"
+    assert t.libc == ""
+}
+
+test "flags win over the project" {
+    let p = env_patch(Target { os: "linux", cpu: "x64" })
+    assert p.len() == 2
+}
+
+test "the installer follows the target" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        assert gush.install.node_platform() == gush.install.host_platform()
+        assert gush.install.cross_target() == ""
+        std.sys.Env.Test.set("GUSH_TARGET_OS", "linux")
+        std.sys.Env.Test.set("GUSH_TARGET_CPU", "x64")
+        assert gush.install.node_platform() == "linux"
+        assert gush.install.node_arch() == "x64"
+        if gush.install.host_platform() != "linux" {
+            assert gush.install.node_libc() == "glibc"
+            assert gush.install.cross_target().contains("linux/x64")
+        }
+        std.sys.Env.Test.set("GUSH_TARGET_LIBC", "musl")
+        assert gush.install.node_libc() == "musl"
+        std.sys.Env.Test.set("GUSH_TARGET_OS", "${gush.install.host_platform()},linux")
+        std.sys.Env.Test.set("GUSH_TARGET_CPU", "${gush.install.host_arch()},x64")
+        assert gush.install.cross_target() == ""
+    }
+}

@@ -1,0 +1,565 @@
+namespace gush.gc
+
+// Store lifecycle: which projects use which store entries (so `gush store prune` deletes
+// only what nothing uses), a manifest of every unpacked package (so `gush store verify`
+// can find damaged entries), and the store lock that keeps a prune or verify from
+// deleting what a running install is about to clone.
+
+/// Gush's own folder: `$GUSH_HOME`, default `~/.gush`.
+pub fn home() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("GUSH_HOME") ?? ""
+    if !h.is_empty() { return h }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".gush")
+}
+
+/// Where project records live: one small file per installed project.
+pub fn projects_dir() -> str needs { std.sys.Env } {
+    std.path.join(home(), "projects")
+}
+
+/// Where package manifests live (file list of each unpacked package).
+pub fn manifest_path(store: str, key: str) -> str {
+    "$store/manifests/$key"
+}
+
+/// The record file of the project at `dir`.
+pub fn record_path(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let abs = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(abs))[..])
+    let short: view str = h[..20]
+    std.path.join(projects_dir(), short.to_owned())
+}
+
+/// True when the project at `dir` has a record.
+pub fn has_record(dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(record_path(dir)) ?? false
+}
+
+/// Remembers that the project at `dir` uses the store entries `keys` and the built
+/// snapshots `built`. Best effort: without a record the project's entries count as unused,
+/// which only means a prune may delete them and a later install downloads them again.
+pub fn record(dir: str, keys: [str], built: [str]) needs { std.sys.Env, std.sys.Fs } {
+    let abs = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let _r = try {
+        std.sys.Fs.make_dir_all(projects_dir())?
+        std.sys.Fs.write_atomic(record_path(dir), std.bytes.of_str(record_text(abs, keys, built)))?
+    }
+}
+
+/// Remembers store entries an install fetches without placing them (Yarn 1 reads every
+/// locked package, other platforms' too), so a prune keeps them while the project lives.
+/// Written only when the list changes.
+pub fn note_fetched(dir: str, keys: [str]) needs { std.sys.Env, std.sys.Fs } {
+    let file = "${record_path(dir)}.fetched"
+    let text = "gush-fetched 1\n"
+    for k in keys { text.push("key\t$k\n") }
+    if (std.sys.Fs.read_text(file) ?? "") == text { return }
+    let _r = try {
+        std.sys.Fs.make_dir_all(projects_dir())?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+    }
+}
+
+/// The text of a project record.
+pub fn record_text(abs: str, keys: [str], built: [str]) -> str {
+    let out = "gush-project 1\npath\t$abs\n"
+    let seen: Set<str> = []
+    for k in keys {
+        if k.is_empty() || k.starts_with("link:") || !seen.insert(k.clone()) { continue }
+        out.push("key\t$k\n")
+    }
+    for b in built {
+        if b.is_empty() || !seen.insert("b:$b") { continue }
+        out.push("built\t$b\n")
+    }
+    out
+}
+
+/// One recorded project.
+pub struct Project {
+    pub path: str = ""
+    /// The record file.
+    pub file: str = ""
+    pub keys: Vec<str> = []
+    pub built: Vec<str> = []
+}
+
+/// Reads a project record.
+pub fn parse_record(text: str) -> Project {
+    let p = Project {}
+    for line in text.lines() {
+        let tab = line.find("\t") ?? std.u64.MAX
+        if tab == std.u64.MAX { continue }
+        let k: view str = line[..tab]
+        let v: view str = line[tab + 1..]
+        if k == "path" { p.path = v.to_owned() }
+        else if k == "key" { p.keys.push(v.to_owned()) }
+        else if k == "built" { p.built.push(v.to_owned()) }
+    }
+    p
+}
+
+/// The store keys a `.gush-state` file lists (links left out).
+pub fn state_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let tab = line.find("\t") ?? std.u64.MAX
+        if tab == std.u64.MAX { continue }
+        let v: view str = line[tab + 1..]
+        if v.starts_with("link:") || v.starts_with("userlink:") || v.is_empty() { continue }
+        out.push(v.to_owned())
+    }
+    out
+}
+
+/// The recorded projects that still exist (their folder still has node_modules/.gush-state),
+/// with the keys their state file lists added; and how many records are stale. With
+/// `forget`, stale records are deleted.
+pub fn live_projects(forget: bool) -> (Vec<Project>, u64) needs { std.sys.Env, std.sys.Fs } {
+    let live: Vec<Project> = []
+    let stale: u64 = 0
+    let dir = projects_dir()
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !(e.kind is .File) || e.name.starts_with(".") || e.name.contains(".") { continue }
+        let file = std.path.join(dir, e.name)
+        let p = parse_record(std.sys.Fs.read_text(file) ?? "")
+        p.file = file.clone()
+        let fetched = "$file.fetched"
+        let state = if p.path.is_empty() { "" } else { std.path.join(p.path, "node_modules/.gush-state") }
+        let text = if state.is_empty() { "" } else { std.sys.Fs.read_text(state) ?? "" }
+        if text.is_empty() {
+            stale += 1
+            if forget {
+                let _ = try std.sys.Fs.remove(file)
+                let _ = try std.sys.Fs.remove(fetched)
+            }
+            continue
+        }
+        let extra = parse_record(std.sys.Fs.read_text(fetched) ?? "")
+        for k in extra.keys { p.keys.push(k.clone()) }
+        for k in move state_keys(text) { p.keys.push(k) }
+        live.push(p)
+    }
+    (live, stale)
+}
+
+/// Every store key and built key the projects use.
+pub fn referenced(projects: [Project]) -> (Set<str>, Set<str>) {
+    let keys: Set<str> = []
+    let built: Set<str> = []
+    for p in projects {
+        for k in p.keys {
+            let _ = keys.insert(k.clone())
+            // A patched package's key is `<download key>-patch-<hash>`: keep the download too.
+            let at = k.find("-patch-") ?? std.u64.MAX
+            if at != std.u64.MAX {
+                let base: view str = k[..at]
+                let _ = keys.insert(base.to_owned())
+            }
+        }
+        for b in p.built { let _ = built.insert(b.clone()) }
+    }
+    (keys, built)
+}
+
+/// One store entry: an unpacked package (`built` false) or a built snapshot.
+pub struct Entry {
+    pub key: str
+    pub dir: str
+    pub built: bool = false
+}
+
+/// Folders in the store root that are not key shards.
+pub fn is_special(name: str) -> bool {
+    name == "tmp" || name == "built" || name == "manifests" || name.starts_with(".")
+}
+
+/// Every package and built snapshot in the store.
+pub fn entries(store: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for shard in std.sys.Fs.list(store) ?? [] {
+        if !(shard.kind is .Dir) || is_special(shard.name) { continue }
+        let sd = std.path.join(store, shard.name)
+        for e in std.sys.Fs.list(sd) ?? [] {
+            if !(e.kind is .Dir) { continue }
+            out.push(Entry { key: e.name.clone(), dir: std.path.join(sd, e.name) })
+        }
+    }
+    let bd = std.path.join(store, "built")
+    for e in std.sys.Fs.list(bd) ?? [] {
+        if !(e.kind is .Dir) { continue }
+        out.push(Entry { key: e.name.clone(), dir: std.path.join(bd, e.name), built: true })
+    }
+    out
+}
+
+/// Total bytes of the files under `dir` (links not followed).
+pub fn tree_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let p = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => total += tree_bytes(p)
+            .File => {
+                let st = std.sys.Fs.lstat(p) catch {
+                    std.sys.IoError { .. } => continue
+                }
+                total += st.len
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+/// The store lock file. Installs hold it shared; prune and verify hold it exclusively.
+pub fn lock_path(store: str) -> str {
+    std.path.join(store, ".lock")
+}
+
+/// Takes the store lock shared, as every install does, so a prune or verify waits for
+/// running installs (and they wait for it). Close the answer to release it.
+pub fn lock_shared(store: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(store)?
+    let fd = std.sys.Fs.open(lock_path(store), std.sys.OpenHow.ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.Shared)?
+    fd
+}
+
+/// What a prune did (or, with a dry run, would do).
+pub struct PruneReport {
+    pub projects: u64 = 0
+    pub forgotten: u64 = 0
+    pub kept: u64 = 0
+    pub kept_bytes: u64 = 0
+    pub removed: u64 = 0
+    pub removed_bytes: u64 = 0
+    pub built_kept: u64 = 0
+    pub built_removed: u64 = 0
+    pub built_removed_bytes: u64 = 0
+    pub tmp_bytes: u64 = 0
+    pub manifests_removed: u64 = 0
+    pub meta_removed: u64 = 0
+    pub meta_bytes: u64 = 0
+}
+
+/// Deletes store entries and built snapshots no live project uses, leftovers in the store's
+/// tmp folder, orphaned manifests, and registry metadata older than `meta_days` days. Runs
+/// under the exclusive store lock, so it waits for running installs.
+pub fn prune(dry: bool, meta_days: u64) -> PruneReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let store = gush.store.root()
+    let r = PruneReport {}
+    if !std.sys.Fs.exists(store)? { return r }
+    let fd = std.sys.Fs.open(lock_path(store), std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let quick = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    if quick is .Err(_) {
+        std.sys.Stdio.eprintln("Waiting for a running gush install to finish…")
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    }
+    let (projects, stale) = live_projects(!dry)
+    r.projects = projects.len()
+    r.forgotten = stale
+    let (keys, built) = referenced(projects)
+    let have: Set<str> = []
+    for e in entries(store) {
+        let used = if e.built { built.contains(e.key) } else { keys.contains(e.key) }
+        if !e.built { let _ = have.insert(e.key.clone()) }
+        if used {
+            if e.built { r.built_kept += 1 } else {
+                r.kept += 1
+                r.kept_bytes += tree_bytes(e.dir)
+            }
+            continue
+        }
+        let n = tree_bytes(e.dir)
+        if e.built {
+            r.built_removed += 1
+            r.built_removed_bytes += n
+        } else {
+            r.removed += 1
+            r.removed_bytes += n
+            let _ = have.remove(e.key)
+        }
+        if !dry {
+            std.sys.Fs.remove_tree(e.dir)?
+            if !e.built {
+                let m = manifest_path(store, e.key)
+                if std.sys.Fs.exists(m)? { std.sys.Fs.remove(m)? }
+            }
+        }
+    }
+    // Manifests whose package is gone.
+    let md = std.path.join(store, "manifests")
+    for e in std.sys.Fs.list(md) ?? [] {
+        if have.contains(e.name) { continue }
+        r.manifests_removed += 1
+        if !dry { let _ = try std.sys.Fs.remove(std.path.join(md, e.name)) }
+    }
+    // Half-written packages from interrupted installs (nothing else runs now).
+    let tmp = std.path.join(store, "tmp")
+    if std.sys.Fs.exists(tmp)? {
+        r.tmp_bytes = tree_bytes(tmp)
+        if !dry { std.sys.Fs.remove_tree(tmp)? }
+    }
+    // Shard folders left empty.
+    if !dry {
+        for shard in std.sys.Fs.list(store) ?? [] {
+            if !(shard.kind is .Dir) || is_special(shard.name) { continue }
+            let sd = std.path.join(store, shard.name)
+            if (std.sys.Fs.list(sd) ?? []).is_empty() {
+                let _ = try std.sys.Fs.remove(sd)
+            }
+        }
+    }
+    // Registry metadata not refreshed for a while.
+    let meta = gush.registry.cache_dir()
+    let cutoff_ns: i64 = std.sys.Clock.wall().ns - (meta_days * 86_400).to_i64() * 1_000_000_000
+    for e in std.sys.Fs.list(meta) ?? [] {
+        if !(e.kind is .File) { continue }
+        let p = std.path.join(meta, e.name)
+        let st = std.sys.Fs.lstat(p) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if st.modified.ns >= cutoff_ns { continue }
+        r.meta_removed += 1
+        r.meta_bytes += st.len
+        if !dry { let _ = try std.sys.Fs.remove(p) }
+    }
+    r
+}
+
+/// Deletes the whole store (`gush store prune --all`), waiting for running installs.
+pub fn wipe() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let store = gush.store.root()
+    let ok = try {
+        if !std.sys.Fs.exists(store)? { return true }
+        let fd = std.sys.Fs.open(lock_path(store), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let quick = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+        if quick is .Err(_) {
+            std.sys.Stdio.eprintln("Waiting for a running gush install to finish…")
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        }
+        std.sys.Fs.remove_tree(store)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// What the store holds, split by whether a live project uses it.
+pub struct Status {
+    pub projects: u64 = 0
+    pub stale: u64 = 0
+    pub used: u64 = 0
+    pub used_bytes: u64 = 0
+    pub unused: u64 = 0
+    pub unused_bytes: u64 = 0
+    pub built_used: u64 = 0
+    pub built_used_bytes: u64 = 0
+    pub built_unused: u64 = 0
+    pub built_unused_bytes: u64 = 0
+    pub tmp_bytes: u64 = 0
+}
+
+/// Counts and sizes for `gush store status` (changes nothing).
+pub fn status() -> Status needs { std.sys.Env, std.sys.Fs } {
+    let store = gush.store.root()
+    let s = Status {}
+    let (projects, stale) = live_projects(false)
+    s.projects = projects.len()
+    s.stale = stale
+    let (keys, built) = referenced(projects)
+    for e in entries(store) {
+        let n = tree_bytes(e.dir)
+        if e.built {
+            if built.contains(e.key) { s.built_used += 1; s.built_used_bytes += n } else { s.built_unused += 1; s.built_unused_bytes += n }
+        } else if keys.contains(e.key) {
+            s.used += 1
+            s.used_bytes += n
+        } else {
+            s.unused += 1
+            s.unused_bytes += n
+        }
+    }
+    s.tmp_bytes = tree_bytes(std.path.join(store, "tmp"))
+    s
+}
+
+// ---------------------------------------------------------------------------------------
+// Manifests and verify
+
+/// The manifest of an unpacked package: each file's path, size and wyhash, in the order the
+/// files land on disk (a later file with the same path replaces an earlier one; on macOS
+/// names that differ only in case are one file).
+pub fn manifest_text(files: [gush.unpack.File]) -> str {
+    let fold = std.os.target() is .MacOs
+    let last: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let k = if fold { std.text.ascii_lower_str(files[i].path) } else { files[i].path.clone() }
+        last.insert(k, i)
+    }
+    let out = "gush-files 1\n"
+    for i in 0..files.len() {
+        let k = if fold { std.text.ascii_lower_str(files[i].path) } else { files[i].path.clone() }
+        if (last.lookup(k) ?? std.u64.MAX) != i { continue }
+        let h = std.hash.wyhash(files[i].data, 0)
+        out.push("${files[i].path}\t${files[i].data.len()}\t${std.enc.hex_str(u64_bytes(h)[..])}\n")
+    }
+    out
+}
+
+priv fn u64_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = v
+    for _i in 0..8 {
+        out.push((x & 0xff).to_u8())
+        x = x >> 8
+    }
+    out
+}
+
+/// Writes the manifest of the package about to be stored under `key`. Best effort: a package
+/// without a manifest is only checked loosely by `gush store verify`.
+pub fn write_manifest(store: str, key: str, files: [gush.unpack.File]) needs { std.sys.Fs } {
+    let _r = try {
+        let dir = std.path.join(store, "manifests")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, key), std.bytes.of_str(manifest_text(files)))?
+    }
+}
+
+/// What is wrong with the unpacked package in `dir` according to `manifest` ("" when
+/// nothing). `full` also hashes every file; otherwise only sizes are compared.
+pub fn check_entry(dir: str, manifest: str, full: bool) -> str needs { std.sys.Fs } {
+    for line in manifest.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 { continue }
+        let p = std.path.join(dir, parts[0])
+        let st = std.sys.Fs.lstat(p) catch {
+            std.sys.IoError { .. } => return "missing ${parts[0]}"
+        }
+        let want = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+        if st.len != want { return "${parts[0]} has the wrong size" }
+        if full {
+            let data = std.sys.Fs.read(p) catch {
+                std.sys.IoError { .. } => return "can't read ${parts[0]}"
+            }
+            let h = std.enc.hex_str(u64_bytes(std.hash.wyhash(data, 0))[..])
+            if h != parts[2] { return "${parts[0]} has changed" }
+        }
+    }
+    ""
+}
+
+/// What `gush store verify` found.
+pub struct VerifyReport {
+    pub checked: u64 = 0
+    /// Entries with no manifest (stored by an older gush): only checked for a package.json.
+    pub loose: u64 = 0
+    pub broken: Vec<(str, str)> = []
+}
+
+/// Checks every unpacked package against its manifest and deletes the damaged ones, so the
+/// next install fetches them again. Runs under the exclusive store lock.
+pub fn verify(full: bool, dry: bool) -> VerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let store = gush.store.root()
+    let r = VerifyReport {}
+    if !std.sys.Fs.exists(store)? { return r }
+    let fd = std.sys.Fs.open(lock_path(store), std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let quick = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    if quick is .Err(_) {
+        std.sys.Stdio.eprintln("Waiting for a running gush install to finish…")
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    }
+    for e in entries(store) {
+        if e.built { continue }
+        r.checked += 1
+        let m = manifest_path(store, e.key)
+        let problem = if std.sys.Fs.exists(m)? {
+            check_entry(e.dir, std.sys.Fs.read_text(m) ?? "", full)
+        } else {
+            r.loose += 1
+            if (std.sys.Fs.list(e.dir) ?? []).is_empty() { "empty folder" } else { "" }
+        }
+        if problem.is_empty() { continue }
+        r.broken.push((e.key.clone(), problem))
+        if !dry {
+            std.sys.Fs.remove_tree(e.dir)?
+            if std.sys.Fs.exists(m)? { std.sys.Fs.remove(m)? }
+        }
+    }
+    r
+}
+
+/// The report of `gush store status`.
+pub fn status_text(s: Status) -> str {
+    let out = "${s.used + s.unused} packages (${gush.format_bytes(s.used_bytes + s.unused_bytes)})\n"
+    out.push("  used by ${s.projects} installed projects: ${s.used} (${gush.format_bytes(s.used_bytes)})\n")
+    out.push("  unused: ${s.unused} (${gush.format_bytes(s.unused_bytes)})\n")
+    out.push("${s.built_used + s.built_unused} built packages (install script results): ${s.built_used} used, ${s.built_unused} unused (${gush.format_bytes(s.built_unused_bytes)})\n")
+    if s.tmp_bytes > 0 { out.push("leftovers in tmp: ${gush.format_bytes(s.tmp_bytes)}\n") }
+    if s.stale > 0 { out.push("${s.stale} recorded projects are gone (no node_modules/.gush-state)\n") }
+    if s.unused > 0 || s.built_unused > 0 || s.tmp_bytes > 0 { out.push("Run `gush store prune` to delete what no project uses.\n") }
+    out
+}
+
+/// The report of `gush store prune`.
+pub fn prune_text(r: PruneReport, dry: bool) -> str {
+    let verb = if dry { "Would delete" } else { "Deleted" }
+    let out = "$verb ${r.removed} unused packages (${gush.format_bytes(r.removed_bytes)}) and ${r.built_removed} unused built packages (${gush.format_bytes(r.built_removed_bytes)})\n"
+    out.push("Kept ${r.kept} packages (${gush.format_bytes(r.kept_bytes)}) and ${r.built_kept} built packages used by ${r.projects} projects\n")
+    if r.tmp_bytes > 0 { out.push("$verb ${gush.format_bytes(r.tmp_bytes)} of leftovers in tmp\n") }
+    if r.meta_removed > 0 { out.push("$verb ${r.meta_removed} registry metadata files older than 7 days (${gush.format_bytes(r.meta_bytes)})\n") }
+    if r.forgotten > 0 { out.push(if dry { "Would forget ${r.forgotten} projects that no longer exist\n" } else { "Forgot ${r.forgotten} projects that no longer exist\n" }) }
+    out
+}
+
+/// The report of `gush store verify`.
+pub fn verify_text(r: VerifyReport, dry: bool) -> str {
+    let out = "Checked ${r.checked} packages"
+    if r.loose > 0 { out.push(" (${r.loose} stored before file lists were kept: only checked loosely)") }
+    out.push("\n")
+    for b in r.broken { out.push("  broken: ${b.0}: ${b.1}\n") }
+    if r.broken.is_empty() {
+        out.push("No problems found\n")
+    } else if dry {
+        out.push("${r.broken.len()} broken packages (not deleted: --dry-run)\n")
+    } else {
+        out.push("Deleted ${r.broken.len()} broken packages; the next install fetches them again\n")
+    }
+    out
+}
+
+test "project records round-trip" {
+    let t = record_text("/p/app", ["sha512-a", "link:packages/x", "sha512-a", "sha1-b-patch-1234"], ["abc"])
+    let p = parse_record(t)
+    assert p.path == "/p/app"
+    assert p.keys == ["sha512-a", "sha1-b-patch-1234"]
+    assert p.built == ["abc"]
+    let (keys, built) = referenced([p])
+    assert keys.contains("sha1-b") && keys.contains("sha1-b-patch-1234") && keys.contains("sha512-a")
+    assert built.contains("abc") && !keys.contains("abc")
+}
+
+test "state keys skip links" {
+    let k = state_keys("gush-state 1 node:/n\nnode_modules/a\tsha512-a\nnode_modules/w\tlink:packages/w\nnode_modules/l\tuserlink:/x\n")
+    assert k == ["sha512-a"]
+}
+
+test "manifests keep the last copy of a path" {
+    let files: Vec<gush.unpack.File> = [
+        gush.unpack.File { path: "a.js", executable: false, data: std.bytes.of_str("one") },
+        gush.unpack.File { path: "b.js", executable: false, data: std.bytes.of_str("bb") },
+        gush.unpack.File { path: "a.js", executable: false, data: std.bytes.of_str("three") },
+    ]
+    let m = manifest_text(files)
+    let lines = m.lines()
+    assert lines.len() == 3
+    assert lines[1].starts_with("b.js\t2\t")
+    assert lines[2].starts_with("a.js\t5\t")
+}
