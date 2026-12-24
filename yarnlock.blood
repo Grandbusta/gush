@@ -22,6 +22,8 @@ pub struct Pkg {
     pub ws: str = ""
     /// `workspaces.nohoist` globs of a private workspace manifest.
     pub nohoist: Vec<str> = []
+    /// The entry's lines as written in yarn.lock (without the key line), to write it back as is.
+    pub raw: str = ""
 }
 
 pub struct YarnLock {
@@ -66,6 +68,8 @@ pub fn parse(text: str) -> YarnLock fails { YarnLockError } {
             continue
         }
         if cur == std.u64.MAX { continue }
+        if !out.pkgs[cur].raw.is_empty() { out.pkgs[cur].raw.push("\n") }
+        out.pkgs[cur].raw.push(line)
         let (key, value) = split_kv(body)
         if indent == 2 {
             if value.is_empty() && body.ends_with(":") {
