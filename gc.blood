@@ -242,6 +242,9 @@ pub struct PruneReport {
     pub manifests_removed: u64 = 0
     pub meta_removed: u64 = 0
     pub meta_bytes: u64 = 0
+    /// Saved whole node_modules trees no project's last install uses.
+    pub trees_removed: u64 = 0
+    pub trees_bytes: u64 = 0
 }
 
 /// Deletes store entries and built snapshots no live project uses, leftovers in the store's
@@ -297,6 +300,9 @@ pub fn prune(dry: bool, meta_days: u64) -> PruneReport needs { std.sys.Env, std.
         r.manifests_removed += 1
         if !dry { let _ = try std.sys.Fs.remove(std.path.join(md, e.name)) }
     }
+    let (tn, tb) = gush.install.prune_trees(dry)
+    r.trees_removed = tn
+    r.trees_bytes = tb
     // Half-written packages from interrupted installs (nothing else runs now).
     let tmp = std.path.join(store, "tmp")
     if std.sys.Fs.exists(tmp)? {
@@ -515,6 +521,7 @@ pub fn prune_text(r: PruneReport, dry: bool) -> str {
     out.push("Kept ${r.kept} packages (${gush.format_bytes(r.kept_bytes)}) and ${r.built_kept} built packages used by ${r.projects} projects\n")
     if r.tmp_bytes > 0 { out.push("$verb ${gush.format_bytes(r.tmp_bytes)} of leftovers in tmp\n") }
     if r.meta_removed > 0 { out.push("$verb ${r.meta_removed} registry metadata files older than 7 days (${gush.format_bytes(r.meta_bytes)})\n") }
+    if r.trees_removed > 0 { out.push("$verb ${r.trees_removed} saved node_modules trees no project uses (${gush.format_bytes(r.trees_bytes)})\n") }
     if r.forgotten > 0 { out.push(if dry { "Would forget ${r.forgotten} projects that no longer exist\n" } else { "Forgot ${r.forgotten} projects that no longer exist\n" }) }
     out
 }

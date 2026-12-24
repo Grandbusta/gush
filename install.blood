@@ -52,6 +52,8 @@ pub struct Summary {
     pub scripts: u64 = 0
     /// Nothing differed from the last install.
     pub up_to_date: bool = false
+    /// node_modules was cloned whole from an earlier install of the same fingerprint.
+    pub restored: bool = false
     pub warnings: Vec<str> = []
 }
 
@@ -83,6 +85,22 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let store_lock = gush.gc.lock_shared(gush.store.root())?
     defer std.sys.Fs.close_quiet(move store_lock)
     let sum = Summary {}
+    // Shortcuts: nothing changed since the last install, or the same install was saved whole.
+    let fp = if o.partial || o.rebuild || !o.lock_text.is_empty() { "" } else { fingerprint(o) }
+    if o.partial || o.rebuild { forget_fingerprint(o.dir) }
+    if unchanged(o.dir, fp) is .Some(n) {
+        sum.up_to_date = true
+        sum.total = n
+        return sum
+    }
+    if restore_tree(o.dir, fp) is .Some(n) {
+        sum.restored = true
+        sum.total = n
+        let state_text = std.sys.Fs.read_text(std.path.join(o.dir, "node_modules/$STATE_FILE")) ?? ""
+        gush.gc.record(o.dir, gush.gc.state_keys(state_text), [])
+        remember_fingerprint(o.dir, fp, "node_modules/$STATE_FILE", n)
+        return sum
+    }
     // Installing for another platform (--os/--cpu): its install scripts can't run here.
     let cross = cross_target()
     let scripts_asked = !o.ignore_scripts
@@ -353,6 +371,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         sum.up_to_date = true
         if !gush.gc.has_record(o.dir) { remember(o.dir, wants, desired, node_id) }
         gush.yarn1integrity.write(o.dir, lock.yarn_integrity, o.ignore_scripts, o.omit_dev)?
+        let rel_state = std.path.relative(o.dir, state_path)
+        remember_fingerprint(o.dir, fp, rel_state, sum.total)
+        if tree_safe(lock) { save_tree(o.dir, fp, sum.total) }
         return sum
     }
 
@@ -696,7 +717,21 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     remember(o.dir, wants, desired, node_id)
     if from_pnpm { gush.pnpmmodules.write(o.dir, pnpm_lock_text, pnpm_layout)? }
     gush.yarn1integrity.write(o.dir, lock.yarn_integrity, o.ignore_scripts, o.omit_dev)?
+    // An install whose scripts were skipped for another platform isn't the full result.
+    let keep_fp = if cross.is_empty() || !scripts_asked { fp } else { "" }
+    remember_fingerprint(o.dir, keep_fp, std.path.relative(o.dir, state_path), sum.total)
+    if tree_safe(lock) { save_tree(o.dir, keep_fp, sum.total) }
     sum
+}
+
+/// A whole-tree snapshot captures only node_modules folders: not for layouts that also write
+/// files outside them (Yarn Plug'n'Play's .pnp.cjs and .yarn/unplugged).
+priv fn tree_safe(lock: gush.lock.Lock) -> bool {
+    if !lock.state_file.is_empty() { return false }
+    for f in lock.after_files {
+        if !f.0.starts_with("node_modules/") && !f.0.contains("/node_modules/") { return false }
+    }
+    true
 }
 
 /// Records which store entries and built snapshots the project uses, for `gush store prune`.

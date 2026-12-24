@@ -735,6 +735,9 @@ pub fn report(s: gush.install.Summary, ms: u64) -> str {
     if s.up_to_date {
         return "Already up to date: ${s.total} packages ($t)\n"
     }
+    if s.restored {
+        return "Installed ${s.total} packages in $t: cloned whole from an earlier install\n"
+    }
     let out = "Installed ${s.total} packages in $t"
     let parts: Vec<str> = []
     if s.downloaded > 0 { parts.push("${s.downloaded} downloaded (${format_bytes(s.downloaded_bytes)})") }

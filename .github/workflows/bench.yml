@@ -1,0 +1,49 @@
+# Run by hand (Actions → Benchmark → Run workflow): npm, pnpm, Yarn, Bun and Gush installing
+# the same project on Linux (and optionally macOS). Results land in the run's summary.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_json:
+        description: URL of a package.json to benchmark (default - three.js at a fixed commit)
+        required: false
+        default: ""
+      macos:
+        description: Also run on macOS
+        type: boolean
+        default: false
+
+env:
+  BLOOD_VERSION: 0.0.22
+
+jobs:
+  bench:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64, os: ubuntu-24.04, target: linux-x64 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { name: macOS arm64, os: macos-15, target: macos-arm64, optional: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Skip macOS unless asked
+        if: matrix.optional && !inputs.macos
+        run: echo "skipped" && exit 0
+      - uses: actions/checkout@v7
+        if: ${{ !matrix.optional || inputs.macos }}
+      - uses: ./.github/actions/build
+        if: ${{ !matrix.optional || inputs.macos }}
+        with:
+          target: ${{ matrix.target }}
+          blood-version: ${{ env.BLOOD_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ !matrix.optional || inputs.macos }}
+      - name: pnpm and Yarn
+        if: ${{ !matrix.optional || inputs.macos }}
+        run: npm install -g pnpm@10 yarn@1
+      - name: Benchmark
+        if: ${{ !matrix.optional || inputs.macos }}
+        run: bash ci/bench.sh ./gush "${{ inputs.package_json }}"

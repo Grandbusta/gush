@@ -91,6 +91,15 @@ are forgotten. Installs and prunes take a lock on the store, so a prune waits fo
 installs. Each unpacked package keeps a list of its files (size and hash), which
 `gush store verify` checks.
 
+Shortcuts: every install records a fingerprint of what decides the tree (lockfiles,
+package.json files, settings files, patches, options, platform, Node.js, Gush's version). When
+nothing changed, `gush install` / `gush ci` answer in about a millisecond without reading the
+lockfile. On macOS, when the same install has been made twice on the machine, its finished
+`node_modules` folders are kept as clones in `~/.gush/trees`; the next install of that exact
+fingerprint into a project without `node_modules` clones them back whole (roughly 20–30%
+faster on large trees). Projects with local `file:` dependencies skip both shortcuts, and
+`gush store prune` drops saved trees no project uses.
+
 Install scripts: when Node.js changes (another version, or another binary), the next install
 places packages with install scripts afresh and runs their scripts again, or reuses a build
 already made for that Node. Installing for another platform (`--os`, `--cpu`, `--libc`, or
