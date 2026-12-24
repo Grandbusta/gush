@@ -96,7 +96,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         // Ask the registry about every added package at once. Always revalidated (ETag), so
         // "latest" is current.
         let fetched = std.tasks.for_n_bounded(reg_real.len(), 16) { i =>
-            let r = try gush.registry.fetch_doc(regs, auth, cache, reg_real[i], 0, policy.gates(reg_real[i]))
+            let r = try gush.registry.fetch_doc(regs, auth, cache, reg_real[i], if policy.prefer_offline { -1 } else { 0 }, policy.gates(reg_real[i]))
             r
         }
         let k: u64 = 0

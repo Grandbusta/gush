@@ -33,6 +33,7 @@ const HELP: str = """
       --strict-peer-deps       Fail on every peer dependency conflict, not only the project's
       -f, --force              Warn about peer conflicts and engine mismatches, and go on
       --engine-strict          Fail when a package's engines.node excludes this Node.js
+      --prefer-offline         Resolve from cached registry metadata without revalidating it
       --before=<date>          Resolve only versions published by <date> (2024-06-01)
       --min-release-age=<age>  Resolve only versions at least <age> old (3d, 12h; a bare
                                number is days). Also read: .npmrc before/min-release-age,
@@ -135,6 +136,8 @@ pub fn parse_args(argv: [str]) -> Args {
             a.install.resolve.force = true
         } else if t == "--engine-strict" {
             a.install.resolve.engine_strict = true
+        } else if t == "--prefer-offline" {
+            a.install.resolve.prefer_offline = true
         } else if t.starts_with("--before=") || t.starts_with("--min-release-age=") {
             let eq = t.find("=") ?? 0
             let v_view: view str = t[eq + 1..]

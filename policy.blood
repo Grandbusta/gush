@@ -15,6 +15,8 @@ pub struct Flags {
     /// `--min-release-age=<duration>` (`3d`, `12h`, `90m`; a bare number is days, as npm's
     /// `min-release-age`).
     pub min_release_age: str = ""
+    /// `--prefer-offline`: use cached registry metadata without revalidating it.
+    pub prefer_offline: bool = false
 }
 
 /// What the resolver checks and limits while picking versions.
@@ -32,6 +34,8 @@ pub struct Policy {
     pub age_exclude: Vec<str> = []
     /// The running Node.js version (`26.1.0`), empty when `node` isn't on PATH.
     pub node: str = ""
+    /// Trust cached registry metadata however old (npm's `prefer-offline`).
+    pub prefer_offline: bool = false
 }
 
 /// A setting that could not be read.
@@ -68,7 +72,7 @@ pub fn load(dir: str, f: Flags, now_ns: i64) -> Policy needs { std.sys.Fs, std.s
     }
     // npm_config_* environment variables beat both files.
     let env_kv: Vec<(str, str)> = []
-    for k in ["legacy-peer-deps", "strict-peer-deps", "force", "engine-strict", "before", "min-release-age", "min-release-age-exclude"] {
+    for k in ["legacy-peer-deps", "strict-peer-deps", "force", "engine-strict", "prefer-offline", "before", "min-release-age", "min-release-age-exclude"] {
         let v = std.sys.Env.var("npm_config_${k.replace("-", "_")}") ?? ""
         if !v.is_empty() { env_kv.push((k.clone(), v)) }
     }
@@ -96,6 +100,7 @@ pub fn load(dir: str, f: Flags, now_ns: i64) -> Policy needs { std.sys.Fs, std.s
     if f.strict_peer_deps { p.strict_peer_deps = true }
     if f.force { p.force = true }
     if f.engine_strict { p.engine_strict = true }
+    if f.prefer_offline { p.prefer_offline = true }
     if !f.min_release_age.is_empty() {
         let ns = parse_duration_ns(f.min_release_age, "d")
         if ns < 0 { fail PolicyError { message: "can't read --min-release-age=${f.min_release_age} (use e.g. 3d, 12h, 90m)" } }
@@ -151,6 +156,7 @@ priv fn apply_bools(mut p: Policy, kv: [(str, str)]) {
         if e.0 == "strict-peer-deps" { p.strict_peer_deps = truthy(e.1) }
         if e.0 == "force" { p.force = truthy(e.1) }
         if e.0 == "engine-strict" { p.engine_strict = truthy(e.1) }
+        if e.0 == "prefer-offline" { p.prefer_offline = truthy(e.1) }
     }
 }
 

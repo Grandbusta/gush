@@ -29,7 +29,7 @@ priv fn new_state(n: u64) -> State {
 priv enum Step {
     Skip
     /// The name is already fetched: follow this range in its packument.
-    Follow { raw: Vec<u8> }
+    Follow { p: gush.registry.Packument }
     Fetch
 }
 
@@ -45,7 +45,7 @@ priv enum Step {
 pub fn closure(regs: gush.registry.Registries, auth: gush.npmrc.Auth, seeds: [Want], skip: Set<str>, policy: gush.policy.Policy, jobs: u64, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     if seeds.is_empty() { return 0 }
     let cache = gush.registry.cache_dir()
-    let now = std.sys.Clock.wall().ns
+    let now = if policy.prefer_offline { -1 } else { std.sys.Clock.wall().ns }
     let st = std.sync.Mutex.new(new_state(seeds.len()))
     let ch: std.sync.Channel<Want> = std.sync.Channel.new(0)
     for w in seeds { let _ = ch.send(w.clone()) }
@@ -89,7 +89,7 @@ priv fn handle(regs: gush.registry.Registries, auth: gush.npmrc.Auth, cache: str
         if !s.expanded.insert(key.clone()) {
             Step.Skip
         } else if s.done.get_view(w.name) is .Some(p) {
-            Step.Follow { raw: p.raw.clone() }
+            Step.Follow { p: p.to_owned() }
         } else if s.failed.contains(w.name) {
             Step.Skip
         } else if s.started.contains(w.name) {
@@ -104,15 +104,26 @@ priv fn handle(regs: gush.registry.Registries, auth: gush.npmrc.Auth, cache: str
     }
     match move step {
         .Skip => {}
-        .Follow { raw } => {
-            let p = gush.registry.Packument { name: w.name.clone(), raw }
-            follow(p, w.range, skip, policy, st, ch)
-        }
+        .Follow { p } => follow(p, w.range, skip, policy, st, ch)
         .Fetch => {
             let full = policy.gates(w.name)
+            // A cached copy, even a stale one, almost always names the same dependencies:
+            // follow it now so their lookups start while this one is revalidated. (The fresh
+            // copy is followed again below; whatever it adds is looked up then.)
+            let early: Option<gush.registry.Packument> = match gush.registry.cached_doc(cache, w.name, full) {
+                .Some(old) => .Some(old.indexed())
+                .None => .None
+            }
+            if early is .Some(e) { follow(e, w.range, skip, policy, st, ch) }
             let got = try gush.registry.fetch_doc(regs, auth, cache, w.name, now, full)
             match move got {
-                .Ok(p) => {
+                .Ok(p0) => {
+                    // Unchanged (revalidated): the copy already read and indexed will do.
+                    let same = match early {
+                        .Some(e) => e.raw == p0.raw
+                        .None => false
+                    }
+                    let p = if same { early ?? p0.indexed() } else { p0.indexed() }
                     let ranges: Vec<str> = [w.range.clone()]
                     loop {
                         for r in ranges { follow(p, r, skip, policy, st, ch) }

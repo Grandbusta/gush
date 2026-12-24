@@ -234,7 +234,7 @@ pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.En
     for i in queue { seed_wants(t, i, input.old, old_by_name, mut seeds, mut seen_seed) }
     let skip: Set<str> = []
     for e in input.old { if !e.link && !e.resolved.is_empty() { skip.insert(e.name.clone()) } }
-    t.fetched += gush.prefetch.closure(regs, auth, seeds, skip, t.policy, 48, mut packs, mut failed)
+    t.fetched += gush.prefetch.closure(regs, auth, seeds, skip, t.policy, 64, mut packs, mut failed)
     for i in queue { want_metadata(t, i, input.old, old_by_name, packs, failed, mut pending, mut pending_set) }
     while !queue.is_empty() {
         if !pending.is_empty() {
@@ -392,10 +392,13 @@ priv fn want_metadata(t: Tree, i: u64, old: [gush.lock.Entry], old_by_name: Map<
 priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, policy: gush.policy.Policy, names: [str], mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } {
     if names.is_empty() { return }
     let cache = gush.registry.cache_dir()
-    let now = std.sys.Clock.wall().ns
+    let now = if policy.prefer_offline { -1 } else { std.sys.Clock.wall().ns }
     let got = std.tasks.for_n_bounded(names.len(), 24) { i =>
         let r = try gush.registry.fetch_doc(regs, auth, cache, names[i], now, policy.gates(names[i]))
-        r
+        match move r {
+            .Ok(p) => Result.Ok(p.indexed())
+            .Err(e) => Result.Err(e)
+        }
     }
     let k: u64 = 0
     for g in move got {
@@ -1316,4 +1319,56 @@ test "aliases and spec kinds" {
     assert !registry_spec("github:user/repo")
     assert !registry_spec("user/repo")
     assert !registry_spec("file:../x")
+}
+
+test "a peer set prefers the requesting package's own spec" {
+    let doc = std.bytes.of_str("""
+        { "name": "dp", "dist-tags": { "latest": "3.0.0" },
+          "versions": { "1.0.0": {}, "2.0.0": {}, "3.0.0": {} } }
+        """)
+    let p = gush.registry.Packument { name: "dp", raw: doc }
+    let t = Tree {}
+    let r = Req { from: 0, name: "dp", spec: "*", kind: .Peer, prefer: "2.0.0" }
+    assert peer_version(t, p, r, "dp", "*") == ("2.0.0", false)
+    let r2 = Req { from: 0, name: "dp", spec: "^3", kind: .Peer, prefer: "^1" }
+    assert peer_version(t, p, r2, "dp", "^3") == ("1.0.0", true)
+    let r3 = Req { from: 0, name: "dp", spec: "^3", kind: .Peer }
+    assert peer_version(t, p, r3, "dp", "^3") == ("3.0.0", false)
+}
+
+test "pruning drops what only a replaced package used" {
+    let t = Tree {}
+    let _ = t.add(Node { path: "", name: "root", pkg_name: "root", version: "1.0.0", source: true })
+    let _ = t.add(Node { path: "node_modules/a", name: "a", pkg_name: "a", version: "1.0.0" })
+    let _ = t.add(Node { path: "node_modules/b", name: "b", pkg_name: "b", version: "1.0.0" })
+    let _ = t.add(Node { path: "node_modules/c", name: "c", pkg_name: "c", version: "1.0.0" })
+    t.edges.push(Edge { from: 0, to: 1, kind: .Prod })
+    t.edges.push(Edge { from: 1, to: 2, kind: .Prod })
+    t.edges.push(Edge { from: 1, to: 3, kind: .Prod })
+    t.edges.push(Edge { from: 0, to: 3, kind: .Prod })
+    // `a` lets go of its dependencies: `b` was only its own, `c` the project still uses.
+    t.edges.retain { x => x.from != 1 }
+    prune_orphans(mut t, [2, 3])
+    assert t.nodes[2].pruned && !t.nodes[3].pruned
+    compact(mut t)
+    assert t.nodes.len() == 3
+    assert t.find("", "b").is_none()
+    assert t.find("", "c") == .Some(2)
+    assert t.edges.len() == 2
+}
+
+test "engine checks warn, or fail under engine-strict" {
+    let t = Tree { policy: gush.policy.Policy { node: "18.0.0" } }
+    let _ = t.add(Node { path: "", name: "root", pkg_name: "root", version: "1.0.0", source: true })
+    let _ = t.add(Node { path: "node_modules/new", name: "new", pkg_name: "new", version: "2.0.0", engine_node: ">=20" })
+    let _ = t.add(Node { path: "node_modules/opt", name: "opt", pkg_name: "opt", version: "1.0.0", engine_node: ">=20", optional: true })
+    check_engines(mut t)?
+    assert t.warnings.len() == 1
+    assert t.warnings[0].contains("new@2.0.0 requires node >=20")
+    t.policy.engine_strict = true
+    let failed = try check_engines(mut t)
+    assert failed.is_err()
+    t.policy.force = true
+    let forced = try check_engines(mut t)
+    assert forced.is_ok()
 }

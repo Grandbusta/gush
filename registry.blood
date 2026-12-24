@@ -42,12 +42,19 @@ pub struct VersionInfo {
     pub version: str
     pub deprecated: bool = false
     pub engine_node: str = ""
+    /// Where the version's object sits in the packument's bytes.
+    pub start: u64 = 0
+    pub end: u64 = 0
 }
 
 /// A package's metadata document ("packument"), kept raw and read on demand.
 pub struct Packument {
     pub name: str
     pub raw: Vec<u8> = []
+    /// Every version with where its object sits in `raw`, once [[Packument.indexed]] has
+    /// read it (so picking and reading a manifest needn't scan the document again).
+    pub index: Vec<VersionInfo> = []
+    pub indexed: bool = false
 }
 
 /// Metadata that could not be fetched or read.
@@ -125,7 +132,8 @@ priv fn cache_name(name: str) -> str {
 
 /// Fetches the abbreviated packument of `name`, revalidating a cached copy with its ETag.
 /// `dir` is the cache folder ([[cache_dir]]); `now_ns` is the wall-clock time, for the
-/// cache's freshness check (0 always revalidates).
+/// cache's freshness check (0 always revalidates; below 0 trusts any cached copy, as npm's
+/// `prefer-offline`).
 pub fn fetch(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_ns: i64) -> Packument needs { http.Client, std.sys.Fs } fails { RegistryError } {
     fetch_doc(regs, auth, dir, name, now_ns, false)?
 }
@@ -205,10 +213,20 @@ pub fn fetch_doc(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, n
     fail RegistryError { message: "could not fetch metadata for $name from $url: $last" }
 }
 
+/// The cached copy of a packument, however old, without asking the registry (for
+/// guessing ahead while the real answer is on its way).
+pub fn cached_doc(dir: str, name: str, full: bool) -> Option<Packument> needs { std.sys.Fs } {
+    let stem = if full { "${cache_name(name)}.full" } else { cache_name(name) }
+    let raw = std.sys.Fs.read(std.path.join(dir, "$stem.json")) ?? []
+    if raw.is_empty() { return .None }
+    .Some(Packument { name: name.clone(), raw })
+}
+
 const FRESH_NS: i64 = 300_000_000_000
 
 priv fn fresh(path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
     if now_ns == 0 { return false }
+    if now_ns < 0 { return true }
     let st = std.sys.Fs.stat(path) catch {
         std.sys.IoError { .. } => return false
     }
@@ -430,6 +448,7 @@ priv fn satisfies_incl_pre(r: gush.semver.Range, v: gush.semver.Version) -> bool
 
 /// Every published version with its `deprecated` flag and `engines.node`, in one pass.
 pub fn Packument.version_infos(p: Packument) -> Vec<VersionInfo> {
+    if p.indexed { return p.index.clone() }
     let out: Vec<VersionInfo> = []
     let _r: Option<()> = try {
         let c = std.json.Cursor.new(p.raw)
@@ -437,6 +456,7 @@ pub fn Packument.version_infos(p: Packument) -> Vec<VersionInfo> {
         let it = vs
         while it.next_field()? is .Some(f) {
             let info = VersionInfo { version: std.text.from_utf8_slice(f.key_raw) ?? "" }
+            let len = (f.value.raw()?).len()
             if f.value.kind()? == std.json.Kind.Object {
                 if f.value.opt_field("deprecated")? is .Some(d) {
                     info.deprecated = d.kind()? == std.json.Kind.Str && !(d.as_str()?).is_empty()
@@ -449,10 +469,25 @@ pub fn Packument.version_infos(p: Packument) -> Vec<VersionInfo> {
                     }
                 }
             }
+            // The iterator stands just past the value: that locates it in the document.
+            let end = it.offset()
+            if end >= len && end <= p.raw.len() && len >= 2 && p.raw[end - len] == 123u8 && p.raw[end - 1] == 125u8 {
+                info.start = end - len
+                info.end = end
+            }
             out.push(info)
         }
     }
     out
+}
+
+/// The packument with its versions indexed (see [[Packument.index]]).
+pub fn Packument.indexed(move p: Packument) -> Packument {
+    if p.indexed { return p }
+    let infos = p.version_infos()
+    p.index = infos
+    p.indexed = true
+    p
 }
 
 /// Publish times by version (full packuments only; empty otherwise).
@@ -550,6 +585,17 @@ priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
 
 /// The manifest of one version.
 pub fn Packument.manifest(p: Packument, version: str) -> Manifest fails { RegistryError } {
+    if p.indexed {
+        for info in p.index {
+            if info.version != version || info.end <= info.start { continue }
+            // A sanity check that the index points at this version's object.
+            let named: Option<str> = try { std.json.Cursor.new(p.raw[info.start..info.end]).str_or("version", version)? }
+            if (named ?? "") != version { break }
+            let got: Option<Manifest> = try { read_manifest(std.json.Cursor.new(p.raw[info.start..info.end]), p.name, version)? }
+            if got is .Some(m) { return m }
+            break
+        }
+    }
     let m = try {
         let c = std.json.Cursor.new(p.raw)
         let v = c.field("versions")?.field(version)?
@@ -727,4 +773,15 @@ test "reads ISO times" {
     assert parse_iso_ns("2000-03-01T00:00:01.5Z") == 951_868_801_500_000_000
     assert parse_iso_ns("2000-03-01T02:00:01+02:00") == 951_868_801_000_000_000
     assert parse_iso_ns("garbage") == 0
+}
+
+test "indexed manifests match scanned ones" {
+    let doc = std.bytes.of_str("""
+        {"name":"demo","dist-tags":{"latest":"1.0.0"},"versions":{"0.9.0":{"version":"0.9.0"},"1.0.0":{"name":"demo","version":"1.0.0","dependencies":{"a":"^1"},"dist":{"tarball":"t"}}}}
+        """)
+    let p = Packument { name: "demo", raw: doc }.indexed()
+    assert p.index[1].end > p.index[1].start
+    let m = p.manifest("1.0.0")?
+    assert m.deps.len() == 1 && m.tarball == "t"
+    assert p.pick("^1") == "1.0.0"
 }
