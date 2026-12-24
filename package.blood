@@ -1,6 +1,6 @@
 Package {
     name: "gush"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "gush.main"
     ffi: Ffi { symbols: ["gush_clonefile", "chmod"], common: Link { c_sources: ["native/clone.c"] } }
     deps: [
