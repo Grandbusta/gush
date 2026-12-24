@@ -73,6 +73,8 @@ pub struct Tree {
     pub lockfile: str = ""
     /// Package names the project overrides.
     pub overridden: Vec<str> = []
+    /// yarn.lock is Yarn 2+'s format.
+    pub yarn_berry: bool = false
 }
 
 const NONE: u64 = 18446744073709551615
@@ -89,6 +91,10 @@ pub fn load(dir: str) -> Tree needs { std.sys.Fs } fails { InspectError } {
     t.catalogs = gush.project.catalogs(manifest)
     for f in ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lock", "yarn.lock"] {
         if t.lockfile.is_empty() && (std.sys.Fs.exists(std.path.join(root_real, f)) ?? false) { t.lockfile = f.clone() }
+    }
+    if t.lockfile == "yarn.lock" {
+        let head = std.sys.Fs.read_text(std.path.join(root_real, "yarn.lock")) ?? ""
+        t.yarn_berry = head.contains("__metadata:")
     }
     let ws_yaml = std.sys.Fs.read(std.path.join(root_real, "pnpm-workspace.yaml")) ?? []
     read_yaml_catalogs(ws_yaml, mut t.catalogs)
@@ -745,8 +751,8 @@ pub fn ls(t: Tree, o: LsOptions) -> LsResult {
     let st = LsState { seen: Set.new<u64>(), keep: Set.new<u64>() }
     st.filtering = !o.filters.is_empty()
     let res = LsResult {}
+    let targets: Vec<u64> = []
     if st.filtering {
-        let targets: Vec<u64> = []
         for f in o.filters { for i in t.matching(f) { if !targets.contains(i) { targets.push(i) } } }
         st.keep = ancestors(t, targets)
         res.matched = !targets.is_empty()
@@ -773,6 +779,25 @@ pub fn ls(t: Tree, o: LsOptions) -> LsResult {
             kids[at] = ids
         }
         at += 1
+    }
+    if st.filtering {
+        // Keep only branches that end at a matching package (a deduped line that isn't
+        // one itself leads nowhere).
+        let alive: Vec<bool> = []
+        for _ in 0..items.len() { alive.push(false) }
+        let k = items.len()
+        while k > 0 {
+            k -= 1
+            let here = items[k].pkg != NONE && targets.contains(items[k].pkg)
+            let any = here
+            for c in kids[k] { if alive[c] { any = true } }
+            alive[k] = any
+        }
+        for k2 in 0..kids.len() {
+            let kept: Vec<u64> = []
+            for c in kids[k2] { if alive[c] { kept.push(c) } }
+            kids[k2] = kept
+        }
     }
     if o.json {
         let body = json_node(t, items, kids, 0, mut st)

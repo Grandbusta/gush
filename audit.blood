@@ -1,0 +1,921 @@
+namespace gush.audit
+
+// `gush outdated` and `gush audit`: the installed tree (gush.inspect) checked against the
+// registry.
+
+/// A registry call that failed.
+@derive(Show)
+pub struct AuditError {
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------------------
+// Packuments
+
+/// Fetches the packuments of `names` in parallel (always revalidated, so `latest` is
+/// current). Failures are returned by name.
+pub fn fetch_all(dir: str, names: [str]) -> (Map<str, gush.registry.Packument>, Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let packs: Map<str, gush.registry.Packument> = Map.new()
+    let failed: Map<str, str> = Map.new()
+    if names.is_empty() { return (packs, failed) }
+    let regs = gush.registry.load_registries(dir)
+    let auth = gush.npmrc.load(dir)
+    let cache = gush.registry.cache_dir()
+    let got = std.tasks.for_n_bounded(names.len(), 24) { i =>
+        let r = try gush.registry.fetch(regs, auth, cache, names[i], 0)
+        r
+    }
+    let k: u64 = 0
+    for g in move got {
+        let name = names[k].clone()
+        k += 1
+        match move g {
+            .Ok(p) => packs.insert(name, p)
+            .Err(e) => failed.insert(name, e.message)
+        }
+    }
+    (packs, failed)
+}
+
+/// A spec the registry can answer: a range, a version, a tag, or `npm:name@range`.
+/// Returns (registry name, range); ("", "") for git, file, link, workspace and URL specs.
+pub fn registry_spec(name: str, spec: str, c: gush.project.Catalogs) -> (str, str) {
+    let s = spec.trim()
+    if s.starts_with("catalog:") {
+        s = gush.project.expand_catalog(name, s, c) catch {
+            gush.project.ProjectError { .. } => return ("", "")
+        }
+    }
+    if s.starts_with("npm:") {
+        let rest: view str = s[4..]
+        let (real, range) = gush.project.split_spec(rest.to_owned())
+        return (real, if range.is_empty() { "latest" } else { range })
+    }
+    if gush.sources.kind(s) != gush.sources.Kind.Registry { return ("", "") }
+    if s.starts_with("workspace:") || s.starts_with("link:") || s.starts_with("file:") || s.starts_with("portal:") || s.starts_with("patch:") { return ("", "") }
+    (name.clone(), if s.is_empty() { "*" } else { s })
+}
+
+// ---------------------------------------------------------------------------------------
+// gush outdated
+
+/// One row of `gush outdated`.
+pub struct Row {
+    pub name: str
+    pub current: str
+    pub wanted: str
+    pub latest: str
+    /// Where it's installed, relative to the project ("" when missing).
+    pub location: str
+    pub real: str = ""
+    pub dependent: str
+    pub kind: str
+    pub homepage: str = ""
+}
+
+priv fn group_name(kind: str) -> str {
+    if kind == "dev" { "devDependencies" }
+    else if kind == "optional" { "optionalDependencies" }
+    else if kind == "peer" || kind == "peerOptional" { "peerDependencies" }
+    else { "dependencies" }
+}
+
+/// The rows of `gush outdated`: direct dependencies of the project and every workspace
+/// whose installed version isn't the wanted one, or whose wanted version isn't the latest.
+pub fn outdated_rows(t: gush.inspect.Tree, f: gush.inspect.Flags, only: Vec<str>) -> Vec<Row> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let tops: Vec<u64> = [0]
+    for w in t.workspaces { tops.push(w) }
+    // (top, dep index, registry name, range)
+    let wants: Vec<(u64, u64, str, str)> = []
+    let names: Vec<str> = []
+    for top in tops {
+        let deps = t.pkgs[top].deps.clone()
+        for k in 0..deps.len() {
+            let d = deps[k].clone()
+            if d.kind == "workspace" { continue }
+            if f.omit_dev && d.kind == "dev" { continue }
+            if f.only_dev && d.kind != "dev" { continue }
+            if !only.is_empty() && !only.contains(d.name) { continue }
+            let (real, range) = registry_spec(d.name, d.spec, t.catalogs)
+            if real.is_empty() { continue }
+            wants.push((top, k, real.clone(), range))
+            if !names.contains(real) { names.push(real) }
+        }
+    }
+    let (packs, failed) = fetch_all(t.dir, names)
+    failed.for_each { n, msg => std.sys.Stdio.eprintln("gush: $n: $msg") }
+    let rows: Vec<Row> = []
+    for w in wants {
+        let (top, k, real, range) = w
+        let .Some(p) = packs.get_view(real) else { continue }
+        let pk = p.to_owned()
+        let d = t.pkgs[top].deps[k].clone()
+        let current = if d.to == std.u64.MAX { "" } else { t.pkgs[d.to].version.clone() }
+        let wanted = pk.pick(range)
+        // npm's "latest": the latest dist-tag (even a prerelease), else the highest version.
+        let tagged = pk.tag("latest")
+        let latest = if tagged.is_empty() { pk.pick("*") } else { tagged }
+        if !current.is_empty() && current == wanted && wanted == latest { continue }
+        let top_p = t.pkgs[top].clone()
+        rows.push(Row {
+            name: d.name.clone(),
+            current,
+            wanted,
+            latest,
+            location: if d.to == std.u64.MAX { "" } else { t.pkgs[d.to].loc.clone() },
+            real: if d.to == std.u64.MAX { "" } else { t.pkgs[d.to].real.clone() },
+            dependent: if top_p.root { top_p.name.clone() } else { top_p.name.clone() },
+            kind: group_name(d.kind),
+            homepage: if d.to == std.u64.MAX { "" } else { t.pkgs[d.to].homepage.clone() },
+        })
+    }
+    rows.sort_by { a, b =>
+        let c = gush.yarnlock.locale_cmp(a.name, b.name)
+        if c != Ordering.Equal { c } else { a.dependent.cmp(b.dependent) }
+    }
+    rows
+}
+
+/// `gush outdated` output, as a table or JSON like `npm outdated`.
+pub fn render_outdated(rows: [Row], f: gush.inspect.Flags) -> str {
+    if f.json {
+        let names: Vec<str> = []
+        for r in rows { if !names.contains(r.name) { names.push(r.name.clone()) } }
+        let parts: Vec<str> = []
+        for n in names {
+            let objs: Vec<str> = []
+            for r in rows {
+                if r.name != n { continue }
+                let fields: Vec<str> = []
+                if !r.current.is_empty() { fields.push("\"current\":${q(r.current)}") }
+                fields.push("\"wanted\":${q(r.wanted)}")
+                fields.push("\"latest\":${q(r.latest)}")
+                fields.push("\"dependent\":${q(r.dependent)}")
+                fields.push("\"location\":${q(r.real)}")
+                if f.long {
+                    fields.push("\"type\":${q(r.kind)}")
+                    if !r.homepage.is_empty() { fields.push("\"homepage\":${q(r.homepage)}") }
+                }
+                objs.push("{${std.text.join(fields, ",")}}")
+            }
+            let v = if objs.len() == 1 { objs[0].clone() } else { "[${std.text.join(objs, ",")}]" }
+            parts.push("${q(n)}:$v")
+        }
+        let raw = "{${std.text.join(parts, ",")}}"
+        let pretty = std.json.format_pretty(raw) ?? raw
+        return "$pretty\n"
+    }
+    if rows.is_empty() { return "" }
+    let table: Vec<Vec<str>> = []
+    let head: Vec<str> = ["Package", "Current", "Wanted", "Latest", "Location", "Depended by"]
+    if f.long {
+        head.push("Package Type")
+        head.push("Homepage")
+    }
+    table.push(head)
+    for r in rows {
+        let line: Vec<str> = [r.name.clone(), if r.current.is_empty() { "MISSING" } else { r.current.clone() }, r.wanted.clone(), r.latest.clone(), r.location.clone(), r.dependent.clone()]
+        if f.long {
+            line.push(r.kind.clone())
+            line.push(r.homepage.clone())
+        }
+        table.push(line)
+    }
+    format_table(table, [1, 2, 3])
+}
+
+/// Columns padded to their widest cell, two spaces apart; columns in `right` are
+/// right-aligned, as npm aligns version numbers.
+pub fn format_table(rows: [Vec<str>], right: Vec<u64>) -> str {
+    let widths: Vec<u64> = []
+    for r in rows {
+        for i in 0..r.len() {
+            let w = width(r[i])
+            if i >= widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+        }
+    }
+    let out = ""
+    for ri in 0..rows.len() {
+        let r = rows[ri].clone()
+        let line = ""
+        for i in 0..r.len() {
+            let pad = widths[i] - width(r[i])
+            let flush_right = right.contains(i)
+            if flush_right { for _ in 0..pad { line.push(" ") } }
+            line.push(r[i])
+            if i + 1 < r.len() {
+                let after = if flush_right { 2 } else { pad + 2 }
+                for _ in 0..after { line.push(" ") }
+            }
+        }
+        out.push("${line.trim()}\n")
+    }
+    out
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+// ---------------------------------------------------------------------------------------
+// gush audit
+
+/// One advisory from the registry.
+pub struct Advisory {
+    pub id: u64
+    pub name: str
+    pub title: str = ""
+    pub url: str = ""
+    pub severity: str = "low"
+    pub range: str = ""
+    /// Raw JSON of `cwe` and `cvss`.
+    pub cwe: str = "[]"
+    pub cvss: str = "{}"
+}
+
+/// One vulnerable package name: its advisories (direct) and/or the vulnerable
+/// dependencies that make it vulnerable (`via`).
+pub struct Vuln {
+    pub name: str
+    pub severity: str = "info"
+    pub direct: bool = false
+    pub advisories: Vec<u64> = []
+    pub via: Vec<str> = []
+    pub effects: Vec<str> = []
+    pub nodes: Vec<u64> = []
+    pub range: str = ""
+    /// "update" (the newest versions the declared ranges allow are fixed), "pin" (an older
+    /// version in range is fixed, newer ones aren't), "major" (needs a version outside a
+    /// direct dependency's range), "parent" (needs a dependent updated) or "none".
+    pub fix: str = "none"
+    pub fix_version: str = ""
+    /// The "major" fix moves to another release line.
+    pub fix_major: bool = false
+    /// Dependents whose ranges allow no fixed version.
+    pub blockers: Vec<str> = []
+}
+
+pub struct Report {
+    pub advisories: Vec<Advisory> = []
+    pub vulns: Vec<Vuln> = []
+    pub counted: u64 = 0
+    pub failed: Vec<str> = []
+}
+
+pub fn severity_rank(s: str) -> u64 {
+    if s == "critical" { 5 } else if s == "high" { 4 } else if s == "moderate" { 3 } else if s == "low" { 2 } else if s == "info" { 1 } else { 0 }
+}
+
+/// The packages an audit covers (the project and workspaces left out, dev-only ones
+/// under `--omit=dev`).
+pub fn audited(t: gush.inspect.Tree, f: gush.inspect.Flags) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.pkgs.len() {
+        let p = t.pkgs[i].clone()
+        if p.root || p.workspace || !p.has_manifest || p.version.is_empty() { continue }
+        if f.omit_dev && p.dev { continue }
+        if f.omit_optional && p.optional { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// The request body for the bulk advisory endpoint: `{"name": ["1.0.0", ...]}`.
+pub fn bulk_body(t: gush.inspect.Tree, nodes: [u64]) -> str {
+    let names: Vec<str> = []
+    let versions: Map<str, Vec<str>> = Map.new()
+    for i in nodes {
+        let p = t.pkgs[i].clone()
+        let n = if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }
+        let vs = versions.lookup(n) ?? []
+        if vs.is_empty() { names.push(n.clone()) }
+        if !vs.contains(p.version) { vs.push(p.version.clone()) }
+        versions.insert(n, vs)
+    }
+    let parts: Vec<str> = []
+    for n in names {
+        let vs: Vec<str> = []
+        for v in versions.lookup(n) ?? [] { vs.push(q(v)) }
+        parts.push("${q(n)}:[${std.text.join(vs, ",")}]")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Asks the registry which of the installed versions have advisories.
+pub fn fetch_advisories(dir: str, body: str) -> Vec<Advisory> needs { http.Client, std.sys.Fs, std.sys.Env } fails { AuditError } {
+    let regs = gush.registry.load_registries(dir)
+    let auth = gush.npmrc.load(dir)
+    let url = "${regs.default}-/npm/v1/security/advisories/bulk"
+    let r = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 120_000, total_ms: 0, idle_ms: 60_000 })
+        .with_max_response_bytes(256 * 1024 * 1024)
+        .with_json_body(body)
+    let req = try {
+        let a = r.with_header("content-type", "application/json")?
+        let b = a.with_header("accept", "application/json")?
+        let h = gush.npmrc.header_for(auth, url)
+        if h.is_empty() { b } else { b.with_header("authorization", h)? }
+    } catch {
+        _ => fail AuditError { message: "bad request headers" }
+    }
+    let got = try http.Client.execute(req)
+    let resp = match move got {
+        .Ok(resp) => resp
+        .Err(e) => {
+            let (reason, _) = gush.fetch.describe(e)
+            fail AuditError { message: "could not reach $url: $reason" }
+        }
+    }
+    if resp.status != 200 {
+        fail AuditError { message: "$url answered HTTP ${resp.status}${if resp.status == 404 || resp.status == 405 { " (this registry has no audit endpoint)" } else { "" }}" }
+    }
+    parse_advisories(resp.body) catch {
+        std.json.Bad { at, .. } => fail AuditError { message: "unreadable audit response (at byte $at)" }
+    }
+}
+
+/// Reads `{ "name": [ { id, title, url, severity, vulnerable_versions, cwe, cvss } ] }`.
+pub fn parse_advisories(body: [u8]) -> Vec<Advisory> fails { std.json.Bad } {
+    let out: Vec<Advisory> = []
+    let c = std.json.Cursor.new(body)
+    if c.kind()? != std.json.Kind.Object { return out }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if f.value.kind()? != std.json.Kind.Array { continue }
+        let e = f.value
+        while e.next_elem()? is .Some(a) {
+            if a.kind()? != std.json.Kind.Object { continue }
+            let adv = Advisory { id: 0, name: name.clone() }
+            if a.opt_field("id")? is .Some(id) {
+                if id.kind()? == std.json.Kind.Number { adv.id = id.as_u64()? }
+            }
+            adv.title = a.str_or("title", "")?
+            adv.url = a.str_or("url", "")?
+            adv.severity = a.str_or("severity", "low")?
+            adv.range = a.str_or("vulnerable_versions", "")?
+            if a.opt_field("cwe")? is .Some(x) { adv.cwe = std.text.from_utf8_slice(x.raw()?) ?? "[]" }
+            if a.opt_field("cvss")? is .Some(x) { adv.cvss = std.text.from_utf8_slice(x.raw()?) ?? "{}" }
+            let dup = false
+            for o in out { if o.name == adv.name && o.id == adv.id && o.range == adv.range { dup = true } }
+            if dup { continue }
+            out.push(adv)
+        }
+    }
+    out
+}
+
+/// Every (version, spec) a package's published versions give for dependency `dep`
+/// (from dependencies, optionalDependencies or peerDependencies).
+pub fn dep_specs(p: gush.registry.Packument, dep: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(p.raw)
+        let .Some(vs) = c.opt_field("versions")? else { return out }
+        let it = vs
+        while it.next_field()? is .Some(f) {
+            let v = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let spec = ""
+            for g in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                if !spec.is_empty() { continue }
+                if f.value.opt_field(g)? is .Some(obj) {
+                    if obj.kind()? == std.json.Kind.Object { spec = obj.opt_str(dep)? ?? "" }
+                }
+            }
+            out.push((v, spec))
+        }
+    }
+    out
+}
+
+/// Does `spec` allow only versions in `bad` (and at least one published version)?
+priv fn only_bad(spec: str, all: [str], bad: Set<str>) -> bool {
+    if spec.is_empty() || !gush.semver.is_range(spec) { return false }
+    let any = false
+    for v in all {
+        if !gush.semver.satisfies_str(spec, v) { continue }
+        if !bad.contains(v) { return false }
+        any = true
+    }
+    any
+}
+
+/// The highest published version that satisfies `spec` and isn't in `bad`, or "".
+priv fn best_good(spec: str, all: [str], bad: Set<str>) -> str {
+    let best = ""
+    for v in all {
+        if bad.contains(v) { continue }
+        if !spec.is_empty() && !gush.semver.satisfies_str(spec, v) { continue }
+        if (gush.semver.parse(v) ?? zero()).pre.len() > 0 { continue }
+        if best.is_empty() || gush.semver.compare(gush.semver.parse(v) ?? zero(), gush.semver.parse(best) ?? zero()) == Ordering.Greater { best = v.clone() }
+    }
+    best
+}
+
+priv fn zero() -> gush.semver.Version { gush.semver.Version { major: 0, minor: 0, patch: 0 } }
+
+/// Audits the installed tree: advisories for installed versions, then (like npm) every
+/// package whose declared range for a vulnerable dependency allows only vulnerable versions.
+pub fn audit(t: gush.inspect.Tree, f: gush.inspect.Flags) -> Report needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { AuditError } {
+    let rep = Report {}
+    let nodes = audited(t, f)
+    rep.counted = nodes.len()
+    let included: Set<u64> = []
+    for i in nodes { included.insert(i) }
+    rep.advisories = fetch_advisories(t.dir, bulk_body(t, nodes))?
+    // Vulnerable versions of each package name, from its packument.
+    let adv_names: Vec<str> = []
+    for a in rep.advisories { if !adv_names.contains(a.name) { adv_names.push(a.name.clone()) } }
+    let (packs, failed) = fetch_all(t.dir, adv_names)
+    failed.for_each { n, msg => rep.failed.push("$n: $msg") }
+    let bad: Map<str, Set<str>> = Map.new()
+    let versions: Map<str, Vec<str>> = Map.new()
+    let vuln_index: Map<str, u64> = Map.new()
+    for n in adv_names {
+        let all = match packs.get_view(n) { .Some(p) => p.to_owned().versions(), .None => [] }
+        let set: Set<str> = []
+        let v = Vuln { name: n.clone() }
+        for k in 0..rep.advisories.len() {
+            let a = rep.advisories[k].clone()
+            if a.name != n { continue }
+            for ver in all { if gush.semver.satisfies_str(a.range, ver) { set.insert(ver.clone()) } }
+            v.advisories.push(k)
+            if severity_rank(a.severity) > severity_rank(v.severity) { v.severity = a.severity.clone() }
+        }
+        // Installed versions the registry flagged count even if the packument is missing.
+        for i in nodes {
+            let p = t.pkgs[i].clone()
+            if p.pkg_name != n { continue }
+            for k in v.advisories { if gush.semver.satisfies_str(rep.advisories[k].range, p.version) { set.insert(p.version.clone()) } }
+        }
+        bad.insert(n.clone(), set)
+        versions.insert(n.clone(), all)
+        vuln_index.insert(n.clone(), rep.vulns.len())
+        rep.vulns.push(v)
+    }
+    // Propagate to dependents, a round of packument fetches at a time.
+    let queue: Vec<str> = adv_names.clone()
+    let done_pairs: Set<str> = []
+    loop {
+        if queue.is_empty() { break }
+        let round = queue.clone()
+        queue = []
+        // (dependent name, vulnerable dependency name) pairs to look at.
+        let pairs: Vec<(str, str)> = []
+        let need: Vec<str> = []
+        for vname in round {
+            let set = bad.lookup(vname) ?? []
+            for i in nodes {
+                let p = t.pkgs[i].clone()
+                if p.pkg_name != vname || !set.contains(p.version) { continue }
+                for e in t.ins[i] {
+                    let from = t.pkgs[e.0].clone()
+                    if from.root || from.workspace { continue }
+                    if !included.contains(e.0) { continue }
+                    let key = "${from.pkg_name}\n$vname"
+                    if !done_pairs.insert(key) { continue }
+                    pairs.push((from.pkg_name.clone(), vname.clone()))
+                    if !packs.contains(from.pkg_name) && !need.contains(from.pkg_name) { need.push(from.pkg_name.clone()) }
+                }
+            }
+        }
+        let (more, more_failed) = fetch_all(t.dir, need)
+        more.for_each { n, p => packs.insert(n.clone(), p.clone()) }
+        more_failed.for_each { n, msg => rep.failed.push("$n: $msg") }
+        for pr in pairs {
+            let (dname, vname) = pr
+            let .Some(dp) = packs.get_view(dname) else { continue }
+            let dpk = dp.to_owned()
+            let vbad = bad.lookup(vname) ?? []
+            let vall = versions.lookup(vname) ?? []
+            let dset = bad.lookup(dname) ?? []
+            let before = dset.len()
+            let via_set: Set<str> = []
+            for vs in dep_specs(dpk, vname) {
+                if only_bad(vs.1, vall, vbad) {
+                    dset.insert(vs.0.clone())
+                    via_set.insert(vs.0.clone())
+                }
+            }
+            // The installed copies of `dname` that depend on a vulnerable `vname`.
+            let hit = false
+            for i in nodes {
+                let p = t.pkgs[i].clone()
+                if p.pkg_name == dname && via_set.contains(p.version) { hit = true }
+            }
+            if !hit {
+                if dset.len() != before { bad.insert(dname.clone(), dset) }
+                continue
+            }
+            if !versions.contains(dname) { versions.insert(dname.clone(), dpk.versions()) }
+            bad.insert(dname.clone(), dset)
+            let vi = vuln_index.lookup(vname) ?? 0
+            let sev = rep.vulns[vi].severity.clone()
+            if !rep.vulns[vi].effects.contains(dname) { rep.vulns[vi].effects.push(dname.clone()) }
+            let di = match vuln_index.lookup(dname) {
+                .Some(x) => x
+                .None => {
+                    let x = rep.vulns.len()
+                    rep.vulns.push(Vuln { name: dname.clone() })
+                    vuln_index.insert(dname.clone(), x)
+                    x
+                }
+            }
+            if !rep.vulns[di].via.contains(vname) { rep.vulns[di].via.push(vname.clone()) }
+            if severity_rank(sev) > severity_rank(rep.vulns[di].severity) { rep.vulns[di].severity = sev }
+            if !queue.contains(dname) { queue.push(dname.clone()) }
+        }
+    }
+    // Installed nodes, directness, ranges and fixes.
+    for k in 0..rep.vulns.len() {
+        let name = rep.vulns[k].name.clone()
+        let set = bad.lookup(name) ?? []
+        let all = versions.lookup(name) ?? []
+        let fix = "update"
+        let fix_version = ""
+        let major = false
+        let blockers: Vec<str> = []
+        for i in nodes {
+            let p = t.pkgs[i].clone()
+            if p.pkg_name != name || !set.contains(p.version) { continue }
+            rep.vulns[k].nodes.push(i)
+            for e in t.ins[i] {
+                let from = t.pkgs[e.0].clone()
+                let d = from.deps[e.1].clone()
+                if from.root || from.workspace { rep.vulns[k].direct = true }
+                let (_, range) = registry_spec(d.name, d.spec, t.catalogs)
+                let good = best_good(range, all, set)
+                if !good.is_empty() {
+                    // `gush update` takes the newest version the range allows; when that one
+                    // is still vulnerable, only pinning the older fixed one helps.
+                    let newest = match packs.get_view(name) { .Some(pk) => pk.to_owned().pick(range), .None => good.clone() }
+                    if set.contains(newest) && fix == "update" { fix = "pin" }
+                    if fix_version.is_empty() { fix_version = good }
+                    continue
+                }
+                // No fixed version within this range.
+                if from.root || from.workspace {
+                    let any = best_good(same_line(p.version), all, set)
+                    if any.is_empty() { any = best_good("", all, set) }
+                    if any.is_empty() { fix = "none" } else if fix != "none" {
+                        fix = "major"
+                        fix_version = any.clone()
+                        major = line_of(any) != line_of(p.version)
+                    }
+                } else {
+                    if fix == "update" { fix = "parent" }
+                    if !blockers.contains(from.pkg_name) { blockers.push(from.pkg_name.clone()) }
+                }
+            }
+        }
+        if best_good("", all, set).is_empty() && rep.vulns[k].via.is_empty() { fix = "none" }
+        rep.vulns[k].fix = fix
+        rep.vulns[k].fix_version = fix_version
+        rep.vulns[k].fix_major = major
+        rep.vulns[k].blockers = blockers
+        rep.vulns[k].range = simplify_range(all, set)
+    }
+    // A package whose dependents block the fix is fixed by updating them, when they can be.
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..rep.vulns.len() {
+            if rep.vulns[k].fix != "parent" { continue }
+            let ok = true
+            for b in rep.vulns[k].blockers {
+                let bi = vuln_index.lookup(b) ?? std.u64.MAX
+                if bi == std.u64.MAX || rep.vulns[bi].fix != "update" { ok = false }
+            }
+            if ok {
+                rep.vulns[k].fix = "update"
+                changed = true
+            }
+        }
+    }
+    rep.vulns.retain { v => !v.nodes.is_empty() }
+    rep.vulns.sort_by { a, b => gush.yarnlock.locale_cmp(a.name, b.name) }
+    rep
+}
+
+/// `^major` (or `~0.minor` for 0.x): versions on the same release line as `v`.
+priv fn same_line(v: str) -> str {
+    let pv = gush.semver.parse(v) ?? zero()
+    if pv.major == 0 { "~0.${pv.minor}.0" } else { "^${pv.major}.0.0" }
+}
+
+priv fn line_of(v: str) -> str {
+    let pv = gush.semver.parse(v) ?? zero()
+    if pv.major == 0 { "0.${pv.minor}" } else { "${pv.major}" }
+}
+
+/// The vulnerable versions as a short range, like npm's `semver.simplifyRange`: each run of
+/// consecutive vulnerable versions becomes `a - b` (`<=b` from the first published version,
+/// `>=a` up to the last).
+pub fn simplify_range(all: [str], bad: Set<str>) -> str {
+    let sorted: Vec<str> = all.to_vec()
+    sorted.sort_by { a, b => gush.semver.compare(gush.semver.parse(a) ?? zero(), gush.semver.parse(b) ?? zero()) }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    let any_good = false
+    // Prereleases outside the set don't break a run (npm matches them only when asked).
+    let kept: Vec<str> = []
+    for v in sorted {
+        if bad.contains(v) || (gush.semver.parse(v) ?? zero()).pre.is_empty() { kept.push(v.clone()) }
+    }
+    sorted = kept
+    let n = sorted.len()
+    while i < n {
+        if !bad.contains(sorted[i]) {
+            any_good = true
+            i += 1
+            continue
+        }
+        let j = i
+        while j + 1 < n && bad.contains(sorted[j + 1]) { j += 1 }
+        let lo = sorted[i].clone()
+        let hi = sorted[j].clone()
+        if i == 0 && j + 1 == n { parts.push("*") }
+        else if i == 0 { parts.push("<=$hi") }
+        else if j + 1 == n { parts.push(">=$lo") }
+        else if i == j { parts.push(lo) }
+        else { parts.push("$lo - $hi") }
+        i = j + 1
+    }
+    let _ = any_good
+    if parts.is_empty() { return "*" }
+    std.text.join(parts, " || ")
+}
+
+/// The shortest chain of packages from the project (or a workspace) to package `target`:
+/// `app > eslint > debug > ms`.
+pub fn shortest_path(t: gush.inspect.Tree, target: u64) -> str {
+    let prev: Map<u64, u64> = Map.new()
+    let queue: Vec<u64> = [0]
+    prev.insert(0, 0)
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        if i == target { break }
+        for d in t.pkgs[i].deps {
+            if d.to == std.u64.MAX || prev.contains(d.to) { continue }
+            prev.insert(d.to, i)
+            queue.push(d.to)
+        }
+    }
+    if !prev.contains(target) { return t.pkgs[target].loc.clone() }
+    let names: Vec<str> = []
+    let cur = target
+    loop {
+        let p = t.pkgs[cur].clone()
+        names.push(if p.root { if p.name.is_empty() { "." } else { p.name.clone() } } else { p.name.clone() })
+        if cur == 0 { break }
+        cur = prev.lookup(cur) ?? 0
+    }
+    names.reverse()
+    std.text.join(names, " > ")
+}
+
+/// The command that updates packages in place for this project's lockfile.
+pub fn update_command(t: gush.inspect.Tree, names: [str]) -> str {
+    let list = std.text.join(names.to_vec(), " ")
+    if t.lockfile == "pnpm-lock.yaml" { return "pnpm update $list" }
+    if t.lockfile == "bun.lock" { return "bun update $list" }
+    if t.lockfile == "yarn.lock" {
+        return if t.yarn_berry { "yarn up -R $list" } else { "yarn upgrade $list" }
+    }
+    "gush update $list"
+}
+
+/// `gush audit` as text, grouped by severity.
+pub fn render_audit(t: gush.inspect.Tree, rep: Report) -> str needs { std.sys.Fs } {
+    let out = ""
+    if rep.vulns.is_empty() {
+        out.push("found 0 vulnerabilities in ${rep.counted} packages\n")
+        return out
+    }
+    out.push("# gush audit report\n")
+    for sev in ["critical", "high", "moderate", "low", "info"] {
+        let here: Vec<Vuln> = []
+        for v in rep.vulns { if v.severity == sev { here.push(v.clone()) } }
+        if here.is_empty() { continue }
+        out.push("\n== $sev (${here.len()})\n")
+        for v in here {
+            out.push("\n${v.name}  ${v.range}\n")
+            out.push("Severity: ${v.severity}\n")
+            for a in v.advisories { out.push("${rep.advisories[a].title} - ${rep.advisories[a].url}\n") }
+            if !v.via.is_empty() { out.push("Depends on vulnerable versions of ${std.text.join(v.via.clone(), ", ")}\n") }
+            out.push("${fix_text(t, v)}\n")
+            for i in v.nodes {
+                let p = t.pkgs[i].clone()
+                let direct = false
+                for e in t.ins[i] { if t.pkgs[e.0].root || t.pkgs[e.0].workspace { direct = true } }
+                out.push("${p.loc}  (${p.version}${if direct { ", direct" } else { "" }}: ${shortest_path(t, i)})\n")
+            }
+        }
+    }
+    let counts: Vec<str> = []
+    for sev in ["info", "low", "moderate", "high", "critical"] {
+        let n: u64 = 0
+        for v in rep.vulns { if v.severity == sev { n += 1 } }
+        if n > 0 { counts.push("$n $sev") }
+    }
+    let total = rep.vulns.len()
+    out.push("\n$total ${if total == 1 { "vulnerability" } else { "vulnerabilities" }} (${std.text.join(counts, ", ")})\n")
+    let fixable: Vec<str> = []
+    for v in rep.vulns { if v.fix == "update" { fixable.push(v.name.clone()) } }
+    if !fixable.is_empty() {
+        out.push("\nTo fix the ones that stay within your declared ranges, run:\n  ${if t.lockfile == "package-lock.json" { "gush audit fix" } else { update_command(t, fixable) }}\n")
+    }
+    out
+}
+
+priv fn fix_text(t: gush.inspect.Tree, v: Vuln) -> str {
+    if v.fix == "update" {
+        let to = if v.fix_version.is_empty() { "" } else { " (to ${v.fix_version})" }
+        return "fix available within the declared ranges$to: `${update_command(t, [v.name.clone()])}`"
+    }
+    if v.fix == "pin" {
+        return "fixed in ${v.fix_version}, which the declared ranges allow, but newer versions in range are still vulnerable: pin it with package.json \"overrides\": { \"${v.name}\": \"${v.fix_version}\" }"
+    }
+    if v.fix == "major" {
+        let breaking = if v.fix_major { " (a breaking change)" } else { "" }
+        return "fix available outside the declared range: `gush install ${v.name}@${v.fix_version}`$breaking"
+    }
+    if v.fix == "parent" {
+        let parents: Vec<str> = []
+        for i in v.nodes {
+            for e in t.ins[i] {
+                let n = t.pkgs[e.0].name.clone()
+                if !t.pkgs[e.0].root && !t.pkgs[e.0].workspace && !parents.contains(n) { parents.push(n) }
+            }
+        }
+        return "fix needs a newer version of ${std.text.join(parents, ", ")} (its range allows no fixed version)"
+    }
+    "No fix available"
+}
+
+/// `gush audit --json`, in npm's audit report format (version 2).
+pub fn render_audit_json(t: gush.inspect.Tree, rep: Report) -> str {
+    let vs: Vec<str> = []
+    for v in rep.vulns {
+        let via: Vec<str> = []
+        for a in v.advisories {
+            let x = rep.advisories[a].clone()
+            via.push("{\"source\":${x.id},\"name\":${q(x.name)},\"dependency\":${q(x.name)},\"title\":${q(x.title)},\"url\":${q(x.url)},\"severity\":${q(x.severity)},\"cwe\":${x.cwe},\"cvss\":${x.cvss},\"range\":${q(x.range)}}")
+        }
+        for n in v.via { via.push(q(n)) }
+        let effects: Vec<str> = []
+        for e in v.effects { effects.push(q(e)) }
+        let nodes: Vec<str> = []
+        for i in v.nodes { nodes.push(q(t.pkgs[i].loc)) }
+        let fix = if v.fix == "update" || v.fix == "pin" { "true" }
+            else if v.fix == "major" { "{\"name\":${q(v.name)},\"version\":${q(v.fix_version)},\"isSemVerMajor\":${v.fix_major}}" }
+            else { "false" }
+        vs.push("${q(v.name)}:{\"name\":${q(v.name)},\"severity\":${q(v.severity)},\"isDirect\":${v.direct},\"via\":[${std.text.join(via, ",")}],\"effects\":[${std.text.join(effects, ",")}],\"range\":${q(v.range)},\"nodes\":[${std.text.join(nodes, ",")}],\"fixAvailable\":$fix}")
+    }
+    let counts: Vec<str> = []
+    let total: u64 = 0
+    for sev in ["info", "low", "moderate", "high", "critical"] {
+        let n: u64 = 0
+        for v in rep.vulns { if v.severity == sev { n += 1 } }
+        total += n
+        counts.push("${q(sev)}:$n")
+    }
+    counts.push("\"total\":$total")
+    let prod: u64 = 0
+    let dev: u64 = 0
+    let opt: u64 = 0
+    let peer: u64 = 0
+    let all: u64 = 0
+    for p in t.pkgs {
+        if p.workspace { continue }
+        if !p.root { all += 1 }
+        if p.peer { peer += 1 }
+        if p.dev { dev += 1 } else if p.optional || p.dev_optional { opt += 1 } else { prod += 1 }
+    }
+    let deps = "{\"prod\":$prod,\"dev\":$dev,\"optional\":$opt,\"peer\":$peer,\"peerOptional\":0,\"total\":$all}"
+    let raw = "{\"auditReportVersion\":2,\"vulnerabilities\":{${std.text.join(vs, ",")}},\"metadata\":{\"vulnerabilities\":{${std.text.join(counts, ",")}},\"dependencies\":$deps}}"
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+/// Does the report have a vulnerability at or above `level`?
+pub fn fails_at(rep: Report, level: str) -> bool {
+    if level == "none" { return false }
+    let min = severity_rank(level)
+    for v in rep.vulns { if severity_rank(v.severity) >= min { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------
+// Command line
+
+/// Runs `outdated` or `audit` for the project in `dir`; returns the exit code.
+pub fn main(command: str, dir: str, args: [str], flags: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } {
+    let f = gush.inspect.parse_flags(command, flags)
+    if !f.error.is_empty() {
+        std.sys.Stdio.eprintln("gush: ${f.error}")
+        return 2
+    }
+    let t = gush.inspect.load(dir) catch {
+        gush.inspect.InspectError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
+    }
+    if command == "outdated" {
+        let rows = outdated_rows(t, f, args.to_vec())
+        let _ = try std.sys.Stdio.write_out(render_outdated(rows, f))
+        return if rows.is_empty() { 0 } else { 1 }
+    }
+    let fix = !args.is_empty() && args[0] == "fix"
+    if !args.is_empty() && !fix {
+        std.sys.Stdio.eprintln("gush: unknown audit command `${args[0]}` (use `gush audit` or `gush audit fix`)")
+        return 2
+    }
+    let rep = audit(t, f) catch {
+        AuditError { message } => {
+            std.sys.Stdio.eprintln("gush: audit failed: $message")
+            return 1
+        }
+    }
+    for m in rep.failed { std.sys.Stdio.eprintln("warning: $m") }
+    if fix { return audit_fix(t, f, dir, rep) }
+    let _ = try std.sys.Stdio.write_out(if f.json { render_audit_json(t, rep) } else { render_audit(t, rep) })
+    if fails_at(rep, f.audit_level) { 1 } else { 0 }
+}
+
+/// `gush audit fix`: moves vulnerable packages to fixed versions their ranges allow (for
+/// package-lock.json projects, through `gush update`), then reports what's left.
+priv fn audit_fix(t: gush.inspect.Tree, f: gush.inspect.Flags, dir: str, rep: Report) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    for v in rep.vulns { if v.fix == "update" { names.push(v.name.clone()) } }
+    if names.is_empty() {
+        let _ = try std.sys.Stdio.write_out(render_audit(t, rep))
+        let _ = try std.sys.Stdio.write_out("\nNothing can be fixed within the declared ranges.\n")
+        return if fails_at(rep, f.audit_level) { 1 } else { 0 }
+    }
+    if t.lockfile != "package-lock.json" {
+        let _ = try std.sys.Stdio.write_out("This project is locked with ${t.lockfile}, which gush doesn't change. To fix what your ranges allow, run:\n  ${update_command(t, names)}\nthen `gush install`.\n")
+        return 1
+    }
+    let _ = try std.sys.Stdio.write_out("Updating ${std.text.join(names.clone(), ", ")}\n")
+    let req = gush.add.Request { opts: gush.install.Options { dir: dir.clone(), ignore_scripts: false }, update: true, targets: names.clone() }
+    let o = gush.add.run(req) catch {
+        gush.install.InstallError { message } => {
+            std.sys.Stdio.eprintln("gush: audit fix: $message")
+            return 1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("gush: audit fix: file error at $path")
+            return 1
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("Installed ${o.summary.total} packages\n")
+    // What's left.
+    let t2 = gush.inspect.load(dir) catch {
+        gush.inspect.InspectError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
+    }
+    let rep2 = audit(t2, f) catch {
+        AuditError { message } => {
+            std.sys.Stdio.eprintln("gush: audit failed: $message")
+            return 1
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(render_audit(t2, rep2))
+    if fails_at(rep2, f.audit_level) { 1 } else { 0 }
+}
+
+test "registry specs" {
+    let c = gush.project.Catalogs { entries: [("", "zod", "^3.0.0")] }
+    assert registry_spec("a", "^1.0.0", c) == ("a", "^1.0.0")
+    assert registry_spec("a", "npm:b@^2", c) == ("b", "^2")
+    assert registry_spec("zod", "catalog:", c) == ("zod", "^3.0.0")
+    assert registry_spec("a", "workspace:*", c).0.is_empty()
+    assert registry_spec("a", "file:../a", c).0.is_empty()
+    assert registry_spec("a", "github:x/y", c).0.is_empty()
+}
+
+test "reads advisories" {
+    let body = std.bytes.of_str(r#"{"lodash":[{"id":1106913,"url":"https://github.com/advisories/GHSA-x","title":"Command Injection in lodash","severity":"high","vulnerable_versions":"<4.17.21","cwe":["CWE-77"],"cvss":{"score":7.2,"vectorString":"CVSS:3.1/AV:N"}}]}"#)
+    let a = parse_advisories(body)?
+    assert a.len() == 1
+    assert a[0].id == 1106913 && a[0].severity == "high" && a[0].range == "<4.17.21"
+    assert a[0].cwe == "[\"CWE-77\"]"
+    assert severity_rank("critical") > severity_rank("moderate")
+}
+
+test "formats tables" {
+    let s = format_table([["Package", "Current"], ["a", "1.0.0"], ["longer-name", "2"]], [])
+    assert s == "Package      Current\na            1.0.0\nlonger-name  2\n"
+    let r = format_table([["Package", "Current", "Where"], ["a", "1.0.0", "x"], ["b", "10.20.30", "y"]], [1])
+    assert r == "Package   Current  Where\na           1.0.0  x\nb        10.20.30  y\n"
+}

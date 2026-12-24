@@ -215,6 +215,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return code
     }
+    if a.command == "outdated" || a.command == "audit" {
+        let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
+        let hosts2 = hosts.share()
+        let code: u8 = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+            gush.audit.main(a.command, a.install.dir, a.packages, a.flags)
+        }
+        return code
+    }
     if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" {
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
