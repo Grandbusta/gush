@@ -46,6 +46,14 @@ pub struct Outcome {
 pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
     let out = Outcome {}
     let dir = req.opts.dir.clone()
+    // A plain `gush install` with nothing changed since the last install here: done.
+    if req.adds.is_empty() && req.removes.is_empty() && !req.update && req.workspaces.is_empty() && !req.opts.lockfile_only && !req.opts.partial && !req.opts.rebuild && req.npm.save && req.npm.package_lock && !req.npm.dedupe {
+        if gush.install.unchanged(dir, gush.install.fingerprint(req.opts)) is .Some(n) {
+            out.summary.up_to_date = true
+            out.summary.total = n
+            return out
+        }
+    }
     // A Bun project (bun.lock, no package-lock.json): install exactly what bun.lock pins.
     // Changing it stays Bun's job.
     let has_npm_lock = std.sys.Fs.exists(gush.npmcompat.lock_path(dir))?

@@ -1,0 +1,70 @@
+# npm, pnpm, Yarn, Bun and Gush installing the same projects (benchmarks/projects.txt) on Linux.
+# Runs on any push that changes benchmarks/, on any branch, or by hand (Actions → Benchmark →
+# Run workflow) for another project or macOS. Results land in the run's summary.
+name: Benchmark
+
+on:
+  push:
+    paths: ["benchmarks/**", ".github/workflows/bench.yml"]
+  workflow_dispatch:
+    inputs:
+      package_json:
+        description: URL of a package.json to benchmark (default - three.js at a fixed commit)
+        required: false
+        default: ""
+      macos:
+        description: Also run on macOS
+        type: boolean
+        default: false
+
+env:
+  BLOOD_VERSION: 0.0.22
+
+# A newer push to the same branch cancels the benchmark it supersedes.
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64, os: ubuntu-24.04, target: linux-x64 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build
+        with:
+          target: ${{ matrix.target }}
+          blood-version: ${{ env.BLOOD_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.x
+      - name: pnpm and Yarn
+        run: npm install -g pnpm@10 yarn@1
+      - name: Benchmark
+        run: bash benchmarks/bench.sh ./gush "${{ inputs.package_json }}"
+
+  # Only when run by hand with "Also run on macOS": a job-level condition is checked before a
+  # runner is requested, so push runs never wait in the macOS queue.
+  macos:
+    name: macOS arm64
+    if: ${{ inputs.macos }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build
+        with:
+          target: macos-arm64
+          blood-version: ${{ env.BLOOD_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.x
+      - name: pnpm and Yarn
+        run: npm install -g pnpm@10 yarn@1
+      - name: Benchmark
+        run: bash benchmarks/bench.sh ./gush "${{ inputs.package_json }}"

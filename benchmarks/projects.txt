@@ -1,0 +1,8 @@
+# Projects the benchmark installs: one package.json URL per line, pinned to a commit so runs
+# stay comparable. Editing this folder and pushing runs the benchmark on Linux.
+
+# three.js: 224 packages, about 22 MB of tarballs
+https://raw.githubusercontent.com/mrdoob/three.js/0fe7e6bb91025073059da5e532e569a2e0f377a0/package.json
+
+# is-number: 178 small packages, where connection setup matters more than bandwidth
+https://raw.githubusercontent.com/jonschlinkert/is-number/98e8ff1da1a89f93d1397a24d7413ed15421c139/package.json

@@ -1,0 +1,232 @@
+namespace gush.install
+
+// Two shortcuts around the install pipeline, both keyed by a fingerprint of everything that
+// decides what node_modules holds (lockfiles, package.json files, settings files, patches,
+// options, platform, Node.js, Gush itself):
+// - nothing changed since the last install here: answer at once, without reading any
+//   lockfile (as pnpm and Bun do with their own records);
+// - node_modules is missing but an earlier install of the same fingerprint was saved as a
+//   whole tree: clone it back in one step per node_modules folder (macOS clonefile).
+
+/// Files whose content decides the installed tree, relative to the project.
+const FINGERPRINT_FILES: [str; 13] = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", "pnpm-workspace.yaml", ".pnpmfile.cjs"]
+
+/// The fingerprint of the project at `o.dir` as `o` would install it, or "" when the
+/// shortcuts don't apply (local `file:` folders and tarballs can change without any of these
+/// files changing).
+pub fn fingerprint(o: Options) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts: Vec<str> = []
+    parts.push("gush ${gush.VERSION}")
+    parts.push("opts dev=${!o.omit_dev} optional=${!o.omit_optional} scripts=${!o.ignore_scripts} linker=${o.linker}")
+    parts.push("platform ${node_platform()} ${node_arch()} ${node_libc()}")
+    parts.push("node ${node_identity()}")
+    for f in FINGERPRINT_FILES {
+        let path = std.path.join(o.dir, f)
+        let data = std.sys.Fs.read(path) ?? []
+        if data.is_empty() && !(std.sys.Fs.exists(path) ?? false) {
+            parts.push("$f -")
+            continue
+        }
+        if f.ends_with(".lock") || f.ends_with(".yaml") || f.ends_with(".json") {
+            let text = std.text.from_utf8_slice(data) ?? ""
+            if f != "package.json" && f != "pnpm-workspace.yaml" && has_local_source(text) { return "" }
+        }
+        parts.push("$f ${hash_hex(data)}")
+    }
+    for ws in workspace_dirs(o.dir) {
+        let data = std.sys.Fs.read(std.path.join(std.path.join(o.dir, ws), "package.json")) ?? []
+        parts.push("ws $ws ${hash_hex(data)}")
+    }
+    for pd in ["patches", ".yarn/patches"] {
+        let full = std.path.join(o.dir, pd)
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(full) ?? [] { names.push(e.name.clone()) }
+        names.sort()
+        for n in names {
+            let data = std.sys.Fs.read(std.path.join(full, n)) ?? []
+            parts.push("patch $pd/$n ${hash_hex(data)}")
+        }
+    }
+    for k in ["GUSH_TARGET_OS", "GUSH_TARGET_CPU", "GUSH_TARGET_LIBC"] {
+        parts.push("$k=${std.sys.Env.var(k) ?? ""}")
+    }
+    hash_hex(std.bytes.of_str(std.text.join(parts, "\n")))
+}
+
+/// A lockfile entry copied from a local folder or tarball (`file:`), whose content can change
+/// without the lockfile changing: npm `"resolved": "file:`, pnpm `{directory:` / `tarball: file:`,
+/// Yarn `resolved "file:` / `@file:`, Bun `@file:` / `@./`.
+pub fn has_local_source(text: str) -> bool {
+    for m in ["\"resolved\": \"file:", "resolved \"file:", "@file:", "{directory:", "tarball: file:", "version: file:", "@./", "@../"] {
+        if text.contains(m) { return true }
+    }
+    false
+}
+
+priv fn hash_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data)[..])
+}
+
+/// The project's workspace folders (package.json `workspaces` or pnpm-workspace.yaml).
+pub fn workspace_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let yaml = std.sys.Fs.read(std.path.join(dir, "pnpm-workspace.yaml")) ?? []
+    if !yaml.is_empty() {
+        return gush.monorepo.expand(dir, gush.monorepo.pnpm_patterns(yaml), true)
+    }
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    gush.monorepo.expand(dir, gush.project.workspace_globs(pj), false)
+}
+
+/// Where the fingerprint of the last install of `dir` is kept.
+priv fn record_file(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let abs = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let h = hash_hex(std.bytes.of_str(abs))
+    let short: view str = h[..20]
+    std.path.join(std.path.join(gush.gc.home(), "fingerprints"), short.to_owned())
+}
+
+/// The package count of the last install of `dir`, if it had fingerprint `fp` and its state
+/// file is still there.
+pub fn unchanged(dir: str, fp: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    if fp.is_empty() { return .None }
+    let text = std.sys.Fs.read_text(record_file(dir)) ?? ""
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    if lines.len() < 3 || lines[0] != fp { return .None }
+    if !(std.sys.Fs.exists(std.path.join(dir, lines[1])) ?? false) { return .None }
+    .Some(std.text.parse_u64(lines[2]) ?? 0)
+}
+
+/// Records that `dir` is installed as fingerprint `fp` (state file relative to `dir`).
+pub fn remember_fingerprint(dir: str, fp: str, state_rel: str, total: u64) needs { std.sys.Fs, std.sys.Env } {
+    if fp.is_empty() { return }
+    let path = record_file(dir)
+    let _w: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? gush.gc.home())?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("$fp\n$state_rel\n$total\n"))?
+    }
+}
+
+/// Forgets the fingerprint of `dir` (after a partial install or a rebuild changed it).
+pub fn forget_fingerprint(dir: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = record_file(dir)
+    if std.sys.Fs.exists(path) ?? false { let _ = try std.sys.Fs.remove(path) }
+}
+
+priv fn trees_dir() -> str needs { std.sys.Env } {
+    std.path.join(gush.gc.home(), "trees")
+}
+
+/// The node_modules folders of the project and its workspaces that exist now.
+priv fn modules_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(dir, "node_modules")) ?? false { out.push("node_modules") }
+    for ws in workspace_dirs(dir) {
+        let rel = "$ws/node_modules"
+        if std.sys.Fs.exists(std.path.join(dir, rel)) ?? false { out.push(rel) }
+    }
+    out
+}
+
+/// Saves the project's node_modules folders as clones under the fingerprint, once.
+/// Only where folders can be cloned (macOS); best effort.
+pub fn save_tree(dir: str, fp: str, total: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, gush.store.Sys } {
+    if fp.is_empty() || !gush.store.can_clone_dirs() { return }
+    let final_dir = std.path.join(trees_dir(), fp)
+    if std.sys.Fs.exists(final_dir) ?? false { return }
+    // Saving costs about as much as one restore saves, so only once the same install has
+    // been made twice here (a one-off install pays nothing).
+    let seen = std.path.join(std.path.join(trees_dir(), ".seen"), fp)
+    if !(std.sys.Fs.exists(seen) ?? false) {
+        let _s: Option<()> = try {
+            std.sys.Fs.make_dir_all(std.path.parent(seen) ?? trees_dir())?
+            std.sys.Fs.write_atomic(seen, [])?
+        }
+        return
+    }
+    let dirs = modules_dirs(dir)
+    if dirs.is_empty() { return }
+    let tmp = std.path.join(trees_dir(), ".tmp-$fp-${std.sys.Clock.now()}")
+    let made: Option<()> = try std.sys.Fs.make_dir_all(tmp)
+    if made.is_none() { return }
+    let cloned = true
+    for i in 0..dirs.len() {
+        if cloned && !gush.store.clone_dir(std.path.join(dir, dirs[i]), std.path.join(tmp, "$i")) { cloned = false }
+    }
+    let ok: Option<()> = if !cloned { .None } else {
+        try {
+            std.sys.Fs.write_atomic(std.path.join(tmp, "dirs"), std.bytes.of_str("$total\n${std.text.join(dirs, "\n")}\n"))?
+            std.sys.Fs.rename(tmp, final_dir)?
+        }
+    }
+    if ok.is_none() { let _ = try std.sys.Fs.remove_tree(tmp) }
+}
+
+/// Clones a saved tree back into a project with no node_modules folders. Returns the package
+/// count, or .None when there is no tree for `fp` or the project already has node_modules.
+pub fn restore_tree(dir: str, fp: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env, gush.store.Sys } {
+    if fp.is_empty() || !gush.store.can_clone_dirs() { return .None }
+    let saved = std.path.join(trees_dir(), fp)
+    let list = std.sys.Fs.read_text(std.path.join(saved, "dirs")) ?? ""
+    if list.is_empty() { return .None }
+    let lines: Vec<str> = []
+    for l in list.lines() { if !l.trim().is_empty() { lines.push(l.clone()) } }
+    if lines.len() < 2 { return .None }
+    let total = std.text.parse_u64(lines[0]) ?? 0
+    let dirs = lines.slice(1, lines.len())
+    for d in dirs { if std.sys.Fs.exists(std.path.join(dir, d)) ?? false { return .None } }
+    let placed: Vec<str> = []
+    for i in 0..dirs.len() {
+        let dst = std.path.join(dir, dirs[i])
+        let _p = try std.sys.Fs.make_dir_all(std.path.parent(dst) ?? dir.clone())
+        if !gush.store.clone_dir(std.path.join(saved, "$i"), dst) {
+            for p in placed { let _ = try std.sys.Fs.remove_tree(p) }
+            return .None
+        }
+        placed.push(dst)
+    }
+    .Some(total)
+}
+
+/// `gush store prune`: drops saved trees no project's last install uses any more.
+/// Returns (trees removed, bytes).
+pub fn prune_trees(dry: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Env } {
+    let keep: Set<str> = []
+    let fps = std.path.join(gush.gc.home(), "fingerprints")
+    for e in std.sys.Fs.list(fps) ?? [] {
+        let text = std.sys.Fs.read_text(std.path.join(fps, e.name)) ?? ""
+        for l in text.lines() {
+            let _ = keep.insert(l.clone())
+            break
+        }
+    }
+    let removed: u64 = 0
+    let bytes: u64 = 0
+    let td = trees_dir()
+    let seen_dir = std.path.join(td, ".seen")
+    for e in std.sys.Fs.list(seen_dir) ?? [] {
+        if !keep.contains(e.name) && !dry { let _ = try std.sys.Fs.remove(std.path.join(seen_dir, e.name)) }
+    }
+    for e in std.sys.Fs.list(td) ?? [] {
+        if e.name == ".seen" || keep.contains(e.name) { continue }
+        let p = std.path.join(td, e.name)
+        removed += 1
+        bytes += gush.gc.tree_bytes(p)
+        if !dry { let _ = try std.sys.Fs.remove_tree(p) }
+    }
+    (removed, bytes)
+}
+
+test "spots local sources in lockfiles" {
+    assert !has_local_source("get-caller-file: 2.0.5\n  excludeLinksFromLockfile: false\n    vfile: \"npm:^6.0.1\"")
+    assert has_local_source("      \"resolved\": \"file:../lib\",")
+    assert has_local_source("    resolution: {directory: ../lib, type: directory}")
+    assert has_local_source("\"lib\": [\"lib@file:../lib\", {}],")
+}
+
+test "fingerprint record round trip" {
+    let lines = "abc\nnode_modules/.gush-state\n42\n"
+    let parts: Vec<str> = []
+    for l in lines.lines() { parts.push(l.clone()) }
+    assert parts.len() == 3 && parts[0] == "abc" && (std.text.parse_u64(parts[2]) ?? 0) == 42
+}

@@ -1,6 +1,6 @@
 namespace gush
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 const HELP: str = """
     gush: fast installs for npm projects, from a shared store.
@@ -463,7 +463,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
         let hosts2 = hosts.share()
         let code = try {
-            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone(), gush.proxy.roots_cache()), http.Client.Reactor(client_config()), gush.store.Sys } {
                 gush.run.exec(a.install.dir, a.exec_package, a.target, a.passthrough)?
             }
         } catch {
@@ -477,7 +477,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     if a.command == "import" {
         let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
         let hosts2 = hosts.share()
-        let code = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+        let code = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone(), gush.proxy.roots_cache()), http.Client.Reactor(client_config()), gush.store.Sys } {
             gush.migrate.command(a.install, a.npm)
         }
         return code
@@ -485,7 +485,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     if a.command == "outdated" || a.command == "audit" {
         let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
         let hosts2 = hosts.share()
-        let code: u8 = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+        let code: u8 = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone(), gush.proxy.roots_cache()), http.Client.Reactor(client_config()), gush.store.Sys } {
             gush.audit.main(a.command, a.install.dir, a.packages, a.flags)
         }
         return code
@@ -564,7 +564,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
     let hosts2 = hosts.share()
     let result: Result<gush.add.Outcome, str> = try {
-        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys, std.sys.Env.Overlay(move target_env) } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone(), gush.proxy.roots_cache()), http.Client.Reactor(client_config()), gush.store.Sys, std.sys.Env.Overlay(move target_env) } {
             if !deploy_ws.is_empty() {
                 .Ok(gush.add.Outcome { summary: gush.monorepo.deploy(opts, deploy_ws, deploy_to)? })
             } else if strict {
@@ -734,6 +734,9 @@ pub fn report(s: gush.install.Summary, ms: u64) -> str {
     let t = format_ms(ms)
     if s.up_to_date {
         return "Already up to date: ${s.total} packages ($t)\n"
+    }
+    if s.restored {
+        return "Installed ${s.total} packages in $t: cloned whole from an earlier install\n"
     }
     let out = "Installed ${s.total} packages in $t"
     let parts: Vec<str> = []

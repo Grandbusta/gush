@@ -123,6 +123,17 @@ pub fn link_tree(src: str, dst: str) -> LinkMethod needs { std.sys.Fs, Sys } fai
     LinkMethod.Copy
 }
 
+/// Whole folders can be cloned in one call here (macOS clonefile).
+pub fn can_clone_dirs() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// Clones the folder `src` to `dst` (which must not exist) in one call; false if it can't.
+pub fn clone_dir(src: str, dst: str) -> bool needs { Sys } {
+    if !can_clone_dirs() { return false }
+    try_clone(src, dst)
+}
+
 priv fn try_clone(src: str, dst: str) -> bool needs { Sys } {
     provide { std.mem.Arena } {
         let ok = try {
