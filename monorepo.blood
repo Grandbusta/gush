@@ -17,6 +17,8 @@ pub struct Select {
     pub recursive: bool = false
     /// pnpm's `--filter <selector>`.
     pub filters: Vec<str> = []
+    /// pnpm's `--filter-prod <selector>`: the same, following only production dependencies.
+    pub prod_filters: Vec<str> = []
     pub include_root: bool = false
     /// Run everything at once, ignoring the dependency order.
     pub parallel: bool = false
@@ -28,13 +30,13 @@ pub struct Select {
 
 /// True when the command line picked workspaces at all.
 pub fn active(s: Select) -> bool {
-    !s.workspaces.is_empty() || s.all || s.recursive || !s.filters.is_empty()
+    !s.workspaces.is_empty() || s.all || s.recursive || !s.filters.is_empty() || !s.prod_filters.is_empty()
 }
 
 /// npm's way (`-w`, `--workspaces`): one workspace after another, in the order asked,
 /// carrying on past failures. Otherwise pnpm's: dependencies first, several at once.
 pub fn npm_style(s: Select) -> bool {
-    (!s.workspaces.is_empty() || s.all) && s.filters.is_empty() && !s.recursive
+    (!s.workspaces.is_empty() || s.all) && s.filters.is_empty() && s.prod_filters.is_empty() && !s.recursive
 }
 
 /// One project of a workspace: the root or a workspace package.
@@ -369,6 +371,8 @@ pub struct Selector {
     pub dir: str = ""
     /// `[ref]`: projects changed since a git ref.
     pub diff: str = ""
+    /// From `--filter-prod`: devDependencies don't count.
+    pub prod: bool = false
 }
 
 /// Parses a pnpm filter selector: `!` excludes; `...` before or after takes dependents or
@@ -557,6 +561,7 @@ pub fn reversed(edges: [Vec<u64>]) -> Vec<Vec<u64>> {
 /// The projects a list of pnpm selectors picks, in pnpm's order.
 pub fn filter(g: Graph, sels: [Selector], cwd: str) -> Vec<u64> needs { std.sys.Process } fails { WsError } {
     let rev = reversed(g.deps)
+    let rev_prod = reversed(g.prod)
     let walked_deps: Vec<u64> = []
     let seen_deps: Set<u64> = []
     let walked_dependents: Vec<u64> = []
@@ -584,11 +589,13 @@ pub fn filter(g: Graph, sels: [Selector], cwd: str) -> Vec<u64> needs { std.sys.
             has_entry = true
         }
         if !has_entry { fail WsError { message: "unsupported filter selector" } }
-        if sel.deps { pick(g.deps, entry, mut walked_deps, mut seen_deps, !sel.exclude_self) }
-        if sel.dependents { pick(rev, entry, mut walked_dependents, mut seen_dependents, !sel.exclude_self) }
+        let edges = if sel.prod { g.prod.clone() } else { g.deps.clone() }
+        let back = if sel.prod { rev_prod.clone() } else { rev.clone() }
+        if sel.deps { pick(edges, entry, mut walked_deps, mut seen_deps, !sel.exclude_self) }
+        if sel.dependents { pick(back, entry, mut walked_dependents, mut seen_dependents, !sel.exclude_self) }
         if sel.deps && sel.dependents {
             let from = walked_dependents.clone()
-            pick(g.deps, from, mut walked_both, mut seen_both, false)
+            pick(edges, from, mut walked_both, mut seen_both, false)
         }
         if !sel.deps && !sel.dependents { for e in entry { cherry.push(e) } }
     }
@@ -620,8 +627,12 @@ pub fn select(g: Graph, s: Select, cwd: str, for_run: bool) -> Vec<u64> needs { 
     }
     let include: Vec<Selector> = []
     let exclude: Vec<Selector> = []
-    for f in s.filters {
-        let sel = parse_selector(f)
+    let raw: Vec<(str, bool)> = []
+    for f in s.filters { raw.push((f.clone(), false)) }
+    for f in s.prod_filters { raw.push((f.clone(), true)) }
+    for f in raw {
+        let sel = parse_selector(f.0)
+        sel.prod = f.1
         if sel.exclude {
             sel.exclude = false
             exclude.push(sel)
@@ -1377,7 +1388,9 @@ test "picks dependencies and dependents" {
         let g = test_graph()
         let s = Select { filters: ["app..."] }
         assert names(g, select(g, s, "/w", true)?) == ["app", "tools", "@x/ui", "@x/core"]
-        let t = Select { filters: ["...@x/core"] }
+        let p = Select { prod_filters: ["app..."] }
+    assert names(g, select(g, p, "/w", true)?) == ["app", "@x/ui", "@x/core"]
+    let t = Select { filters: ["...@x/core"] }
         assert names(g, select(g, t, "/w", true)?) == ["@x/core", "@x/ui", "app"]
         let u = Select { filters: ["app^..."] }
         assert names(g, select(g, u, "/w", true)?) == ["tools", "@x/ui", "@x/core"]

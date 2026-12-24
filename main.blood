@@ -49,6 +49,7 @@ const HELP: str = """
                                `pkg...` with its dependencies, `...pkg` with its dependents,
                                `^` to leave pkg itself out (`pkg^...`), `!` to exclude, and
                                `[ref]` for what changed since a git ref
+      --filter-prod <sel>      The same, following only production dependencies
       -r, --recursive          Every workspace (pnpm)
       With -r/--filter, scripts run dependencies first, up to 4 at once, output prefixed
       with each workspace's folder, stopping at the first failure:
@@ -245,7 +246,9 @@ priv fn select_flag(argv: [str], i: u64, mut a: Args) -> u64 {
         a.ws.no_bail = false
         return 1
     }
-    let names: Vec<str> = ["-w", "--workspace", "--filter", "-F", "--workspace-concurrency"]
+    // pnpm's --stream: output is always streamed with prefixes.
+    if t == "--stream" { return 1 }
+    let names: Vec<str> = ["-w", "--workspace", "--filter", "-F", "--filter-prod", "--workspace-concurrency"]
     let flag = ""
     let value = ""
     let used: u64 = 0
@@ -275,6 +278,8 @@ priv fn select_flag(argv: [str], i: u64, mut a: Args) -> u64 {
             return 0
         }
         a.ws.concurrency = n
+    } else if flag == "--filter-prod" {
+        a.ws.prod_filters.push(value)
     } else {
         a.ws.filters.push(value)
     }
