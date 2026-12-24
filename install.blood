@@ -97,8 +97,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             // Some lockfiles leave out `resolved` for registry packages.
             e.resolved = registry_url(e.name, e.version)
         }
+        // npm's flags: `dev` is needed only for development, `optional` only optionally, and
+        // `devOptional` by either path (so it goes only when both are omitted).
         if o.omit_dev && e.dev { continue }
-        if o.omit_optional && (e.optional || e.dev_optional) && !(e.dev_optional && !o.omit_dev && !e.optional) { continue }
+        if o.omit_optional && e.optional { continue }
+        if o.omit_dev && o.omit_optional && e.dev_optional { continue }
         if !allowed(e.os, platform) || !allowed(e.cpu, arch) {
             sum.skipped_platform += 1
             continue
@@ -279,7 +282,16 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
-    // 5. Command shortcuts in node_modules/.bin.
+    // 5. Command shortcuts in node_modules/.bin, rebuilt so removed packages leave no
+    //    dangling links behind.
+    let bin_dirs: Set<str> = []
+    bin_dirs.insert(std.path.join(modules, ".bin"))
+    for w in wants {
+        if !w.entry.bins.is_empty() {
+            bin_dirs.insert(std.path.join(std.path.join(o.dir, gush.lock.parent_modules_dir(w.entry.path)), ".bin"))
+        }
+    }
+    for d in bin_dirs.items_view() { remove_path(d)? }
     for w in wants {
         if !desired.contains(w.entry.path) { continue }
         for b in w.entry.bins {
@@ -290,6 +302,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     // 6. Install scripts: deepest packages first, packages at one depth side by side,
     //    then the project's own.
     if !o.ignore_scripts {
+        let extra_path = npm_gyp_dir()
         let scripted: Vec<Want> = []
         for w in to_add {
             if w.entry.has_install_script && desired.contains(w.entry.path) && !prebuilt.contains(w.entry.path) { scripted.push(w.clone()) }
@@ -306,7 +319,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 let pkg_dir = std.path.join(o.dir, w.entry.path)
                 let plan = lifecycle_plan(pkg_dir, ["preinstall", "install", "postinstall"], true)
                 if plan.is_empty() { continue }
-                cmds.push(script_command(o.dir, pkg_dir, w.entry.name, w.entry.version, plan))
+                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone() }, plan))
                 who.push(at - 1)
                 sum.scripts += plan.len()
             }
@@ -332,7 +345,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let root_plan = lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false)
         if !root_plan.is_empty() {
-            let out = std.sys.Process.run_status(script_command(o.dir, o.dir, lock.root_name, "", root_plan))?
+            let out = std.sys.Process.run_status(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: o.dir.clone(), name: lock.root_name.clone(), extra_path: extra_path.clone() }, root_plan))?
             sum.scripts += root_plan.len()
             if !(out.status is std.sys.Exit.Code { code: 0 }) {
                 fail InstallError { message: "the project's own install script failed\n${out.stdout}" }
@@ -353,6 +366,7 @@ priv fn node_identity() -> str needs { std.sys.Env, std.sys.Fs } {
     for dir in path.split(":") {
         if dir.is_empty() { continue }
         let candidate = std.path.join(dir, "node")
+        if !(std.sys.Fs.exists(candidate) ?? false) { continue }
         let real = std.sys.Fs.resolve(candidate) ?? ""
         if real.is_empty() { continue }
         let st = std.sys.Fs.stat(real) catch {
@@ -522,28 +536,58 @@ pub fn script_for(manifest: [u8], event: str) -> str {
     found
 }
 
+/// Where and for whom a lifecycle script runs.
+priv struct ScriptEnv {
+    pub root: str
+    pub pkg_dir: str
+    pub name: str
+    pub version: str = ""
+    /// More PATH entries (npm's bundled node-gyp), or empty.
+    pub extra_path: str = ""
+}
+
 /// One shell command that runs a package's lifecycle scripts in order, stopping at the
 /// first failure, with npm's environment variables set.
-priv fn script_command(root: str, pkg_dir: str, name: str, version: str, plan: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
+priv fn script_command(env: ScriptEnv, plan: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
     let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    let bins = "${std.path.join(pkg_dir, "node_modules/.bin")}:${std.path.join(root, "node_modules/.bin")}"
+    let bins = "${std.path.join(env.pkg_dir, "node_modules/.bin")}:${std.path.join(env.root, "node_modules/.bin")}"
+    if !env.extra_path.is_empty() { bins.push(":${env.extra_path}") }
     let script = "set -e\n"
     for step in plan {
         script.push("export npm_lifecycle_event=${step.0}\n${step.1}\n")
     }
     let cmd = std.sys.command("/usr/bin/env")
     std.sys.arg(mut cmd, "PATH=$bins:$path")
-    std.sys.arg(mut cmd, "npm_package_name=$name")
-    std.sys.arg(mut cmd, "npm_package_version=$version")
+    std.sys.arg(mut cmd, "npm_package_name=${env.name}")
+    std.sys.arg(mut cmd, "npm_package_version=${env.version}")
     std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
-    std.sys.arg(mut cmd, "INIT_CWD=$root")
+    std.sys.arg(mut cmd, "INIT_CWD=${env.root}")
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)
-    cmd.cwd = pkg_dir.clone()
+    cmd.cwd = env.pkg_dir.clone()
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.MergeStdout
     cmd
+}
+
+/// npm puts its bundled node-gyp on the PATH of install scripts, so native addons build
+/// without a global node-gyp. Gush does the same: the `node-gyp-bin` folder beside the npm
+/// on PATH, or empty when there is none.
+priv fn npm_gyp_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, "npm")
+        // `resolve` folds missing paths without failing, so check the file is there.
+        if !(std.sys.Fs.exists(candidate) ?? false) { continue }
+        let real = std.sys.Fs.resolve(candidate) ?? ""
+        if real.is_empty() { continue }
+        let bin_dir = std.path.parent(real) ?? ""
+        let gyp = std.path.join(bin_dir, "node-gyp-bin")
+        if std.sys.Fs.exists(gyp) ?? false { return gyp }
+    }
+    ""
 }
 
 /// One package to clone into place.

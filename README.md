@@ -27,9 +27,9 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 
 | | npm 10.8 | pnpm 10.20 | bun 1.2.20 | **gush 0.1** |
 |---|---:|---:|---:|---:|
-| Warm cache, no `node_modules` | 4,072 ms | 1,928 ms | 879 ms | **268 ms** |
-| Nothing changed | 5,382 ms (`ci`) / 383 ms (`install`) | 309 ms | 34 ms | **20 ms** |
-| Cold (download everything) | 72 s | 114 s | 83 s | 112 s |
+| Warm cache, no `node_modules` | 3,985 ms | 1,878 ms | 838 ms | **268 ms** |
+| Nothing changed | 5,049 ms (`ci`) / 408 ms (`install`) | 311 ms | 34 ms | **20 ms** |
+| Cold (download everything) | 65 s | 70 s | 64 s | 80 s |
 
 **Small app** (85 packages: express, lodash, chalk, typescript, esbuild, vite)
 
@@ -40,8 +40,9 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 | Cold | 8.0 s | 11.3 s | 8.1 s | 8.9 s |
 
 Commands: `npm ci`, `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`, `gush ci`.
-Cold installs are limited by bandwidth for every tool here (curl needs about as long to fetch the
-same tarballs), so treat those numbers as a tie.
+Cold installs are mostly limited by bandwidth here (curl alone needs about as long to fetch the
+same tarballs). Gush is still somewhat behind bun and npm on them: it doesn't yet overlap
+unpacking with downloading. That's next on the list.
 
 ## Install
 
