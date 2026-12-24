@@ -2,6 +2,10 @@ name: Release
 
 # Push a tag like v0.1.0 (matching VERSION in main.blood) to build and publish binaries.
 # Run it by hand for a dry run that builds and tests everything without publishing.
+#
+# The release is published as soon as the Linux builds pass. macOS runners can queue for a
+# long time, so the macOS binary is added to the release afterwards, when its build passes;
+# if it never does, the release stays Linux-only.
 on:
   push:
     tags: ["v*"]
@@ -11,69 +15,44 @@ env:
   BLOOD_VERSION: 0.0.22
 
 jobs:
-  build:
+  build-linux:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: macos-arm64, os: macos-15 }
           # Ubuntu 22.04 keeps the glibc requirement at 2.35.
           - { target: linux-x64, os: ubuntu-22.04 }
           - { target: linux-arm64, os: ubuntu-22.04-arm }
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/build
         with:
-          # The project's Node version, from .nvmrc (what nvm uses locally).
-          node-version-file: .nvmrc
-
-      - name: Clang 18 (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 18
-          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
-
-      - name: Install Blood
-        run: |
-          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
-          sh install.sh --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Version
-        id: version
-        run: |
-          version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' main.blood)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
-            echo "Tag ${GITHUB_REF_NAME} doesn't match VERSION $version in main.blood" >&2
-            exit 1
-          fi
-
-      - name: Build
-        run: |
-          blood pkg fetch
-          blood build gush.main -o gush
-
-      - name: Smoke test
-        run: sh ci/smoke.sh ./gush
-
-      - name: Package
-        run: |
-          mkdir dist
-          tar -czf "dist/gush-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz" gush README.md
-
+          target: ${{ matrix.target }}
+          blood-version: ${{ env.BLOOD_VERSION }}
       - uses: actions/upload-artifact@v7
         with:
           name: gush-${{ matrix.target }}
           path: dist/*
 
+  build-macos:
+    name: Build macos-arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build
+        with:
+          target: macos-arm64
+          blood-version: ${{ env.BLOOD_VERSION }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gush-macos-arm64
+          path: dist/*
+
   publish:
     name: Publish
-    needs: build
+    needs: build-linux
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -81,6 +60,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: gush-linux-*
           path: dist
           merge-multiple: true
 
@@ -96,3 +76,27 @@ jobs:
             --title "Gush ${GITHUB_REF_NAME#v}" \
             --generate-notes \
             --verify-tag
+
+  add-macos:
+    name: Add macOS binary
+    needs: [build-macos, publish]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gush-macos-arm64
+          path: dist
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
+          sha256sum gush-*-macos-arm64.tar.gz >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" gush-*-macos-arm64.tar.gz SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

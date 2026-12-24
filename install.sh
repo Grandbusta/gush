@@ -34,7 +34,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading gush $version for $target..."
-curl -fsSL "$base/$archive" -o "$tmp/$archive"
+if ! curl -fsSL "$base/$archive" -o "$tmp/$archive"; then
+  echo "gush: release $version has no $target binary yet (it may still be building); try again later, or set GUSH_VERSION to an earlier release" >&2
+  exit 1
+fi
 curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 
 expected="$(grep " $archive\$" "$tmp/SHA256SUMS.txt" | cut -d' ' -f1)"
