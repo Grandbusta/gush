@@ -50,6 +50,7 @@ pub fn in_sync(m: gush.pnpmwrite.Model, projects: [gush.pnpmresolve.Project], cf
             if now != e.spec { return false }
         }
     }
+    if m.ext_checksum != cfg.ext_checksum { return false }
     let ov_same = m.overrides.len() == cfg.overrides.len()
     if !ov_same { return false }
     if m.patched.len() != cfg.patches.len() { return false }

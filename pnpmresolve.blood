@@ -40,6 +40,10 @@ pub struct Config {
     pub resolve_peers_from_root: bool = true
     pub ignored_optional: Vec<str> = []
     pub has_settings_dedupe_peers: bool = false
+    /// packageExtensions as rows (package, range, field, dependency, value) and pnpm's
+    /// checksum of them.
+    pub extensions: Vec<(str, str, str, str, str)> = []
+    pub ext_checksum: str = ""
 }
 
 pub struct Input {
@@ -122,6 +126,18 @@ pub fn read_config(dir: str) -> Config needs { std.sys.Fs } {
                 if doc.get(root, "dedupePeers") is .Some(v) {
                     c.dedupe_peers = yscalar(doc, v) == "true"
                     c.has_settings_dedupe_peers = true
+                }
+                if doc.get(root, "packageExtensions") is .Some(pe) {
+                    c.ext_checksum = "sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(hash_yaml(doc, pe)))[..], std.enc.Base64.Standard)}"
+                    for sel in ypairs(doc, pe) {
+                        let (n, r) = split_name_range(sel.0)
+                        for field in ypairs(doc, sel.1) {
+                            for d in ypairs(doc, field.1) {
+                                let v = if field.0 == "peerDependenciesMeta" { if (doc.get(d.1, "optional") is .Some(o)) && yscalar(doc, o) == "true" { "optional" } else { "" } } else { yscalar(doc, d.1) }
+                                c.extensions.push((n.clone(), r.clone(), field.0.clone(), d.0.clone(), v))
+                            }
+                        }
+                    }
                 }
                 if doc.get(root, "peersSuffixMaxLength") is .Some(v) { c.peers_suffix_max = std.num.parse_u64(yscalar(doc, v)) ?? 1000 }
             }
@@ -875,6 +891,7 @@ priv fn setup(input: Input) -> Ctx needs { std.sys.Fs, std.sys.Env } {
     ctx.regs = gush.registry.load_registries(input.dir)
     ctx.auth = gush.npmrc.load(input.dir)
     ctx.ext = gush.pnpmext.table()
+    for e in input.config.extensions { ctx.ext.push(e.clone()) }
     ctx.overrides = parse_overrides(input.config.overrides, input.config.catalogs)
     for p in input.config.patches {
         let text = std.sys.Fs.read_text(std.path.join(input.dir, p.1)) ?? ""
@@ -2673,6 +2690,7 @@ priv fn build_model(ctx: Ctx, pc: PCtx, directs: [Vec<Addr>], deps_by_project: [
         m.patched.push((p.0.clone(), h, p.1.clone()))
     }
     m.ignored_optional = ctx.cfg.ignored_optional.clone()
+    m.ext_checksum = ctx.cfg.ext_checksum.clone()
     // Catalogs: what each project's catalog: dependencies resolved to.
     let cats: Vec<(str, Vec<gush.pnpmwrite.CatalogEntry>)> = []
     for ds in directs {
@@ -2874,4 +2892,33 @@ priv fn local_manifest(root: str, rel: str) -> Man needs { std.sys.Fs } fails { 
 priv fn json_version(pj: [u8]) -> str {
     let v: Option<str> = try std.json.Cursor.new(pj).str_or("version", "")
     v ?? ""
+}
+
+/// object-hash's serialization (unordered objects, no types), as pnpm hashes packageExtensions.
+priv fn hash_yaml(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let k = doc.kind(id)
+    if k == yaml.NodeKind.Map {
+        let ps = ypairs(doc, id)
+        ps.sort_by { a, b => a.0.cmp(b.0) }
+        let out = "object:${ps.len()}:"
+        for p in ps {
+            out.push("string:${p.0.len()}:${p.0}:")
+            out.push(hash_yaml(doc, p.1))
+            out.push(",")
+        }
+        return out
+    }
+    if k == yaml.NodeKind.Seq {
+        let items: Vec<str> = []
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            items.push(hash_yaml(doc, x))
+            c = doc.next_child(id, x)
+        }
+        if items.len() > 1 { items.sort() }
+        return "array:${items.len()}:${std.text.join(items, "")}"
+    }
+    let v = yscalar(doc, id)
+    if v == "true" || v == "false" { return "bool:$v" }
+    "string:${v.len()}:$v"
 }
