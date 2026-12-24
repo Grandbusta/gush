@@ -352,9 +352,9 @@ pub fn yarn1_settings(dir: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.E
         if !files.contains(f) { files.push(f) }
     }
     for f in files {
-        for kv in parse_yarnrc(std.sys.Fs.read_text(f) ?? "") { set_pair(mut out, kv.0.clone(), kv.1.clone()) }
+        for kv in parse_yarnrc(std.sys.Fs.read_text(f) ?? "") { set_pair(mut out, kv.0, kv.1) }
     }
-    for kv in env_settings("yarn_") { set_pair(mut out, kv.0.clone(), kv.1.clone()) }
+    for kv in env_settings("yarn_") { set_pair(mut out, kv.0, kv.1) }
     out
 }
 
@@ -662,7 +662,7 @@ priv fn set_bun_registry(mut c: Config, scope: str, url_in: str, token: str, use
     let (url, url_user, url_pass) = split_credentials(url_in.trim())
     let base = if url.is_empty() { if scope.is_empty() { c.registry.clone() } else { "" } } else { with_slash(url) }
     if base.is_empty() { return }
-    if scope.is_empty() { c.registry = base.clone() } else { set_pair(mut c.scoped, scope, base.clone()) }
+    if scope.is_empty() { c.registry = base.clone() } else { set_pair(mut c.scoped, scope, base) }
     let u = if user.is_empty() { url_user } else { user.clone() }
     let p = if pass.is_empty() { url_pass } else { pass.clone() }
     let header = if !token.is_empty() { "Bearer $token" }
@@ -892,7 +892,7 @@ pub fn dev_mismatch(w: Wanted, name: str, version: str) -> str {
 
 /// The version of the Node binary at `node` (`26.15.1`): from the `node_version.h` installed
 /// beside it, else from running `node --version`; empty when unknown.
-pub fn node_version_of(node: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn node_version_of(node: str) -> str needs { std.sys.Fs, std.sys.Process } {
     if node.is_empty() { return "" }
     let bin = std.path.parent(node) ?? ""
     let prefix = std.path.parent(bin) ?? ""
