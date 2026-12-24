@@ -85,6 +85,14 @@ pub struct Tree {
     pub policy: gush.policy.Policy = gush.policy.Policy {}
     /// Nodes moved or added on the side (peer replacements) that the walk must (re)visit.
     pub requeue: Vec<u64> = []
+    /// Required peers (`"<node> <name>"`) left unmet when their package was placed (a clash
+    /// npm lets pass), retried when the walk reaches the package.
+    pub deferred: Set<str> = gush.resolve.empty_set()
+}
+
+pub fn empty_set() -> Set<str> {
+    let s: Set<str> = []
+    s
 }
 
 /// A resolution that cannot complete.
@@ -100,8 +108,10 @@ priv struct Req {
     pub spec: str
     pub kind: Kind
     /// For a peer placed along with its dependent: the spec the package that brought the
-    /// dependent in declares for the same name, which npm prefers when it fits.
+    /// dependent in declares for the same name, which npm prefers when it fits, and that
+    /// package.
     pub prefer: str = ""
+    pub src: u64 = 0
 }
 
 pub fn Tree.add(mut t: Tree, move n: Node) -> u64 {
@@ -255,7 +265,13 @@ pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.En
         let i = queue.swap_remove(best) ?? 0
         let n = t.nodes[i].clone()
         if n.link || n.inert || n.pruned { continue }
-        for r in requests_of(n, i, t.policy.legacy_peer_deps) {
+        let reqs = requests_of(n, i, t.policy.legacy_peer_deps)
+        if !t.deferred.is_empty() {
+            for d in n.peer_deps {
+                if t.deferred.remove("$i ${d.0}") { reqs.push(Req { from: i, name: d.0.clone(), spec: d.1.clone(), kind: .Peer }) }
+            }
+        }
+        for r in reqs {
             let placed: Vec<u64> = []
             place(mut t, r, i, n.source, input.old, old_by_name, old_by_path, regs, auth, mut packs, mut failed, mut placed)?
             for j in placed {
@@ -454,7 +470,7 @@ priv fn place(mut t: Tree, req: Req, src: u64, top_mine: bool, old: [gush.lock.E
     // Overrides: the rule in force for this edge may replace its spec, and nested rules
     // apply to the dependency's own tree.
     let (spec, child_ctx) = overridden(mut t, req)
-    let r = Req { from: req.from, name: req.name.clone(), spec, kind: req.kind, prefer: req.prefer.clone() }
+    let r = Req { from: req.from, name: req.name.clone(), spec, kind: req.kind, prefer: req.prefer.clone(), src: req.src }
     let got = place_edge(mut t, r, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
     for k in std.mem.replace(mut t.requeue, []) { placed.push(k) }
     let .Some(j) = got else { return }
@@ -469,7 +485,7 @@ priv fn place(mut t: Tree, req: Req, src: u64, top_mine: bool, old: [gush.lock.E
     for d in n.peer_deps {
         if n.peer_optional.contains(d.0) { continue }
         let prefer = declared_spec(t.nodes[src], d.0)
-        place(mut t, Req { from: j, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer }, src, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed, mut placed)?
+        place(mut t, Req { from: j, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer, src }, src, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed, mut placed)?
     }
 }
 
@@ -685,7 +701,8 @@ priv fn replace_for_peers(mut t: Tree, n: Node, loc: str, r: Req, top_mine: bool
         let .Some(c) = t.find(here, d.0) else { continue }
         let (real, range) = unalias(d.0, d.1)
         if !registry_spec(range) || fits(t.nodes[c], range) { continue }
-        let pr = Req { from: r.from, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer: declared_spec(t.nodes[r.from], d.0) }
+        let src = if r.kind == Kind.Peer { r.src } else { r.from }
+        let pr = Req { from: r.from, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer: declared_spec(t.nodes[src], d.0), src }
         let _ = swap_peer(mut t, pr, c, real, range, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
     }
 }
@@ -766,6 +783,25 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         }
     }
     let is_peer = r.kind == Kind.Peer || r.kind == Kind.PeerOptional
+    // A peer placed with its dependent: npm settles its version from what the requesting
+    // package itself wants first (#loadPeerSet), and a clash there is decided before any
+    // placement.
+    if r.kind == Kind.Peer && !r.prefer.is_empty() && registry_spec(range) {
+        if peer_clash(mut t, r, real, range, regs, auth, mut packs, mut failed) {
+            if conflict_ok(t, r, top_mine) {
+                t.deferred.insert("${r.from} ${r.name}")
+                return .None
+            }
+            let current = existing ?? std.u64.MAX
+            let v1 = match packs.get_view(real) {
+                .Some(p) => p.pick_with(unalias(r.name, r.prefer).1, t.policy.pick_opts(real))
+                .None => ""
+            }
+            let found = if current == std.u64.MAX { "${r.name}@$v1\n  ${r.name}@\"${r.prefer}\" from ${node_id(t.nodes[r.src])}" } else { "" }
+            peer_conflict(mut t, r, top_mine, current, found, packs, r.src)?
+            return .None
+        }
+    }
     // Optional peers are only linked when something else brings them in (but one that is
     // there in the wrong version is a conflict, below).
     if r.kind == Kind.PeerOptional && existing.is_none() { return .None }
@@ -798,7 +834,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         }
         let replaced = t.by_path.lookup(path) == .Some(j) && try_replace(mut t, r, j, real, range, regs, auth, mut packs, mut failed)
         if !replaced {
-            peer_conflict(mut t, r, top_mine, j, "", packs)?
+            peer_conflict(mut t, r, top_mine, j, "", packs, std.u64.MAX)?
             return .None
         }
     }
@@ -837,7 +873,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
     if reuse is .Some(oi) {
         let n = node_from_entry(old[oi], path, r.name)
         replace_for_peers(mut t, n, loc, r, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
-        n.path = settle(t, peers_for_settle(t, n), loc, from.path, r.name)
+        n.path = settle(t, settle_peers(mut t, n, if r.kind == Kind.Peer { r.src } else { r.from }, regs, auth, mut packs, mut failed), loc, from.path, r.name)
         let j = t.add(n)
         t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
         return .Some(j)
@@ -858,14 +894,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         fail ResolveError { message: why }
     }
     let opts = t.policy.pick_opts(real)
-    let (version, clash) = peer_version(t, p, r, real, range)
-    if clash {
-        // Neither the peer range nor the requesting package's own spec suits both.
-        let current = t.find(from.path, r.name) ?? std.u64.MAX
-        let found = if current == std.u64.MAX { "${r.name}@$version (wanted as ${r.name}@\"${r.prefer}\" by the package that brought in ${from.name})" } else { "" }
-        peer_conflict(mut t, r, top_mine, current, found, packs)?
-        return .None
-    }
+    let (version, _clash) = peer_version(t, p, r, real, range)
     if version.is_empty() {
         let why = if opts.before_ns > 0 && !p.pick(range).is_empty() {
             "no version of $real matching \"$range\" was published before ${gush.policy.show_time(opts.before_ns)} (${t.policy.age_from})"
@@ -906,7 +935,7 @@ priv fn place_edge(mut t: Tree, r: Req, top_mine: bool, old: [gush.lock.Entry], 
         if !t.warnings.contains(w) { t.warnings.push(w) }
     }
     replace_for_peers(mut t, n, loc, r, top_mine, old, by_name, by_path, regs, auth, mut packs, mut failed)?
-    n.path = settle(t, peers_for_settle(t, n), loc, from.path, r.name)
+    n.path = settle(t, settle_peers(mut t, n, if r.kind == Kind.Peer { r.src } else { r.from }, regs, auth, mut packs, mut failed), loc, from.path, r.name)
     let j = t.add(n)
     t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
     .Some(j)
@@ -1013,12 +1042,6 @@ priv fn manifest_node(m: gush.registry.Manifest, path: str, name: str, resolved:
     }
 }
 
-/// The peers a new node's placement has to respect (none under `legacy-peer-deps`).
-priv fn peers_for_settle(t: Tree, n: Node) -> Vec<(str, str)> {
-    if t.policy.legacy_peer_deps { return [] }
-    n.peer_deps.clone()
-}
-
 /// Moves a new package deeper when, from its spot, it would see an incompatible version of
 /// one of its peers: the shallowest free folder between `loc` and the dependent's where its
 /// peers fit, else the dependent's own folder.
@@ -1084,9 +1107,8 @@ priv fn conflict_loc(t: Tree, j: u64, from_loc: str, name: str) -> str {
 /// A peer dependency that can't be met where the tree has room for it. Like npm: an error
 /// (ERESOLVE) when the package came in for the project itself or `strict-peer-deps` is on,
 /// unless `--force`; otherwise a warning, and the peer stays unmet.
-priv fn peer_conflict(mut t: Tree, r: Req, top_mine: bool, current: u64, found: str, packs: Map<str, gush.registry.Packument>) fails { ResolveError } {
+priv fn peer_conflict(mut t: Tree, r: Req, top_mine: bool, current: u64, found: str, packs: Map<str, gush.registry.Packument>, clash_src: u64) fails { ResolveError } {
     let from = t.nodes[r.from].clone()
-    let mine = top_mine || (!from.source && reentry_mine(t, r.from))
     let (real, range) = unalias(r.name, r.spec)
     // The version the peer range itself would pick, for the report.
     let wanted = match packs.get_view(real) {
@@ -1095,11 +1117,12 @@ priv fn peer_conflict(mut t: Tree, r: Req, top_mine: bool, current: u64, found: 
     }
     // A clash with one of the project's own dependencies is found while resolving the
     // project, as npm reports it.
-    let warn_only = t.policy.force || !(mine || t.policy.strict_peer_deps)
-    // npm finds a required peer clashing with the project's own dependency while loading the
-    // peer set ("unable to resolve dependency tree"); anything else while placing it.
-    let root_clash = !warn_only && r.kind == Kind.Peer && (current >= t.nodes.len() || t.nodes[current].path == child_path("", r.name)) && direct_of_source(t, r.name)
-    let while_resolving = if root_clash { project_id(t) } else { node_id(from) }
+    let warn_only = conflict_ok(t, r, top_mine)
+    // npm finds a required peer clashing with what the requesting package itself wants while
+    // loading the peer set ("unable to resolve dependency tree"); anything else while
+    // placing it.
+    let root_clash = !warn_only && clash_src < t.nodes.len()
+    let while_resolving = if root_clash { if t.nodes[clash_src].path.is_empty() { project_id(t) } else { node_id(t.nodes[clash_src]) } } else { node_id(from) }
     let body = "While resolving: $while_resolving\n"
     if current < t.nodes.len() { body.push("Found: ${explain_node(t, current)}\n") } else { body.push("Found: $found\n") }
     body.push("\nCould not resolve dependency:\n${explain_edge(t, r.from, r.name, r.spec, r.kind)}\n")
@@ -1113,6 +1136,46 @@ priv fn peer_conflict(mut t: Tree, r: Req, top_mine: bool, current: u64, found: 
     let flags = if t.policy.strict_peer_deps { "--no-strict-peer-deps, --force, or --legacy-peer-deps" } else { "--force or --legacy-peer-deps" }
     let heading = if root_clash { "unable to resolve dependency tree" } else { "could not resolve" }
     fail ResolveError { message: "ERESOLVE $heading\n\n$body\nFix the upstream dependency conflict, or retry this command with $flags to accept an incorrect (and potentially broken) dependency resolution." }
+}
+
+/// True when a peer's own range and the requesting package's spec for it can't agree on a
+/// version (npm marks such a peer edge `peerConflicted` while loading the peer set).
+priv fn peer_clash(mut t: Tree, r: Req, real: str, range: str, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } {
+    if r.prefer.is_empty() { return false }
+    if !packs.contains(real) && !failed.contains(real) {
+        let one: Vec<str> = [real.clone()]
+        fetch_all(regs, auth, t.policy, one, mut packs, mut failed)
+        t.fetched += 1
+    }
+    let .Some(p) = packs.get_view(real) else { return false }
+    let (_, clash) = peer_version(t, p, r, real, range)
+    clash
+}
+
+/// The peers of a package about to be placed that its placement must respect: required
+/// ones that don't clash with what the requesting package `src` wants (npm leaves clashing
+/// ones for later), none under `legacy-peer-deps`.
+priv fn settle_peers(mut t: Tree, n: Node, src: u64, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Vec<(str, str)> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    if t.policy.legacy_peer_deps { return out }
+    for d in n.peer_deps {
+        let prefer = declared_spec(t.nodes[src], d.0)
+        let (real, range) = unalias(d.0, d.1)
+        if !prefer.is_empty() && registry_spec(range) && !n.peer_optional.contains(d.0) {
+            let pr = Req { from: src, name: d.0.clone(), spec: d.1.clone(), kind: .Peer, prefer, src }
+            if peer_clash(mut t, pr, real, range, regs, auth, mut packs, mut failed) { continue }
+        }
+        out.push(d.clone())
+    }
+    out
+}
+
+/// npm's `conflictOK`: a peer conflict only warns under `--force`, or when it isn't the
+/// project's own (npm's `isMine`) and `strict-peer-deps` is off.
+priv fn conflict_ok(t: Tree, r: Req, top_mine: bool) -> bool {
+    let from = t.nodes[r.from].clone()
+    let mine = top_mine || (!from.source && reentry_mine(t, r.from))
+    t.policy.force || !(mine || t.policy.strict_peer_deps)
 }
 
 priv fn parent_loc_for_peer(from: Node) -> str {
