@@ -128,7 +128,9 @@ test "supportedArchitectures lists" {
 
 test "reads supportedArchitectures from yaml" {
     let t = from_yaml(std.bytes.of_str("packages:\n  - a\nsupportedArchitectures:\n  os:\n    - current\n    - linux\n  cpu: [x64]\n"))
-    assert t.os == "${gush.install.host_platform()},linux"
+    // `current` is this machine; on Linux the list collapses to just "linux".
+    let host = gush.install.host_platform()
+    assert t.os == (if host == "linux" { "linux" } else { "$host,linux" })
     assert t.cpu == "x64"
     assert t.libc == ""
 }
