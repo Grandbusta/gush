@@ -767,6 +767,7 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         sris.push(sri)
         keys.push(key)
     }
+    gush.gc.note_fetched(o.dir, keys)
     // Fetch what the store lacks.
     let jobs: Vec<FetchJob> = []
     let queued: Set<str> = []

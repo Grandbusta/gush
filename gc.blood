@@ -46,6 +46,20 @@ pub fn record(dir: str, keys: [str], built: [str]) needs { std.sys.Env, std.sys.
     }
 }
 
+/// Remembers store entries an install fetches without placing them (Yarn 1 reads every
+/// locked package, other platforms' too), so a prune keeps them while the project lives.
+/// Written only when the list changes.
+pub fn note_fetched(dir: str, keys: [str]) needs { std.sys.Env, std.sys.Fs } {
+    let file = "${record_path(dir)}.fetched"
+    let text = "gush-fetched 1\n"
+    for k in keys { text.push("key\t$k\n") }
+    if (std.sys.Fs.read_text(file) ?? "") == text { return }
+    let _r = try {
+        std.sys.Fs.make_dir_all(projects_dir())?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+    }
+}
+
 /// The text of a project record.
 pub fn record_text(abs: str, keys: [str], built: [str]) -> str {
     let out = "gush-project 1\npath\t$abs\n"
@@ -106,17 +120,23 @@ pub fn live_projects(forget: bool) -> (Vec<Project>, u64) needs { std.sys.Env, s
     let stale: u64 = 0
     let dir = projects_dir()
     for e in std.sys.Fs.list(dir) ?? [] {
-        if !(e.kind is .File) || e.name.starts_with(".") { continue }
+        if !(e.kind is .File) || e.name.starts_with(".") || e.name.contains(".") { continue }
         let file = std.path.join(dir, e.name)
         let p = parse_record(std.sys.Fs.read_text(file) ?? "")
         p.file = file.clone()
+        let fetched = "$file.fetched"
         let state = if p.path.is_empty() { "" } else { std.path.join(p.path, "node_modules/.gush-state") }
         let text = if state.is_empty() { "" } else { std.sys.Fs.read_text(state) ?? "" }
         if text.is_empty() {
             stale += 1
-            if forget { let _ = try std.sys.Fs.remove(file) }
+            if forget {
+                let _ = try std.sys.Fs.remove(file)
+                let _ = try std.sys.Fs.remove(fetched)
+            }
             continue
         }
+        let extra = parse_record(std.sys.Fs.read_text(fetched) ?? "")
+        for k in extra.keys { p.keys.push(k.clone()) }
         for k in move state_keys(text) { p.keys.push(k) }
         live.push(p)
     }
