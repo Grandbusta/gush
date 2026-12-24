@@ -45,6 +45,9 @@ pub struct Node {
     /// Which override rule set applies to this package's dependencies (index into
     /// `Tree.ov_ctx`).
     pub ov: u64 = 0
+    /// For the project and workspaces: dependencies exactly as package.json writes them
+    /// (`catalog:` unexpanded), as (group, name, spec), for the lockfile.
+    pub decl: Vec<(str, str, str)> = []
 }
 
 /// An edge from one node to the node it resolves to.
@@ -344,6 +347,8 @@ priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, names: 
 /// True when node `n` satisfies `range` (workspace links match their own version, and `*`).
 priv fn fits(n: Node, range: str) -> bool {
     let r = range.trim()
+    // `workspace:*`, `workspace:^` ...: any local workspace package of that name.
+    if r.starts_with("workspace:") { return n.link || n.source }
     if r.is_empty() || r == "*" || r == "latest" { return true }
     if !registry_spec(r) { return true }
     if !gush.semver.is_range(r) { return false }
@@ -420,6 +425,9 @@ priv fn place_edge(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str
         return .None
     }
 
+    if range.starts_with("workspace:") {
+        fail ResolveError { message: "${display(from)} depends on ${r.name}@${r.spec}, but no workspace package is named ${r.name}" }
+    }
     // Git, file and URL specs.
     if !registry_spec(range) {
         let old_entry: Option<gush.lock.Entry> = match by_path.lookup(path) {

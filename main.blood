@@ -28,6 +28,7 @@ const HELP: str = """
       --omit=optional          Skip optionalDependencies
       --production             Same as --omit=dev
       --ignore-scripts         Don't run install scripts
+      --lockfile-only          Resolve and write package-lock.json without installing
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
@@ -113,6 +114,8 @@ pub fn parse_args(argv: [str]) -> Args {
             a.group = "dependencies"
         } else if t == "-E" || t == "--save-exact" || t == "--exact" {
             a.exact = true
+        } else if t == "--lockfile-only" || t == "--package-lock-only" {
+            a.install.lockfile_only = true
         } else if t == "--ignore-scripts" {
             a.install.ignore_scripts = true
         } else if t == "-C" || t == "--dir" {
@@ -237,7 +240,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
                 let what = if o.lock_written { "updated package-lock.json" } else { "package-lock.json unchanged" }
                 lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
             }
-            lines.push(report(s, ms))
+            if !a.install.lockfile_only { lines.push(report(s, ms)) }
             let _ = try std.sys.Stdio.write_out(lines)
             if a.verbose {
                 let _ = try std.sys.Stdio.write_out("  placed: ${s.cloned} cloned, ${s.hardlinked} hard-linked, ${s.copied} copied\n  store: ${gush.store.root()}\n")

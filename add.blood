@@ -49,6 +49,10 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         let regs = gush.registry.load_registries(dir)
         let auth = gush.npmrc.load(dir)
         let cache = gush.registry.cache_dir()
+        let reg_names: Vec<str> = []
+        let reg_specs: Vec<str> = []
+        let reg_real: Vec<str> = []
+        let reg_ranges: Vec<str> = []
         for arg in req.adds {
             // A bare git/file/URL source names its package in its own package.json.
             let whole = gush.sources.kind(arg)
@@ -67,16 +71,31 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             }
             if name.is_empty() { fail err("can't read package name in \"$arg\"") }
             let (real, range) = gush.resolve.unalias(name, spec)
-            // Always ask the registry for what's being added: "latest" should be current.
-            let p = gush.registry.fetch(regs, auth, cache, real, 0) catch {
-                gush.registry.RegistryError { message } => fail err(message)
+            reg_names.push(name)
+            reg_specs.push(spec)
+            reg_real.push(real)
+            reg_ranges.push(range)
+        }
+        // Ask the registry about every added package at once. Always revalidated (ETag), so
+        // "latest" is current.
+        let fetched = std.tasks.for_n_bounded(reg_real.len(), 16) { i =>
+            let r = try gush.registry.fetch(regs, auth, cache, reg_real[i], 0)
+            r
+        }
+        let k: u64 = 0
+        for got in move fetched {
+            let i = k
+            k += 1
+            let p = match move got {
+                .Ok(p) => p
+                .Err(e) => fail err(e.message)
             }
-            let want = if range.is_empty() { "latest" } else { range.clone() }
+            let want = if reg_ranges[i].is_empty() { "latest" } else { reg_ranges[i].clone() }
             let version = p.pick(want)
-            if version.is_empty() { fail err("no version of $real matches \"$want\"") }
-            let saved = save_spec(spec, range, version, req.exact)
-            changes.push(gush.project.Change { group: req.group.clone(), name: name.clone(), spec: saved })
-            out.added.push("$name@$version")
+            if version.is_empty() { fail err("no version of ${reg_real[i]} matches \"$want\"") }
+            let saved = save_spec(reg_specs[i], reg_ranges[i], version, req.exact)
+            changes.push(gush.project.Change { group: req.group.clone(), name: reg_names[i].clone(), spec: saved })
+            out.added.push("${reg_names[i]}@$version")
         }
     }
     for name in req.removes {
@@ -128,6 +147,9 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             gush.project.ProjectError { message } => fail err(message)
         }
         if root.name.is_empty() { root.name = std.path.file_name(std.sys.Fs.resolve(dir) ?? dir.clone()) ?? "project" }
+        let cats = gush.project.catalogs(bytes)
+        let expanded = try gush.project.expand_node(mut root, cats)
+        if expanded is .Err(e) { fail err(e.message) }
         let globs = gush.project.workspace_globs(bytes)
         let ws_nodes: Vec<gush.resolve.Node> = []
         for ws in gush.project.expand_workspaces(dir, globs) {
@@ -136,6 +158,8 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                 gush.project.ProjectError { message } => fail err(message)
             }
             if n.name.is_empty() { n.name = std.path.file_name(ws) ?? ws.clone() }
+            let ws_expanded = try gush.project.expand_node(mut n, cats)
+            if ws_expanded is .Err(e) { fail err("$ws: ${e.message}") }
             ws_nodes.push(n)
         }
         // package.json `overrides`, checked against the project's own dependencies as npm does.
@@ -144,7 +168,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         for d in root.dev_deps { root_specs.push(d.clone()) }
         for d in root.optional_deps { root_specs.push(d.clone()) }
         for d in root.peer_deps { root_specs.push(d.clone()) }
-        let overrides = gush.overrides.parse(bytes, root_specs) catch {
+        let overrides = gush.overrides.parse(bytes, root_specs, cats) catch {
             gush.overrides.OverrideError { message } => fail err(message)
         }
         let direct_ok = try gush.overrides.check_direct(overrides, root_specs)
@@ -174,6 +198,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     }
 
     // 4. Install from the lockfile.
+    if req.opts.lockfile_only { return out }
     let s = gush.install.run(req.opts)?
     let warnings = std.mem.replace(mut out.summary.warnings, [])
     out.summary = s

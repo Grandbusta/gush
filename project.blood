@@ -39,7 +39,74 @@ pub fn read_node(text: [u8], path: str) -> gush.resolve.Node fails { ProjectErro
     let opt_names: Set<str> = []
     for d in n.optional_deps { opt_names.insert(d.0.clone()) }
     n.deps.retain { d => !opt_names.contains(d.0) }
+    for d in n.deps { n.decl.push(("dependencies", d.0.clone(), d.1.clone())) }
+    for d in n.dev_deps { n.decl.push(("devDependencies", d.0.clone(), d.1.clone())) }
+    for d in n.optional_deps { n.decl.push(("optionalDependencies", d.0.clone(), d.1.clone())) }
+    for d in n.peer_deps { n.decl.push(("peerDependencies", d.0.clone(), d.1.clone())) }
     n
+}
+
+/// Version catalogs (Bun and pnpm): `catalog:` in a dependency means "the version the
+/// catalog lists for this package", `catalog:<name>` a named catalog.
+pub struct Catalogs {
+    /// (catalog name, "" for the default one; package; spec)
+    pub entries: Vec<(str, str, str)> = []
+}
+
+/// Reads Bun's catalogs from the root package.json: `workspaces.catalog`,
+/// `workspaces.catalogs.<name>`, and the top-level `catalog` / `catalogs`.
+pub fn catalogs(manifest: [u8]) -> Catalogs {
+    let c = Catalogs {}
+    let _r: Option<()> = try {
+        let root = std.json.Cursor.new(manifest)
+        let places: Vec<std.json.Cursor> = [root]
+        if root.opt_field("workspaces")? is .Some(w) {
+            if w.kind()? == std.json.Kind.Object { places.push(w) }
+        }
+        for p in places {
+            if p.opt_field("catalog")? is .Some(def) { read_catalog(def, "", mut c)? }
+            if p.opt_field("catalogs")? is .Some(named) {
+                if named.kind()? == std.json.Kind.Object {
+                    let it = named
+                    while it.next_field()? is .Some(f) {
+                        read_catalog(f.value, std.text.from_utf8_slice(f.key_raw) ?? "", mut c)?
+                    }
+                }
+            }
+        }
+    }
+    c
+}
+
+priv fn read_catalog(obj: std.json.Cursor, name: str, mut c: Catalogs) fails { std.json.Bad } {
+    if obj.kind()? != std.json.Kind.Object { return }
+    let it = obj
+    while it.next_field()? is .Some(f) {
+        if f.value.kind()? == std.json.Kind.Str {
+            c.entries.push((name.clone(), std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?))
+        }
+    }
+}
+
+/// `catalog:` / `catalog:<name>` -> the catalog's spec for `pkg`; other specs unchanged.
+pub fn expand_catalog(pkg: str, spec: str, c: Catalogs) -> str fails { ProjectError } {
+    if !spec.starts_with("catalog:") { return spec.clone() }
+    let rest: view str = spec[8..]
+    let which = if rest == "default" { "" } else { rest.to_owned() }
+    for e in c.entries {
+        if e.0 == which && e.1 == pkg { return e.2.clone() }
+    }
+    let label = if which.is_empty() { "the default catalog" } else { "catalog \"$which\"" }
+    fail ProjectError { message: "$pkg uses \"$spec\", but $label has no entry for it" }
+}
+
+/// Expands `catalog:` specs in a node's dependency lists (`decl` keeps them as written).
+pub fn expand_node(mut n: gush.resolve.Node, c: Catalogs) fails { ProjectError } {
+    if c.entries.is_empty() { return }
+    for d in mut n.deps { d.1 = expand_catalog(d.0, d.1, c)? }
+    for d in mut n.dev_deps { d.1 = expand_catalog(d.0, d.1, c)? }
+    for d in mut n.optional_deps { d.1 = expand_catalog(d.0, d.1, c)? }
+    for d in mut n.peer_deps { d.1 = expand_catalog(d.0, d.1, c)? }
 }
 
 /// The `workspaces` globs of a package.json (array form or `{ "packages": [...] }`).
@@ -236,6 +303,28 @@ test "splits package specs" {
     assert split_spec("@types/node") == ("@types/node", "")
     assert split_spec("@types/node@22") == ("@types/node", "22")
     assert split_spec("cjs@npm:string-width@4") == ("cjs", "npm:string-width@4")
+}
+
+test "expands catalogs like Bun" {
+    let pj = std.bytes.of_str(r#"{
+      "workspaces": { "packages": ["packages/*"], "catalog": { "typescript": "5.9.3" }, "catalogs": { "react19": { "react": "^19.0.0" } } },
+      "dependencies": { "typescript": "catalog:", "react": "catalog:react19", "zod": "^3.0.0" }
+    }"#)
+    let c = catalogs(pj)
+    assert c.entries.len() == 2
+    let n = read_node(pj, "")?
+    expand_node(mut n, c)?
+    assert n.deps[0].1 == "5.9.3"
+    assert n.deps[1].1 == "^19.0.0"
+    assert n.deps[2].1 == "^3.0.0"
+    assert n.decl[0].2 == "catalog:"
+    let missing = try {
+        let _ = expand_catalog("vue", "catalog:", c)?
+        false
+    } catch {
+        ProjectError { .. } => true
+    }
+    assert missing
 }
 
 test "reads workspace globs" {

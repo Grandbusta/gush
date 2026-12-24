@@ -19,16 +19,31 @@ pub struct OverrideError {
 
 /// Parses package.json `overrides`. `root_specs` holds the project's own dependency specs,
 /// for `$name` references.
-pub fn parse(manifest: [u8], root_specs: [(str, str)]) -> Vec<Rule> fails { OverrideError } {
+/// `catalogs` expands `catalog:` values (Bun lets overrides use them).
+pub fn parse(manifest: [u8], root_specs: [(str, str)], catalogs: gush.project.Catalogs) -> Vec<Rule> fails { OverrideError } {
     let rules = try {
         let c = std.json.Cursor.new(manifest)
         let .Some(o) = c.opt_field("overrides")? else { return [] }
-        read_object(o, root_specs)?
+        let raw = read_object(o, root_specs)?
+        expand_catalogs(raw, catalogs)?
     } catch {
         std.json.Bad { at, .. } => fail OverrideError { message: "package.json \"overrides\" is not valid (at byte $at)" },
         OverrideError { message } => fail OverrideError { message },
     }
     rules
+}
+
+priv fn expand_catalogs(rules: [Rule], c: gush.project.Catalogs) -> Vec<Rule> fails { OverrideError } {
+    let out: Vec<Rule> = []
+    for r in rules {
+        let x = r.clone()
+        x.spec = gush.project.expand_catalog(r.name, r.spec, c) catch {
+            gush.project.ProjectError { message } => fail OverrideError { message }
+        }
+        x.children = expand_catalogs(r.children, c)?
+        out.push(x)
+    }
+    out
 }
 
 priv fn read_object(o: std.json.Cursor, root_specs: [(str, str)]) -> Vec<Rule> fails { std.json.Bad, OverrideError } {
@@ -156,7 +171,7 @@ test "parses npm's override forms" {
           }
         }
         """)
-    let rules = parse(pj, [("qs", "6.13.1")])?
+    let rules = parse(pj, [("qs", "6.13.1")], gush.project.Catalogs {})?
     assert rules.len() == 5
     assert rules[0].name == "cookie" && rules[0].spec == "0.7.2"
     assert rules[1].spec.is_empty() && rules[1].children[0].name == "ms"

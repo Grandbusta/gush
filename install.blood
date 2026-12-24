@@ -11,6 +11,8 @@ pub struct Options {
     pub jobs: u64 = 48
     /// Show a live download counter on stderr (when it is a terminal).
     pub progress: bool = false
+    /// Resolve and write package-lock.json without installing anything.
+    pub lockfile_only: bool = false
 }
 
 /// What an install did.

@@ -39,10 +39,19 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
             for w in workspaces { items.push(q(w)) }
             fields.push("${q("workspaces")}: ${array(items, depth + 1)}")
         }
-        push_map(mut fields, "dependencies", n.deps, depth)
-        push_map(mut fields, "devDependencies", n.dev_deps, depth)
-        push_map(mut fields, "optionalDependencies", n.optional_deps, depth)
-        push_map(mut fields, "peerDependencies", n.peer_deps, depth)
+        if n.decl.is_empty() {
+            push_map(mut fields, "dependencies", n.deps, depth)
+            push_map(mut fields, "devDependencies", n.dev_deps, depth)
+            push_map(mut fields, "optionalDependencies", n.optional_deps, depth)
+            push_map(mut fields, "peerDependencies", n.peer_deps, depth)
+        } else {
+            // As package.json writes them (catalog: and workspace: specs kept).
+            for g in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+                let pairs: Vec<(str, str)> = []
+                for d in n.decl { if d.0 == g { pairs.push((d.1.clone(), d.2.clone())) } }
+                push_map(mut fields, g, pairs, depth)
+            }
+        }
         if !n.path.is_empty() { push_map(mut fields, "bin", n.bins, depth) }
         return object(fields, depth)
     }
