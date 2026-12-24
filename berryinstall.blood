@@ -196,6 +196,7 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
     let auth = gush.npmrc.load(o.dir)
     let cache = gush.registry.cache_dir()
     let sources: Map<str, (str, str, str)> = Map.new()
+    let local_dist: Map<str, (str, str)> = Map.new()
     let wanted: Vec<(str, str)> = []
     let seen: Set<str> = []
     let disabled: Set<str> = []
@@ -209,6 +210,12 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
             continue
         }
         if sources.contains(real_loc) { continue }
+        let other = berry_other_source(o, p, folders)?
+        if !other.0.is_empty() {
+            local_dist.insert(real_loc.clone(), other)
+            sources.insert(real_loc.clone(), (p.name.clone(), p.version.clone(), ""))
+            continue
+        }
         let (base_name, base_version, patch) = berry_source(p) catch {
             InstallError { message } => fail InstallError { message }
         }
@@ -225,6 +232,7 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
         }
         dist.insert("${wanted[i].0}@${wanted[i].1}", dists[i].clone())
     }
+    for e in local_dist.keys_view() { dist.insert("local:$e", local_dist.lookup(e) ?? ("", "")) }
     let keys: Map<str, (str, str)> = Map.new()
     let jobs: Vec<FetchJob> = []
     let queued: Set<str> = []
@@ -233,7 +241,16 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
     for k in sources.keys_view() { source_keys.push(k.clone()) }
     for real_loc in source_keys {
         let src = sources.lookup(real_loc) ?? ("", "", "")
-        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let d = dist.lookup("local:$real_loc") ?? dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        if is_git_resolved(d.0) {
+            // Git checkouts are packed into the store like a published package.
+            let _m = gush.add.git_to_store_as(d.0, store, gush.add.scratch_dir(), false) catch {
+                gush.sources.SourceError { message } => fail InstallError { message: "${src.0} (${d.0}): $message" }
+            }
+            let gk = gush.add.git_store_key(d.0, false)
+            keys.insert(real_loc.clone(), (gk.clone(), gk))
+            continue
+        }
         let key = if d.1.is_empty() { "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(d.0))[..])}" } else {
             match try gush.integrity.parse(d.1) {
                 .Ok(i) => i.store_key()
@@ -329,7 +346,7 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
         unplugged_names.insert(slug.clone())
         if off { continue }
         let src = sources.lookup(real_loc) ?? ("", "", "")
-        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let d = dist.lookup("local:$real_loc") ?? dist.lookup("${src.0}@${src.1}") ?? ("", "")
         let rel = "${s.unplugged_folder}/$slug/node_modules/${p.name}"
         out.entries.push(gush.lock.Entry {
             path: rel.clone(), name: src.0.clone(), version: src.1.clone(), resolved: d.0.clone(), integrity: d.1.clone(),
@@ -338,11 +355,16 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
         // Yarn marks a finished unplugged copy with `.ready` (and copies it again without one).
         out.after_files.push(("$rel/.ready", ""))
     }
+    let soft = soft_folders(lock, folders)
     for loc in order {
         let pk = lock.by_loc.lookup(loc) ?? 0
         let p = lock.pkgs[pk].clone()
         if !p.soft { continue }
         let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if soft.lookup(real_loc) is .Some(f) {
+            inp.soft_dirs.insert(real_loc.clone(), std.path.join(project, f))
+            continue
+        }
         if !inp.folders.contains(real_loc) {
             fail InstallError { message: "${p.locator} comes from a source gush can't install from yarn.lock yet" }
         }
@@ -379,7 +401,7 @@ priv fn quote_opt(s: str) -> str {
 // node_modules/.store/<slug>/node_modules, workspaces' dependencies in their own node_modules,
 // and node_modules/.package-map.json.
 
-priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map<str, str>, root_loc: str, pj: Vec<u8>) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map<str, str>, root_loc: str, pj: Vec<u8>) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let project = std.sys.Fs.resolve(o.dir) ?? o.dir.clone()
     let store_dir = yarnrc_value(rc, "pnpmStoreFolder")
     if store_dir.is_empty() { store_dir = "node_modules/.store" }
@@ -392,6 +414,8 @@ priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map
     let libc = node_libc()
     let scripts_on = yarn_scripts_default(rc, pj)
     let meta = read_dependencies_meta(pj)
+    let soft_dirs = soft_folders(lock, folders)
+    let local_dist: Map<str, (str, str)> = Map.new()
     // Sources of the hard packages this machine installs.
     let regs = gush.registry.load_registries(o.dir)
     let auth = gush.npmrc.load(o.dir)
@@ -410,6 +434,12 @@ priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map
             continue
         }
         if sources.contains(real_loc) { continue }
+        let other = berry_other_source(o, p, folders)?
+        if !other.0.is_empty() {
+            local_dist.insert(real_loc.clone(), other)
+            sources.insert(real_loc.clone(), (p.name.clone(), p.version.clone(), ""))
+            continue
+        }
         let (base_name, base_version, patch) = berry_source(p) catch {
             InstallError { message } => fail InstallError { message }
         }
@@ -438,6 +468,12 @@ priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map
         let pk = lock.by_loc.lookup(loc) ?? 0
         let p = lock.pkgs[pk].clone()
         let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if p.soft && soft_dirs.contains(real_loc) {
+            // link: and portal: packages; their dependencies aren't linked (PnpmLinker).
+            location.insert(loc.clone(), soft_dirs.lookup(real_loc) ?? "")
+            deps_at.insert(loc.clone(), "")
+            continue
+        }
         if p.soft {
             let .Some(folder) = folders.lookup(real_loc) else {
                 fail InstallError { message: "${p.locator} comes from a source gush can't install from yarn.lock yet" }
@@ -461,7 +497,7 @@ priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map
             continue
         }
         let src = sources.lookup(real_loc) ?? ("", "", "")
-        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let d = local_dist.lookup(real_loc) ?? dist.lookup("${src.0}@${src.1}") ?? ("", "")
         let (built, _) = dependency_meta(meta, p.name, p.version)
         out.entries.push(gush.lock.Entry {
             path: "$base/package", name: src.0.clone(), version: src.1.clone(), resolved: d.0.clone(), integrity: d.1.clone(),
@@ -569,4 +605,110 @@ priv fn remove_pnp_files(dir: str, rc: str) needs { std.sys.Fs } fails { std.sys
     let up = yarnrc_value(rc, "pnpUnpluggedFolder")
     let unplugged = std.path.join(dir, if up.is_empty() { ".yarn/unplugged" } else { up })
     if std.sys.Fs.exists(unplugged)? { std.sys.Fs.remove_tree(unplugged)? }
+}
+
+// Berry sources other than the registry: `link:`/`portal:` (soft links to a folder), `file:`
+// folders and tarballs, and git (`<url>#commit=<sha>`, which Yarn packs like a published
+// package). Paths are relative to the workspace named in the reference's `locator=` param.
+
+priv fn unescape_param(s: str) -> str { s.replace("%40", "@").replace("%3A", ":").replace("%2F", "/").replace("%23", "#").replace("%25", "%") }
+
+/// (path, parent locator) of a `file:`/`link:`/`portal:` reference.
+priv fn local_ref(r: str) -> (str, str) {
+    let colon = r.find(":") ?? 0
+    let body_v: view str = r[colon + 1..]
+    let body = body_v.to_owned()
+    let params = ""
+    let pp = body.find("::") ?? std.u64.MAX
+    if pp != std.u64.MAX {
+        let pv: view str = body[pp + 2..]
+        params = pv.to_owned()
+        let bv: view str = body[..pp]
+        body = bv.to_owned()
+    }
+    let hash = body.find("#") ?? std.u64.MAX
+    let path = if hash == std.u64.MAX { body.clone() } else { let v: view str = body[..hash]
+        v.to_owned() }
+    let parent = ""
+    for kv in params.split("&") {
+        if kv.starts_with("locator=") {
+            let v: view str = kv[8..]
+            parent = unescape_param(v.to_owned())
+        }
+    }
+    (unescape_param(path), parent)
+}
+
+/// The folder (relative to the project) a `link:`/`portal:`/`file:` reference points at.
+priv fn local_folder(r: str, folders: Map<str, str>) -> str {
+    let (path, parent) = local_ref(r)
+    let base = folders.lookup(parent) ?? ""
+    let joined = if base.is_empty() { path.clone() } else { "$base/$path" }
+    let n = std.path.normalize(joined)
+    if n == "." { "" } else { n }
+}
+
+/// Soft packages that aren't workspaces (`link:`, `portal:`): locator -> folder.
+priv fn soft_folders(lock: gush.berrylock.BLock, folders: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for p in lock.pkgs {
+        let r = gush.berrylock.devirtualize(p.reference)
+        if r.starts_with("link:") || r.starts_with("portal:") {
+            out.insert("${p.name}@$r", local_folder(r, folders))
+        }
+    }
+    out
+}
+
+/// For `file:` and git packages: (resolved, integrity) as Gush's pipeline takes them, with
+/// folder copies put in the store; ("", "") for registry packages.
+priv fn berry_other_source(o: Options, p: gush.berrylock.BPkg, folders: Map<str, str>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { InstallError } {
+    let r = gush.berrylock.devirtualize(p.reference)
+    if r.starts_with("exec:") {
+        fail InstallError { message: "${p.locator} comes from an exec: generator, which gush doesn't support" }
+    }
+    if r.starts_with("file:") {
+        let folder = local_folder(r, folders)
+        let full = std.path.join(o.dir, folder)
+        if gush.sources.is_tarball_name(folder) {
+            let data = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => fail InstallError { message: "${p.locator}: $folder is missing" }
+            }
+            return ("file:$folder", gush.sources.sri(data))
+        }
+        // A folder: Yarn packs all of it.
+        let files = gush.sources.read_dir_files(full) catch {
+            std.sys.IoError { .. } => fail InstallError { message: "${p.locator}: can't read the folder $folder" }
+        }
+        files.sort_by { a, b => a.path.cmp(b.path) }
+        let all = std.bytes.Bytes.new()
+        for f in files {
+            all.push_str(f.path)
+            all.push_byte(0)
+            all.push_bytes(f.data)
+            all.push_byte(if f.executable { 1 } else { 0 })
+        }
+        let sri = gush.sources.sri(all.view_of())
+        let key = match try gush.integrity.parse(sri) {
+            .Ok(i) => i.store_key()
+            .Err(_) => fail InstallError { message: "${p.locator}: can't key the folder" }
+        }
+        let store = gush.store.root()
+        let stored = try gush.store.put(store, key, files, std.sys.Clock.now())
+        if stored is .Err(_) { fail InstallError { message: "${p.locator}: could not copy $folder to the store" } }
+        return ("file:$folder", sri)
+    }
+    let at = r.find("#commit=") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let uv: view str = r[..at]
+        let url = uv.to_owned()
+        let r2 = r.clone()
+        let sv: view str = r2[at + 8..]
+        let sha_full = sv.to_owned()
+        let cut = sha_full.find("&") ?? sha_full.len()
+        let shav: view str = sha_full[..cut]
+        let base = if url.starts_with("git+") { url.clone() } else { "git+$url" }
+        return ("$base#${shav.to_owned()}", "")
+    }
+    ("", "")
 }

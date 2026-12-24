@@ -166,6 +166,21 @@ pub fn normalize(mut lock: BLock, extensions: [(str, str, str, str)]) {
     }
 }
 
+/// Relative `file:`, `link:` and `portal:` dependencies are bound to the package declaring
+/// them (`range::locator=<parent>`), as Yarn's resolvers' bindDescriptor does.
+pub fn bind_local(mut lock: BLock) {
+    for p in mut lock.pkgs {
+        let parent = "${p.name}@${devirtualize(p.reference)}"
+        let enc = parent.replace("%", "%25").replace("@", "%40").replace("/", "%2F").replace(":", "%3A")
+        for d in mut p.deps {
+            let (_, range) = split_locator(d.1)
+            if !(range.starts_with("file:") || range.starts_with("link:") || range.starts_with("portal:")) || range.contains("::") { continue }
+            let cand = "${d.1}::locator=$enc"
+            if lock.res.contains(cand) { d.1 = cand }
+        }
+    }
+}
+
 /// Yarn's plugin-compat wraps every `fsevents`, `resolve` and `typescript` dependency in its
 /// built-in patch (`name@patch:name@<range>#optional!builtin<compat/name>`); the lockfile keeps
 /// the dependency unwrapped, so the wrap is redone here wherever the lockfile has it.

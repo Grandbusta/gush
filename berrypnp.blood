@@ -157,6 +157,7 @@ priv struct Info {
     deps: Vec<(str, J)> = []
     peers: Vec<str> = []
     soft: bool = false
+    discard: bool = false
 }
 
 /// Builds the files Yarn's PnP linker writes.
@@ -189,7 +190,8 @@ pub fn generate(inp: Input, s: Settings) -> Output {
         } else {
             real_dir.clone()
         }
-        let info = Info { location: dir_path(inp.project, raw), soft: p.soft }
+        // link: packages are never looked up by their location (LinkFetcher's discardFromLookup).
+        let info = Info { location: dir_path(inp.project, raw), soft: p.soft, discard: real_ref.starts_with("link:") }
         if is_virtual {
             for pr in p.peers {
                 set_dep(mut info.deps, pr.0, move J.Null)
@@ -260,6 +262,7 @@ pub fn generate(inp: Input, s: Settings) -> Output {
             fields.push(("packagePeers", J.Arr(pa)))
         }
         fields.push(("linkType", J.Str(if info.soft { "SOFT" } else { "HARD" })))
+        if info.discard { fields.push(("discardFromLookup", J.Bool(true))) }
         let data = J.Obj(fields)
         if k == top_key { top_entry = .Some(data.clone()) }
         cur_store.push(J.Arr([J.Str(reference), data]))

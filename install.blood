@@ -853,6 +853,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     gush.berrylock.normalize(mut lock, gush.berrylock.builtin_extensions())
     gush.berrylock.apply_resolutions(mut lock, rules, root_loc)
     gush.berrylock.apply_compat_patches(mut lock)
+    gush.berrylock.bind_local(mut lock)
     let ws_locs: Vec<str> = [root_loc.clone()]
     let folders: Map<str, str> = Map.new()
     folders.insert(root_loc.clone(), "")
@@ -880,7 +881,11 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     if !dbg.is_empty() { for n in dbg.split(",") { tree.debug_names.push(n.clone()) } }
     let hoisted = gush.berrylock.hoist(tree)
     for l in hoisted.debug { std.sys.Stdio.eprintln(l) }
-    let placed = gush.berrylock.places(hoisted, lock, folders)
+    let soft_dirs = soft_folders(lock, folders)
+    let place_folders: Map<str, str> = Map.new()
+    folders.for_each { k, v => place_folders.insert(k.clone(), v.clone()) }
+    soft_dirs.for_each { k, v => place_folders.insert(k.clone(), v.clone()) }
+    let placed = gush.berrylock.places(hoisted, lock, place_folders)
     // Other platforms' packages, and everything inside them, are left out.
     let platform = node_platform()
     let arch = node_arch()
@@ -906,10 +911,17 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let wanted: Vec<(str, str)> = []
     let seen: Set<str> = []
     let sources: Map<str, (str, str, str)> = Map.new()
+    let local_dist: Map<str, (str, str)> = Map.new()
     for pl in kept {
-        if !pl.soft_target.is_empty() || sources.contains(pl.locator) { continue }
+        if !pl.soft_target.is_empty() || sources.contains(pl.locator) || place_folders.contains(pl.locator) { continue }
         let pk = lock.by_loc.lookup(pl.locator) ?? 0
         let p = lock.pkgs[pk].clone()
+        let other = berry_other_source(o, p, folders)?
+        if !other.0.is_empty() {
+            local_dist.insert(pl.locator.clone(), other)
+            sources.insert(pl.locator.clone(), (p.name.clone(), p.version.clone(), ""))
+            continue
+        }
         let (base_name, base_version, patch) = berry_source(p) catch {
             InstallError { message } => fail InstallError { message }
         }
@@ -933,13 +945,13 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let deps_meta = read_dependencies_meta(pj)
     let scripts_on = yarn_scripts_default(rc, pj)
     for pl in kept {
-        if !pl.soft_target.is_empty() || pl.soft_target == "" && folders.contains(pl.locator) {
-            let target = folders.lookup(pl.locator) ?? pl.soft_target.clone()
+        if !pl.soft_target.is_empty() || pl.soft_target == "" && place_folders.contains(pl.locator) {
+            let target = place_folders.lookup(pl.locator) ?? pl.soft_target.clone()
             out.entries.push(gush.lock.Entry { path: pl.path.clone(), name: pl.name.clone(), link: true, resolved: target })
             continue
         }
         let src = sources.lookup(pl.locator) ?? ("", "", "")
-        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let d = local_dist.lookup(pl.locator) ?? dist.lookup("${src.0}@${src.1}") ?? ("", "")
         // Yarn builds a package when scripts are enabled or dependenciesMeta says `built: true`.
         let bpk = lock.by_loc.lookup(pl.locator) ?? 0
         let (built, _) = dependency_meta(deps_meta, lock.pkgs[bpk].name, lock.pkgs[bpk].version)
