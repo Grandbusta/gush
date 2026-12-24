@@ -631,12 +631,10 @@ priv fn rebuild_paths(o: Options, wants: [Want], node_changed: bool) -> Vec<str>
     let out: Vec<str> = []
     if o.ignore_scripts || (!o.rebuild && !node_changed) { return out }
     for w in wants {
-        if w.entry.link { continue }
-        if o.rebuild {
-            if !o.rebuild_names.is_empty() && !o.rebuild_names.contains(w.entry.name) { continue }
-        } else if !w.entry.has_install_script {
-            continue
-        }
+        // Only packages allowed to run scripts here (pnpm's allowBuilds, Bun's
+        // trustedDependencies and so on decide `has_install_script`).
+        if w.entry.link || !w.entry.has_install_script { continue }
+        if o.rebuild && !o.rebuild_names.is_empty() && !o.rebuild_names.contains(w.entry.name) { continue }
         let dir = std.path.join(o.dir, w.entry.path)
         if !(std.sys.Fs.exists(dir) ?? false) { continue }
         if lifecycle_plan(dir, ["preinstall", "install", "postinstall"], true).is_empty() { continue }
