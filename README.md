@@ -6,6 +6,8 @@ it into `node_modules` instead of copying, and only touches what changed since t
 install. With a warm cache it's 13× faster than npm, 6× faster than pnpm and 3× faster than
 bun, and a second project costs about 10 MB of disk instead of 500.
 
+![npm vs Gush installing the same Next.js app with a warm cache: npm 4.33s, Gush 0.27s](docs/demo.gif)
+
 It's written in [Blood](https://github.com/anomalyco/blood) and ships as a single ~2.8 MB binary.
 It's a community project and not affiliated with Anomaly.
 

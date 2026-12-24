@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # Docs-only changes don't need a build.
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 # A newer push to the same branch or pull request cancels the runs it supersedes.
