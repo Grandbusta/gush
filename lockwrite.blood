@@ -60,6 +60,7 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
     if !n.resolved.is_empty() { fields.push("${q("resolved")}: ${q(n.resolved)}") }
     if !n.integrity.is_empty() { fields.push("${q("integrity")}: ${q(n.integrity)}") }
     if n.dev { fields.push("${q("dev")}: true") }
+    if n.in_bundle { fields.push("${q("inBundle")}: true") }
     if n.optional { fields.push("${q("optional")}: true") }
     if n.dev_optional { fields.push("${q("devOptional")}: true") }
     if n.peer { fields.push("${q("peer")}: true") }

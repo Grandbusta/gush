@@ -73,6 +73,12 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
     let root = std.json.Cursor.new(text)
     let version = root.u64_or("lockfileVersion", 1)?
     let .Some(packages) = root.opt_field("packages")? else {
+        // Version 1 (npm 5/6): a nested `dependencies` tree.
+        if root.opt_field("dependencies")?.is_some() || version == 1 {
+            let old = Lock { version: 1 }
+            gush.lockv1.read(root, mut old)?
+            return old
+        }
         fail LockError.Unsupported { version }
     }
     let lock = Lock { version }
@@ -319,8 +325,8 @@ test "parses a v3 lockfile" {
     assert b.depth() == 2
 }
 
-test "v1 lockfiles are reported as unsupported" {
-    let text = std.bytes.of_str(r#"{ "lockfileVersion": 1, "dependencies": {} }"#)
+test "lockfiles without packages or dependencies are reported as unsupported" {
+    let text = std.bytes.of_str(r#"{ "lockfileVersion": 4 }"#)
     let v = try {
         let _ = parse(text)?
         0
@@ -328,7 +334,7 @@ test "v1 lockfiles are reported as unsupported" {
         LockError.Unsupported { version } => version,
         LockError.Json { .. } => 99,
     }
-    assert v == 1
+    assert v == 4
 }
 
 test "spots package.json drift" {

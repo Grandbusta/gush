@@ -1,0 +1,501 @@
+namespace gush.lockv1
+
+// package-lock.json / npm-shrinkwrap.json version 1 (npm 5 and 6): a nested `dependencies`
+// tree instead of the flat `packages` map. It records where each package goes, its version,
+// tarball and hash, but not its commands, platforms, install scripts or peer dependencies;
+// npm 7+ fills those in from the registry ("old lockfile" fix-up), and so does Gush.
+
+/// Reads the nested `dependencies` tree of a v1 lockfile into `lock.entries`.
+pub fn read(root: std.json.Cursor, mut lock: gush.lock.Lock) fails { std.json.Bad } {
+    lock.root_name = root.str_or("name", "")?
+    let .Some(deps) = root.opt_field("dependencies")? else { return }
+    walk(deps, "", mut lock.entries)?
+}
+
+priv fn walk(deps: std.json.Cursor, parent: str, mut out: Vec<gush.lock.Entry>) fails { std.json.Bad } {
+    let it = deps
+    while it.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        let v = f.value
+        if v.kind()? != std.json.Kind.Object { continue }
+        let path = if parent.is_empty() { "node_modules/$key" } else { "$parent/node_modules/$key" }
+        let raw_version = text_of(v, "version")?
+        let e = gush.lock.Entry {
+            path: path.clone(),
+            name: key.clone(),
+            resolved: text_of(v, "resolved")?,
+            integrity: text_of(v, "integrity")?,
+            dev: flag_of(v, "dev")?,
+            optional: flag_of(v, "optional")?,
+            in_bundle: flag_of(v, "bundled")?,
+        }
+        apply_version(mut e, raw_version)
+        // npm 5 wrote plain-HTTP registry URLs; npm 7+ fetches them over HTTPS
+        // (replace-registry-host), and the plain one only redirects.
+        if e.resolved.starts_with("http://registry.npmjs.org/") {
+            let tail: view str = e.resolved[26..]
+            e.resolved = "https://registry.npmjs.org/${tail.to_owned()}"
+        }
+        // `requires`: name -> range (npm 6) or version (npm 5), regular and optional alike.
+        if v.opt_field("requires")? is .Some(r) {
+            if r.kind()? == std.json.Kind.Object {
+                let rit = r
+                while rit.next_field()? is .Some(rf) {
+                    let n = std.text.from_utf8_slice(rf.key_raw) ?? ""
+                    let spec = if rf.value.kind()? == std.json.Kind.Str { rf.value.as_str()? } else { "*" }
+                    e.deps.push(n.clone())
+                    e.dependencies.push((n, spec))
+                }
+            }
+        }
+        out.push(move e)
+        if v.opt_field("dependencies")? is .Some(nested) {
+            if nested.kind()? == std.json.Kind.Object { walk(nested, path, mut out)? }
+        }
+    }
+}
+
+/// A string field, or empty when it is missing or not a string (npm 6 sometimes wrote
+/// `"resolved": false`).
+priv fn text_of(v: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(f) = v.opt_field(key)? else { return "" }
+    if f.kind()? == std.json.Kind.Str { f.as_str()? } else { "" }
+}
+
+priv fn flag_of(v: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(f) = v.opt_field(key)? else { return false }
+    if f.kind()? == std.json.Kind.Bool { (std.text.from_utf8_slice(f.raw()?) ?? "") == "true" } else { false }
+}
+
+/// v1 `version` holds what npm 7+ splits across fields: `npm:real@1.2.3` for aliases,
+/// `file:../x` for local folders and tarballs, a git URL for git dependencies.
+priv fn apply_version(mut e: gush.lock.Entry, raw: str) {
+    if raw.starts_with("npm:") {
+        let rest_view: view str = raw[4..]
+        let rest = rest_view.to_owned()
+        let at = std.text.rfind(rest, "@") ?? 0
+        if at > 0 {
+            let n: view str = rest[..at]
+            e.name = n.to_owned()
+            let rest2 = rest.clone()
+            let ver: view str = rest2[at + 1..]
+            e.version = ver.to_owned()
+            return
+        }
+    }
+    if raw.starts_with("file:") {
+        let rel_view: view str = raw[5..]
+        let rel = rel_view.to_owned()
+        if is_tarball(rel) {
+            if e.resolved.is_empty() { e.resolved = raw.clone() }
+        } else {
+            // A local folder: a symlink to it, as npm 7+ installs it.
+            e.link = true
+            e.resolved = std.path.normalize(rel)
+        }
+        return
+    }
+    if is_git(raw) {
+        if e.resolved.is_empty() { e.resolved = raw.clone() }
+        return
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        if e.resolved.is_empty() { e.resolved = raw.clone() }
+        return
+    }
+    e.version = raw.clone()
+}
+
+priv fn is_tarball(p: str) -> bool {
+    p.ends_with(".tgz") || p.ends_with(".tar.gz") || p.ends_with(".tar")
+}
+
+priv fn is_git(s: str) -> bool {
+    s.starts_with("git+") || s.starts_with("git://") || s.starts_with("github:") || s.starts_with("gitlab:") || s.starts_with("bitbucket:")
+}
+
+/// True for an entry whose package comes from a registry (so its manifest can be looked up).
+pub fn from_registry(e: gush.lock.Entry) -> bool {
+    if e.link || e.in_bundle || e.version.is_empty() { return false }
+    if e.resolved.is_empty() { return true }
+    if is_git(e.resolved) || e.resolved.starts_with("file:") { return false }
+    // A registry tarball: `<registry>/<name>/-/<file>.tgz`.
+    e.resolved.contains("/-/")
+}
+
+/// Fills in what a v1 lockfile leaves out (commands, platforms, install scripts, peer and
+/// optional dependencies) from each package's registry metadata, as npm 7+ does when it
+/// meets an old lockfile. Answers warnings for packages that couldn't be looked up.
+pub fn fill(mut lock: gush.lock.Lock, dir: str) -> Vec<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let warnings: Vec<str> = []
+    // Packages the store already holds answer from their own package.json, offline.
+    let store = gush.store.root()
+    let done: Set<str> = []
+    for e in mut lock.entries {
+        if !from_registry(e) || e.integrity.is_empty() { continue }
+        let .Some(i) = (try gush.integrity.parse(e.integrity)).ok() else { continue }
+        let key = i.store_key()
+        if !gush.store.has(store, key) { continue }
+        let dir = gush.store.package_dir(store, key)
+        let text = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+        if text.is_empty() { continue }
+        let .Some(m) = (try gush.registry.read_manifest(std.json.Cursor.new(text), e.name, e.version)).ok() else { continue }
+        // npm builds a package with binding.gyp (node-gyp rebuild) even without scripts.
+        if std.sys.Fs.exists(std.path.join(dir, "binding.gyp")) ?? false { m.has_install_script = true }
+        // `directories.bin`: every file in that folder is a command (the registry's copy of
+        // the manifest lists them in `bin`; the tarball's package.json doesn't).
+        if m.bins.is_empty() { m.bins = directory_bins(dir, text) }
+        apply_manifest(mut e, m)
+        let _ = done.insert(e.path.clone())
+    }
+    // The rest (often other platforms' packages, never downloaded) from their per-version
+    // registry documents: small, and cached for good since published versions never change.
+    let todo: Vec<u64> = []
+    for i in 0..lock.entries.len() {
+        if from_registry(lock.entries[i]) && !done.contains(lock.entries[i].path) { todo.push(i) }
+    }
+    if todo.is_empty() { return warnings }
+    let regs = gush.registry.load_registries(dir)
+    let auth = gush.npmrc.load(dir)
+    let cache = gush.registry.cache_dir()
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    for i in todo {
+        names.push(lock.entries[i].name.clone())
+        versions.push(lock.entries[i].version.clone())
+    }
+    let got = std.tasks.for_n_bounded(todo.len(), 24) { k => version_manifest(regs, auth, cache, names[k], versions[k]) }
+    for k in 0..todo.len() {
+        match got[k].clone() {
+            .Some(m) => apply_manifest(mut lock.entries[todo[k]], m)
+            .None => warnings.push("old lockfile: could not look up ${names[k]}@${versions[k]}; its commands, platforms and install scripts may be missing")
+        }
+    }
+    warnings
+}
+
+/// One published version's manifest, from the registry's per-version document (cached).
+pub fn version_manifest(regs: gush.registry.Registries, auth: gush.npmrc.Auth, dir: str, name: str, version: str) -> Option<gush.registry.Manifest> needs { http.Client, std.sys.Fs } {
+    let path = std.path.join(dir, "${name.replace("/", "%2f")}@$version.manifest.json")
+    let cached = std.sys.Fs.read(path) ?? []
+    if !cached.is_empty() {
+        if (try gush.registry.read_manifest(std.json.Cursor.new(cached), name, version)).ok() is .Some(m) { return .Some(m) }
+    }
+    let url = "${regs.packument_url(name)}/$version"
+    let r = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
+    let h = gush.npmrc.header_for(auth, url)
+    let req = if h.is_empty() { r } else {
+        match try r.clone().with_header("authorization", h) {
+            .Ok(a) => a
+            .Err(_) => r
+        }
+    }
+    let attempt: u64 = 0
+    while attempt < 3 {
+        attempt += 1
+        let got = try http.Client.execute(req.clone())
+        match move got {
+            .Ok(resp) => {
+                if resp.status != 200 {
+                    if gush.fetch.retryable_status(resp.status) { continue }
+                    return .None
+                }
+                let m = (try gush.registry.read_manifest(std.json.Cursor.new(resp.body), name, version)).ok()
+                if m.is_some() {
+                    let _saved: Option<()> = try {
+                        std.sys.Fs.make_dir_all(dir)?
+                        std.sys.Fs.write_atomic(path, resp.body)?
+                    }
+                }
+                return m
+            }
+            .Err(_) => continue
+        }
+    }
+    .None
+}
+
+/// The commands a package.json declares through `directories.bin`, as npm reads them.
+pub fn directory_bins(dir: str, manifest: [u8]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(dirs) = c.opt_field("directories")? else { return out }
+        if dirs.kind()? != std.json.Kind.Object { return out }
+        let bin_dir = dirs.str_or("bin", "")?
+        if bin_dir.is_empty() { return out }
+        let rel = std.path.normalize(bin_dir)
+        let names: Vec<str> = []
+        for f in std.sys.Fs.list(std.path.join(dir, rel)) ?? [] {
+            if !f.name.starts_with(".") && !(f.kind is .Dir) { names.push(f.name.clone()) }
+        }
+        names.sort()
+        for n in names { out.push((n.clone(), "$rel/$n")) }
+    }
+    out
+}
+
+/// Bundled packages (shipped inside their parent's tarball) that are on disk, with their
+/// commands: from the lockfile, else (v1 records none) from their own package.json.
+pub fn bundled_bins(dir: str, entries: [gush.lock.Entry]) -> Vec<gush.lock.Entry> needs { std.sys.Fs } {
+    let out: Vec<gush.lock.Entry> = []
+    for e in entries {
+        if !e.in_bundle { continue }
+        let folder = std.path.join(dir, e.path)
+        let pj = std.sys.Fs.read(std.path.join(folder, "package.json")) ?? []
+        if pj.is_empty() { continue }
+        let found = e.clone()
+        if found.bins.is_empty() {
+            let _r: Option<()> = try {
+                let c = std.json.Cursor.new(pj)
+                let real = c.str_or("name", e.name)?
+                if c.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, real, mut found.bins)? }
+            }
+            if found.bins.is_empty() { found.bins = directory_bins(folder, pj) }
+        }
+        if !found.bins.is_empty() { out.push(found) }
+    }
+    out
+}
+
+/// Copies a registry manifest's details into a v1 entry (paths, versions and hashes stay
+/// as the lockfile says).
+pub fn apply_manifest(mut e: gush.lock.Entry, m: gush.registry.Manifest) {
+    e.bins = m.bins.clone()
+    e.os = m.os.clone()
+    e.cpu = m.cpu.clone()
+    e.libc = m.libc.clone()
+    e.has_install_script = m.has_install_script
+    e.dependencies = m.deps.clone()
+    e.optional_dependencies = m.optional_deps.clone()
+    e.peer_dependencies = m.peer_deps.clone()
+    e.peer_optional = m.peer_optional.clone()
+    e.deps = []
+    for d in m.deps { e.deps.push(d.0.clone()) }
+    for d in m.optional_deps { if !e.deps.contains(d.0) { e.deps.push(d.0.clone()) } }
+    for d in m.peer_deps { if !e.deps.contains(d.0) { e.deps.push(d.0.clone()) } }
+    if e.resolved.is_empty() { e.resolved = m.tarball.clone() }
+    if e.integrity.is_empty() { e.integrity = m.integrity.clone() }
+}
+
+/// The v3 lockfile for a filled-in v1 tree, keeping every package where it is, when every
+/// dependency edge of the project and its packages is still satisfied (what npm 7+ writes
+/// for an old lockfile it finds nothing to fix in). None when something must be resolved
+/// (a missing or unsatisfied dependency, a missing peer npm 7+ would add, local folders).
+pub fn upgrade(lock: gush.lock.Lock, manifest: [u8]) -> Option<str> {
+    let .Some(root) = (try gush.project.read_node(manifest, "")).ok() else { return .None }
+    if root.name.is_empty() { root.name = lock.root_name.clone() }
+    if root.name.is_empty() { return .None }
+    if (try gush.project.expand_node(mut root, gush.project.catalogs(manifest))).is_err() { return .None }
+    if !gush.project.workspace_globs(manifest).is_empty() { return .None }
+    let t = gush.resolve.Tree {}
+    let _ = t.add(root)
+    for e in lock.entries {
+        if e.link { return .None }
+        let _ = t.add(gush.resolve.Node {
+            path: e.path.clone(), name: gush.lock.name_from_path(e.path), pkg_name: e.name.clone(), version: e.version.clone(),
+            resolved: if e.in_bundle { "" } else { e.resolved.clone() }, integrity: e.integrity.clone(),
+            deps: e.dependencies.clone(), optional_deps: e.optional_dependencies.clone(), peer_deps: e.peer_dependencies.clone(),
+            peer_optional: e.peer_optional.clone(), bins: e.bins.clone(), os: e.os.clone(), cpu: e.cpu.clone(), libc: e.libc.clone(),
+            has_install_script: e.has_install_script, in_bundle: e.in_bundle,
+        })
+    }
+    let n = t.nodes.len()
+    for i in 0..n {
+        let node = t.nodes[i].clone()
+        // A bundled package ships with what it needs.
+        if node.in_bundle { continue }
+        for r in edge_specs(node) {
+            let .Some(j) = t.find(node.path, r.0) else {
+                if r.2 == gush.resolve.Kind.Optional || r.2 == gush.resolve.Kind.PeerOptional { continue }
+                return .None
+            }
+            let target = t.nodes[j].clone()
+            if target.in_bundle { continue }
+            let e = gush.lock.Entry { path: target.path.clone(), name: target.pkg_name.clone(), version: target.version.clone() }
+            if !satisfied(e, r.0, r.1) {
+                if r.2 == gush.resolve.Kind.PeerOptional { continue }
+                return .None
+            }
+            t.edges.push(gush.resolve.Edge { from: i, to: j, kind: r.2 })
+        }
+    }
+    gush.resolve.compute_flags(mut t)
+    // Bundled packages take their parent's flags.
+    for i in 0..n {
+        if !t.nodes[i].in_bundle { continue }
+        let p = t.nodes[i].path.clone()
+        loop {
+            let at = std.text.rfind(p, "/node_modules/") ?? std.u64.MAX
+            if at == std.u64.MAX { break }
+            let head: view str = p[..at]
+            p = head.to_owned()
+            if t.by_path.lookup(p) is .Some(pi) {
+                if !t.nodes[pi].in_bundle {
+                    t.nodes[i].dev = t.nodes[pi].dev
+                    t.nodes[i].optional = t.nodes[pi].optional
+                    t.nodes[i].dev_optional = t.nodes[pi].dev_optional
+                    t.nodes[i].peer = t.nodes[pi].peer
+                    break
+                }
+            }
+        }
+    }
+    .Some(gush.lockwrite.render(t))
+}
+
+/// A node's dependency edges as npm's arborist records them: one per name, a later group
+/// replacing an earlier one (peer, then regular, then optional, then the project's dev).
+priv fn edge_specs(node: gush.resolve.Node) -> Vec<(str, str, gush.resolve.Kind)> {
+    let out: Vec<(str, str, gush.resolve.Kind)> = []
+    for d in node.peer_deps {
+        let k = if node.peer_optional.contains(d.0) { gush.resolve.Kind.PeerOptional } else { gush.resolve.Kind.Peer }
+        set_edge(mut out, d.0, d.1, k)
+    }
+    for d in node.deps { set_edge(mut out, d.0, d.1, gush.resolve.Kind.Prod) }
+    for d in node.optional_deps { set_edge(mut out, d.0, d.1, gush.resolve.Kind.Optional) }
+    if node.source { for d in node.dev_deps { set_edge(mut out, d.0, d.1, gush.resolve.Kind.Dev) } }
+    out
+}
+
+priv fn set_edge(mut out: Vec<(str, str, gush.resolve.Kind)>, name: str, spec: str, k: gush.resolve.Kind) {
+    for e in mut out {
+        if e.0 == name {
+            e.1 = spec.clone()
+            e.2 = k
+            return
+        }
+    }
+    out.push((name.clone(), spec.clone(), k))
+}
+
+/// A v1 lockfile doesn't record the project's own dependencies. npm accepts it when the
+/// locked tree satisfies package.json, so this answers package.json's specs for the ones the
+/// top-level entries satisfy (and the locked version for the ones they don't, so the
+/// mismatch is reported).
+pub fn root_specs(manifest: Map<str, str>, lock: gush.lock.Lock) -> Map<str, str> {
+    let top: Map<str, gush.lock.Entry> = Map.new()
+    for e in lock.entries {
+        if e.depth() == 1 { top.insert(gush.lock.name_from_path(e.path), e.clone()) }
+    }
+    let out: Map<str, str> = Map.new()
+    manifest.for_each { k, spec =>
+        let sp = k.find(" ") ?? 0
+        let n_view: view str = k[sp + 1..]
+        let name = n_view.to_owned()
+        if k.starts_with("peerDependencies ") {
+            // Peers are not installed by npm 6; npm 7+ adds them on `install`.
+            out.insert(k.clone(), spec.clone())
+        } else if top.get_view(name) is .Some(ev) {
+            let e = ev.to_owned()
+            if satisfied(e, name, spec) { out.insert(k.clone(), spec.clone()) } else { out.insert(k.clone(), "${e.version} (locked)") }
+        }
+    }
+    out
+}
+
+priv fn satisfied(e: gush.lock.Entry, name: str, spec: str) -> bool {
+    let (real, range) = gush.resolve.unalias(name, spec)
+    if !gush.resolve.registry_spec(range) { return true }
+    if real != e.name { return false }
+    let r = range.trim()
+    if r.is_empty() || r == "*" || r == "latest" { return true }
+    if !gush.semver.is_range(r) { return true }
+    gush.semver.satisfies_str(r, e.version)
+}
+
+test "reads a v1 lockfile's nested tree" {
+    let text = std.bytes.of_str("""
+        {
+          "name": "demo",
+          "version": "1.0.0",
+          "lockfileVersion": 1,
+          "requires": true,
+          "dependencies": {
+            "a": {
+              "version": "1.0.0",
+              "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+              "integrity": "sha512-abc",
+              "requires": { "b": "^2.0.0" },
+              "dependencies": {
+                "b": { "version": "2.1.0", "resolved": "https://registry.npmjs.org/b/-/b-2.1.0.tgz", "integrity": "sha512-b2", "dev": true, "optional": true }
+              }
+            },
+            "b": { "version": "1.0.0", "dev": true, "resolved": "http://registry.npmjs.org/b/-/b-1.0.0.tgz" },
+            "sw": { "version": "npm:string-width@4.2.3", "resolved": "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz" },
+            "local": { "version": "file:packages/local" },
+            "tb": { "version": "file:vendor/tb-1.0.0.tgz", "integrity": "sha512-tb" },
+            "g": { "version": "git+https://github.com/u/g.git#0123456789abcdef0123456789abcdef01234567", "from": "github:u/g" },
+            "in": { "version": "3.0.0", "bundled": true, "resolved": false }
+          }
+        }
+        """)
+    let lock = gush.lock.parse(text)?
+    assert lock.version == 1
+    assert lock.root_name == "demo"
+    assert lock.entries.len() == 8
+    let a = lock.entries[0]
+    assert a.path == "node_modules/a" && a.version == "1.0.0"
+    assert a.dependencies.len() == 1 && a.dependencies[0].1 == "^2.0.0" && a.deps[0] == "b"
+    let ab = lock.entries[1]
+    assert ab.path == "node_modules/a/node_modules/b" && ab.version == "2.1.0" && ab.dev && ab.optional
+    assert ab.depth() == 2
+    let b = lock.entries[2]
+    assert b.path == "node_modules/b" && b.dev && !b.optional && b.resolved == "https://registry.npmjs.org/b/-/b-1.0.0.tgz"
+    assert from_registry(b)
+    let sw = lock.entries[3]
+    assert sw.name == "string-width" && sw.version == "4.2.3" && sw.path == "node_modules/sw"
+    let local = lock.entries[4]
+    assert local.link && local.resolved == "packages/local" && !from_registry(local)
+    let tb = lock.entries[5]
+    assert !tb.link && tb.resolved == "file:vendor/tb-1.0.0.tgz"
+    let g = lock.entries[6]
+    assert g.resolved.starts_with("git+https://") && g.version.is_empty() && !from_registry(g)
+    assert lock.entries[7].in_bundle
+}
+
+test "fills a v1 entry from its manifest" {
+    let e = gush.lock.Entry { path: "node_modules/x", name: "x", version: "1.0.0" }
+    let m = gush.registry.Manifest {
+        name: "x", version: "1.0.0", tarball: "https://registry.npmjs.org/x/-/x-1.0.0.tgz", integrity: "sha512-x",
+        deps: [("y", "^1")], peer_deps: [("react", "*")], bins: [("x", "cli.js")], os: ["darwin"], has_install_script: true,
+    }
+    apply_manifest(mut e, m)
+    assert e.bins.len() == 1 && e.os[0] == "darwin" && e.has_install_script
+    assert e.deps == ["y", "react"]
+    assert e.resolved.ends_with("x-1.0.0.tgz") && e.integrity == "sha512-x"
+}
+
+test "v1 root specs come from what the tree satisfies" {
+    let lock = gush.lock.Lock { version: 1 }
+    lock.entries.push(gush.lock.Entry { path: "node_modules/a", name: "a", version: "1.2.0" })
+    lock.entries.push(gush.lock.Entry { path: "node_modules/a/node_modules/b", name: "b", version: "1.0.0" })
+    let m: Map<str, str> = Map.new()
+    m.insert("dependencies a", "^1.0.0")
+    let got = root_specs(m, lock)
+    assert gush.lock.spec_mismatch(m, got).is_empty()
+    m.insert("devDependencies b", "^1.0.0")
+    assert gush.lock.spec_mismatch(m, root_specs(m, lock)).contains("not in package-lock.json")
+    m.remove("devDependencies b")
+    m.insert("dependencies a", "^2.0.0")
+    assert gush.lock.spec_mismatch(m, root_specs(m, lock)).contains("(locked)")
+}
+
+test "upgrades a still-valid v1 tree in place" {
+    let lock = gush.lock.Lock { version: 1, root_name: "p" }
+    lock.entries.push(gush.lock.Entry { path: "node_modules/a", name: "a", version: "1.0.0", resolved: "https://r.example/a/-/a-1.0.0.tgz", integrity: "sha512-a", dependencies: [("b", "^1.0.0")] })
+    lock.entries.push(gush.lock.Entry { path: "node_modules/a/node_modules/b", name: "b", version: "1.5.0", resolved: "https://r.example/b/-/b-1.5.0.tgz", integrity: "sha512-b1" })
+    lock.entries.push(gush.lock.Entry { path: "node_modules/b", name: "b", version: "2.0.0", resolved: "https://r.example/b/-/b-2.0.0.tgz", integrity: "sha512-b2" })
+    let pj = std.bytes.of_str(r#"{ "name": "p", "version": "1.0.0", "dependencies": { "a": "^1.0.0" }, "devDependencies": { "b": "^2.0.0" } }"#)
+    let .Some(text) = upgrade(lock, pj) else {
+        assert false
+        return
+    }
+    assert text.contains("\"lockfileVersion\": 3")
+    assert text.contains("\"node_modules/a/node_modules/b\": {\n        \"version\": \"1.5.0\"")
+    assert text.contains("\"integrity\": \"sha512-b2\",\n        \"dev\": true")
+    // An unsatisfied dependency needs the resolver.
+    lock.entries[0].dependencies = [("b", "^3.0.0")]
+    assert upgrade(lock, pj).is_none()
+}

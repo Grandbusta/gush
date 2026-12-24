@@ -85,6 +85,11 @@ priv fn label(p: Project) -> str {
 /// Runs script `name` with `args` appended, between its `pre` and `post` scripts (npm's
 /// order, stopping at the first failure). Answers the exit status.
 pub fn run_script(p: Project, name: str, args: [str], if_present: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RunError } {
+    run_script_with(p, name, args, if_present, quiet, gush.npmenv.ScriptOptions { command: "run" })?
+}
+
+/// [[run_script]] with npm's script options (`--script-shell`).
+pub fn run_script_with(p: Project, name: str, args: [str], if_present: bool, quiet: bool, so: gush.npmenv.ScriptOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RunError } {
     let all = scripts(p.manifest)
     let body = lookup(all, name)
     if body.is_empty() {
@@ -95,7 +100,7 @@ pub fn run_script(p: Project, name: str, args: [str], if_present: bool, quiet: b
         let hint = if names.is_empty() { "" } else { "\nAvailable: ${std.text.join(names, ", ")}" }
         fail RunError { message: "$msg$hint" }
     }
-    let cwd = std.sys.Fs.resolve(".") ?? p.dir.clone()
+    let ctx = gush.npmenv.context(p.dir, so)
     let steps: Vec<(str, str)> = []
     let pre = lookup(all, "pre$name")
     if !pre.is_empty() { steps.push(("pre$name", pre)) }
@@ -104,7 +109,7 @@ pub fn run_script(p: Project, name: str, args: [str], if_present: bool, quiet: b
     if !post.is_empty() { steps.push(("post$name", post)) }
     for step in steps {
         if !quiet { banner(p, step.0, step.1) }
-        let code = shell(p, step.0, step.1, cwd)?
+        let code = shell(p, step.0, step.1, ctx)?
         if code != 0 { return code }
     }
     0
@@ -158,24 +163,11 @@ pub fn script_path(dir: str, extra: [str]) -> str needs { std.sys.Env } {
     std.text.join(parts, ":")
 }
 
-/// Runs one script line through /bin/sh in the project folder with npm's environment,
-/// attached to this terminal. Answers its exit status (128 + signal when killed).
-priv fn shell(p: Project, event: str, script: str, init_cwd: str) -> u8 needs { std.sys.Env, std.sys.Process } fails { RunError } {
+/// Runs one script line through the script shell (/bin/sh) in the project folder with npm's
+/// environment, attached to this terminal. Answers its exit status (128 + signal when killed).
+priv fn shell(p: Project, event: str, script: str, ctx: gush.npmenv.Ctx) -> u8 needs { std.sys.Env, std.sys.Process } fails { RunError } {
     let argv: Vec<std.bytes.Bytes> = []
-    let words: Vec<str> = [
-        "/usr/bin/env",
-        "PATH=${script_path(p.dir, [])}",
-        "npm_lifecycle_event=$event",
-        "npm_lifecycle_script=$script",
-        "npm_package_name=${p.name}",
-        "npm_package_version=${p.version}",
-        "npm_package_json=${std.path.join(p.dir, "package.json")}",
-        "npm_command=run-script",
-        "npm_config_user_agent=gush/${gush.VERSION}",
-        "INIT_CWD=$init_cwd",
-        "/bin/sh", "-c", script.clone(),
-    ]
-    for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    for w in gush.npmenv.run_argv(ctx, p.dir, p.manifest, event, script) { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
     launch(argv, p.dir)?
 }
 
@@ -201,9 +193,17 @@ pub fn launch(move argv: Vec<std.bytes.Bytes>, cwd: str) -> u8 needs { std.sys.P
 }
 
 /// Runs `command` (a program on the augmented PATH) with `args` in `cwd`.
-pub fn run_bin(dir: str, extra_bins: [str], cwd: str, command: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Process } fails { RunError } {
+pub fn run_bin(dir: str, extra_bins: [str], cwd: str, command: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { RunError } {
+    // npm exec's environment: the script variables, as the `npx` event.
+    let ctx = gush.npmenv.context(dir, gush.npmenv.ScriptOptions { command: "exec" })
+    let manifest = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let line = with_args(command, args)
+    let words: Vec<str> = ["/usr/bin/env", "PATH=${gush.npmenv.path_for(ctx, dir, extra_bins)}"]
+    for v in gush.npmenv.vars(ctx, dir, manifest, []) { words.push(v.clone()) }
+    words.push("npm_lifecycle_event=npx")
+    words.push("npm_lifecycle_script=$line")
+    words.push(command.clone())
     let argv: Vec<std.bytes.Bytes> = []
-    let words: Vec<str> = ["/usr/bin/env", "PATH=${script_path(dir, extra_bins)}", "INIT_CWD=$cwd", "npm_config_user_agent=gush/${gush.VERSION}", command.clone()]
     for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
     for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
     launch(argv, cwd)?

@@ -194,6 +194,7 @@ pub fn edit(text: str, changes: [Change]) -> str fails { ProjectError } {
             }
             if !ch.group.is_empty() {
                 let list = groups.lookup(ch.group) ?? []
+                list.retain { p => p.0 != ch.name }
                 list.push((ch.name.clone(), gush.lockwrite.q(ch.spec)))
                 list.sort_by { a, b => a.0.cmp(b.0) }
                 groups.insert(ch.group.clone(), list)
