@@ -27,8 +27,13 @@ pub struct BunLock {
     pub kinds: Vec<u64> = []
     pub registries: Vec<str> = []
     pub tags: Vec<str> = []
+    /// Per entry: its `bin` as one line of JSON, `dir:<json>` for `binDir`, or "".
+    pub bins_json: Vec<str> = []
     /// The workspaces (and the project, folder "") as bun.lock records them.
     pub workspaces: Vec<Workspace> = []
+    /// `overrides` (name -> spec) and catalogs ((catalog, name, spec); "" is the default).
+    pub overrides: Vec<(str, str)> = []
+    pub catalogs: Vec<(str, str, str)> = []
 }
 
 /// A workspace (or the project, folder "") from bun.lock's `workspaces`.
@@ -130,6 +135,21 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
             ws_deps.push((path, deps))
         }
     }
+    if root.opt_field("overrides")? is .Some(o) {
+        if o.kind()? == std.json.Kind.Object {
+            let it = o
+            while it.next_field()? is .Some(f) {
+                if f.value.kind()? == std.json.Kind.Str { out.overrides.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?)) }
+            }
+        }
+    }
+    if root.opt_field("catalog")? is .Some(c) { read_catalog(c, "", mut out.catalogs)? }
+    if root.opt_field("catalogs")? is .Some(cs) {
+        if cs.kind()? == std.json.Kind.Object {
+            let it = cs
+            while it.next_field()? is .Some(f) { read_catalog(f.value, std.text.from_utf8_slice(f.key_raw) ?? "", mut out.catalogs)? }
+        }
+    }
     if root.opt_field("trustedDependencies")? is .Some(t) {
         out.has_trusted = true
         gush.lock.read_strs(t, mut out.trusted)?
@@ -153,6 +173,7 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
         let mode: u64 = 0
         let reg = ""
         let tag = ""
+        let bin_text = ""
         let ident_text = ""
         let k: u64 = 0
         let it = f.value
@@ -209,10 +230,16 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
             let is_str = x.kind()? == std.json.Kind.Str
             if mode == 0 {
                 if idx == 1 && is_str { reg = x.as_str()? }
-                if idx == 2 && is_obj { read_info(x, mut e)? }
+                if idx == 2 && is_obj {
+                    read_info(x, mut e)?
+                    bin_text = bin_json(x)?
+                }
                 if idx == 3 && is_str { e.integrity = x.as_str()? }
             } else if mode == 2 || mode == 3 || mode == 4 || mode == 5 {
-                if idx == 1 && is_obj { read_info(x, mut e)? }
+                if idx == 1 && is_obj {
+                    read_info(x, mut e)?
+                    bin_text = bin_json(x)?
+                }
                 if mode == 3 && idx == 2 && is_str { tag = x.as_str()? }
                 if mode == 3 && idx == 3 && is_str { e.integrity = x.as_str()? }
                 if mode == 4 && idx == 2 && is_str { e.integrity = x.as_str()? }
@@ -220,20 +247,52 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
         }
         if e.name.is_empty() { continue }
         if mode == 0 {
-            let base = if reg.is_empty() { regs.base_for(e.name) } else if reg.ends_with("/") { reg.clone() } else { "$reg/" }
-            e.resolved = "$base${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
+            if reg.ends_with(".tgz") {
+                // Bun writes the whole tarball URL for packages from another registry.
+                e.resolved = reg.clone()
+            } else {
+                let base = if reg.is_empty() { regs.base_for(e.name) } else if reg.ends_with("/") { reg.clone() } else { "$reg/" }
+                e.resolved = "$base${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
+            }
         }
         out.keys.push(key.clone())
         out.idents.push(ident_text)
         out.kinds.push(mode)
         out.registries.push(reg.clone())
         out.tags.push(tag)
+        out.bins_json.push(bin_text)
         raws.push(Raw { key, entry: move e })
     }
     for r in raws { out.lock.entries.push(r.entry.clone()) }
     for w in ws_deps { for d in w.1 { out.roots.push((w.0.clone(), d.1.clone())) } }
     compute_flags(mut out.lock.entries, ws_deps)
     out
+}
+
+priv fn read_catalog(c: std.json.Cursor, name: str, mut out: Vec<(str, str, str)>) fails { std.json.Bad } {
+    if c.kind()? != std.json.Kind.Object { return }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        if f.value.kind()? == std.json.Kind.Str { out.push((name.clone(), std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?)) }
+    }
+}
+
+/// `bin` / `binDir` of an info object, as Bun writes it on one line.
+priv fn bin_json(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    if v.opt_field("bin")? is .Some(b) {
+        if b.kind()? == std.json.Kind.Str { return gush.bunwrite.json_str(b.as_str()?) }
+        let parts: Vec<str> = []
+        let it = b
+        while it.next_field()? is .Some(f) {
+            if f.value.kind()? == std.json.Kind.Str { parts.push(" ${gush.bunwrite.json_str(std.text.from_utf8_slice(f.key_raw) ?? "")}: ${gush.bunwrite.json_str(f.value.as_str()?)}") }
+        }
+        if parts.is_empty() { return "" }
+        return "{${std.text.join(parts, ",")} }"
+    }
+    if v.opt_field("binDir")? is .Some(d) {
+        if d.kind()? == std.json.Kind.Str { return "dir:${gush.bunwrite.json_str(d.as_str()?)}" }
+    }
+    ""
 }
 
 priv fn read_info(v: std.json.Cursor, mut e: gush.lock.Entry) fails { std.json.Bad } {

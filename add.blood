@@ -24,6 +24,8 @@ pub struct Outcome {
     pub resolved_count: u64 = 0
     pub metadata_requests: u64 = 0
     pub lock_written: bool = false
+    /// The lockfile resolved and written.
+    pub lock_file: str = "package-lock.json"
     /// `name@version` of each package added to package.json.
     pub added: Vec<str> = []
     pub removed: Vec<str> = []
@@ -38,7 +40,8 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     // Changing it stays Bun's job.
     let has_npm_lock = std.sys.Fs.exists(std.path.join(dir, "package-lock.json"))?
     let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else if std.sys.Fs.exists(std.path.join(dir, "yarn.lock"))? { "yarn" } else { "" }
-    if !has_npm_lock && !other.is_empty() {
+    let bun_project = !has_npm_lock && other == "bun"
+    if !has_npm_lock && !other.is_empty() && !bun_project {
         if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
             let file = if other == "bun" { "bun.lock" } else if other == "yarn" { "yarn.lock" } else { "pnpm-lock.yaml" }
             fail err("this project is locked with $file, which gush installs from but doesn't change yet. Use `$other add` / `$other remove` / `$other update`, then `gush install`.")
@@ -120,6 +123,27 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
         std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))?
         text = edited
+    }
+
+    // A Bun project: bun.lock is re-resolved and written the way Bun does it.
+    if bun_project {
+        if req.opts.progress { show("Resolving dependencies…") }
+        let r = gush.bunwrite.relock(dir, req.update && req.targets.is_empty(), req.targets) catch {
+            gush.bunwrite.WriteError { message } => fail err(message)
+        }
+        if req.opts.progress { show("") }
+        out.resolved = r.resolved
+        out.lock_written = r.written
+        out.lock_file = "bun.lock"
+        out.resolved_count = r.packages
+        out.metadata_requests = r.fetched
+        out.summary.warnings.append_move(r.warnings)
+        if req.opts.lockfile_only { return out }
+        let s = gush.install.run(req.opts)?
+        let warnings = std.mem.replace(mut out.summary.warnings, [])
+        out.summary = s
+        out.summary.warnings.append_move(warnings)
+        return out
     }
 
     // 2. Is the lockfile still good?
