@@ -109,6 +109,7 @@ pub fn finish(req: gush.add.Request, move out: gush.add.Outcome) -> gush.add.Out
             out.lock_written = true
         }
         out.resolved = true
+        out.lock_file = "pnpm-lock.yaml"
         out.resolved_count = res.resolved
         out.metadata_requests = res.fetched
         for w in res.warnings { out.summary.warnings.push(w.clone()) }

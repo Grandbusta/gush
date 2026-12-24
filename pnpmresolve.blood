@@ -1449,7 +1449,9 @@ priv fn merge_missing(lists: [Vec<(str, str, bool)>]) -> Vec<(str, str, bool)> {
         let rs = ranges.lookup(n) ?? []
         let uniq: Vec<str> = []
         for r in rs { if !uniq.contains(r) { uniq.push(r.clone()) } }
-        out.push((n.clone(), std.text.join(uniq, " "), opts.lookup(n) ?? false))
+        let merged = intersect_ranges(uniq)
+        if merged.is_empty() { continue }
+        out.push((n.clone(), merged, opts.lookup(n) ?? false))
     }
     out
 }
@@ -2747,4 +2749,58 @@ priv fn build_model(ctx: Ctx, pc: PCtx, directs: [Vec<Addr>], deps_by_project: [
 priv fn spec_of(list: [(str, str)], name: str) -> Option<str> {
     for d in list { if d.0 == name { return .Some(d.1.clone()) } }
     .None
+}
+
+priv fn op_text(o: gush.semver.Op) -> str {
+    match o {
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .Eq => ""
+    }
+}
+
+/// The intersection of ranges as one range (sets distributed: (a||b) (c) = a c || b c);
+/// empty when it can't match anything (pnpm's safeIntersect returning null).
+priv fn intersect_ranges(ranges: [str]) -> str {
+    if ranges.len() == 1 { return ranges[0].clone() }
+    let product: Vec<Vec<gush.semver.Comparator>> = [[]]
+    for r in ranges {
+        let parsed = gush.semver.parse_range(r) catch {
+            gush.semver.BadSemver { .. } => return std.text.join(ranges.to_vec(), " ")
+        }
+        let next: Vec<Vec<gush.semver.Comparator>> = []
+        for a in product {
+            for b in parsed.sets {
+                if next.len() >= 256 { break }
+                let c = a.clone()
+                for x in b { c.push(x.clone()) }
+                next.push(c)
+            }
+        }
+        product = next
+    }
+    let parts: Vec<str> = []
+    for set in product {
+        if !satisfiable(set) { continue }
+        let cs: Vec<str> = []
+        for c in set { cs.push("${op_text(c.op)}${c.v.to_str()}") }
+        parts.push(if cs.is_empty() { "*" } else { std.text.join(cs, " ") })
+    }
+    std.text.join(parts, " || ")
+}
+
+/// Whether some version meets every comparator of a set (lower and upper bounds cross?).
+priv fn satisfiable(set: [gush.semver.Comparator]) -> bool {
+    for lo in set {
+        if lo.op != gush.semver.Op.Ge && lo.op != gush.semver.Op.Gt && lo.op != gush.semver.Op.Eq { continue }
+        for hi in set {
+            if hi.op != gush.semver.Op.Le && hi.op != gush.semver.Op.Lt && hi.op != gush.semver.Op.Eq { continue }
+            let o = gush.semver.compare(lo.v, hi.v)
+            if o == Ordering.Greater { return false }
+            if o == Ordering.Equal && (lo.op == gush.semver.Op.Gt || hi.op == gush.semver.Op.Lt) { return false }
+        }
+    }
+    true
 }

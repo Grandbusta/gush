@@ -24,6 +24,8 @@ pub struct Outcome {
     pub resolved_count: u64 = 0
     pub metadata_requests: u64 = 0
     pub lock_written: bool = false
+    /// The lockfile resolved and written.
+    pub lock_file: str = "package-lock.json"
     /// `name@version` of each package added to package.json.
     pub added: Vec<str> = []
     pub removed: Vec<str> = []

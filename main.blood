@@ -237,7 +237,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             for p in o.added { lines.push("+ $p\n") }
             for p in o.removed { lines.push("- $p\n") }
             if o.resolved {
-                let what = if o.lock_written { "updated package-lock.json" } else { "package-lock.json unchanged" }
+                let what = if o.lock_written { "updated ${o.lock_file}" } else { "${o.lock_file} unchanged" }
                 lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
             }
             if !a.install.lockfile_only { lines.push(report(s, ms)) }
