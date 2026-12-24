@@ -22,7 +22,8 @@ priv fn timeout() -> http.ClientTimeout {
 /// Downloads every URL, keeping up to `max_in_flight` requests open at once, and retries
 /// failures that may be temporary (timeouts, dropped connections, 5xx, 429). Results come
 /// back in the same order as `urls`.
-pub fn get_all(urls: [str], max_in_flight: u64) -> Vec<Result<Vec<u8>, FetchError>> needs { http.Client } {
+/// `auth[i]` is the `Authorization` header for `urls[i]` (empty for none).
+pub fn get_all(urls: [str], auth: [str], max_in_flight: u64) -> Vec<Result<Vec<u8>, FetchError>> needs { http.Client } {
     let out: Vec<Result<Vec<u8>, FetchError>> = []
     for u in urls { out.push(.Err(FetchError { url: u.clone(), reason: "not attempted" })) }
     let pending: Vec<u64> = []
@@ -37,7 +38,15 @@ pub fn get_all(urls: [str], max_in_flight: u64) -> Vec<Result<Vec<u8>, FetchErro
             let r = http.ClientRequest.get(urls[i])
                 .with_max_response_bytes(MAX_TARBALL)
                 .with_timeout(timeout())
-            reqs.push(r)
+            if i < auth.len() && !auth[i].is_empty() {
+                let with_auth = try r.clone().with_header("authorization", auth[i])
+                match move with_auth {
+                    .Ok(a) => reqs.push(a)
+                    .Err(_) => reqs.push(r)
+                }
+            } else {
+                reqs.push(r)
+            }
         }
         let replies = http.Client.execute_all(reqs, width)
         let again: Vec<u64> = []

@@ -1,0 +1,127 @@
+namespace gush.npmrc
+
+/// Registry credentials from `.npmrc` files: URL prefix (`//host/path/`) -> header value.
+pub struct Auth {
+    pub entries: Vec<(str, str)> = []
+}
+
+/// Reads the project's `.npmrc`, then the user's `~/.npmrc` (project settings win).
+pub fn load(project_dir: str) -> Auth needs { std.sys.Fs, std.sys.Env } {
+    let auth = Auth {}
+    let project = std.path.join(project_dir, ".npmrc")
+    parse_into(std.sys.Fs.read_text(project) ?? "", mut auth)
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        parse_into(std.sys.Fs.read_text(std.path.join(home, ".npmrc")) ?? "", mut auth)
+    }
+    auth
+}
+
+/// Adds the `//host/:_authToken=` and `//host/:_auth=` lines of one `.npmrc` text, expanding
+/// `${VAR}` from the environment. Earlier entries for the same prefix win.
+pub fn parse_into(text: str, mut auth: Auth) needs { std.sys.Env } {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("//") { continue }
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let key_view: view str = line[..eq]
+        let key = key_view.to_owned()
+        let rest: view str = line[eq + 1..]
+        let value = expand(unquote(rest.trim()))
+        if value.is_empty() { continue }
+        let header = if key.ends_with(":_authToken") {
+            "Bearer $value"
+        } else if key.ends_with(":_auth") {
+            "Basic $value"
+        } else {
+            continue
+        }
+        let colon = std.text.rfind(key, ":") ?? 0
+        let prefix_view: view str = key[..colon]
+        let prefix = prefix_view.to_owned()
+        if !has_prefix(auth, prefix) {
+            auth.entries.push((prefix, header))
+        }
+    }
+}
+
+priv fn has_prefix(auth: Auth, prefix: str) -> bool {
+    for e in auth.entries {
+        if e.0 == prefix { return true }
+    }
+    false
+}
+
+/// The `Authorization` header for `url`, from the longest matching prefix, or empty.
+pub fn header_for(auth: Auth, url: str) -> str {
+    // Compare without the scheme: "https://host/x" -> "//host/x".
+    let colon = url.find("://") ?? std.u64.MAX
+    if colon == std.u64.MAX { return "" }
+    let tail: view str = url[colon + 1..]
+    let best = ""
+    let best_len: u64 = 0
+    for e in auth.entries {
+        let p = e.0
+        let with_slash = if p.ends_with("/") { p.clone() } else { "$p/" }
+        if tail.starts_with(with_slash) && with_slash.len() > best_len {
+            best = e.1.clone()
+            best_len = with_slash.len()
+        }
+    }
+    best
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        let inner: view str = s[1..s.len() - 1]
+        return inner.to_owned()
+    }
+    s.clone()
+}
+
+/// Replaces `${NAME}` with the environment variable NAME (empty when unset).
+pub fn expand(s: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            let close = s.find_from("}", i + 2) ?? std.u64.MAX
+            if close != std.u64.MAX {
+                let name: view str = s[i + 2..close]
+                out.push(std.sys.Env.var(name.to_owned()) ?? "")
+                i = close + 1
+                continue
+            }
+        }
+        let next = s.floor_char_boundary(i + 1)
+        let step = if next > i { next } else { i + 1 }
+        let piece: view str = s[i..std.num.min(step, s.len())]
+        out.push(piece.to_owned())
+        i = step
+    }
+    out
+}
+
+test "finds the token for a registry" {
+    provide { std.sys.Env.Test } {
+        let a = Auth {}
+        parse_into("""
+            registry=https://npm.example.com/
+            //npm.example.com/:_authToken=abc123
+            //npm.example.com/team/:_authToken="team-token"
+            ; //ignored.example.com/:_authToken=nope
+            """, mut a)
+        assert header_for(a, "https://npm.example.com/x/-/x-1.0.0.tgz") == "Bearer abc123"
+        assert header_for(a, "https://npm.example.com/team/y/-/y-1.0.0.tgz") == "Bearer team-token"
+        assert header_for(a, "https://registry.npmjs.org/z/-/z-1.0.0.tgz") == ""
+    }
+}
+
+test "expands environment variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NPM_TOKEN", "s3cret")
+        assert expand("$${NPM_TOKEN}") == "s3cret"
+        assert expand("a$${MISSING}b") == "ab"
+    }
+}

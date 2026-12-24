@@ -90,8 +90,13 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let desired: Map<str, str> = Map.new()
     let platform = node_platform()
     let arch = node_arch()
-    for e in lock.entries {
+    for locked in lock.entries {
+        let e = locked.clone()
         if e.in_bundle { continue }
+        if e.resolved.is_empty() && !e.link && !e.version.is_empty() {
+            // Some lockfiles leave out `resolved` for registry packages.
+            e.resolved = registry_url(e.name, e.version)
+        }
         if o.omit_dev && e.dev { continue }
         if o.omit_optional && (e.optional || e.dev_optional) && !(e.dev_optional && !o.omit_dev && !e.optional) { continue }
         if !allowed(e.os, platform) || !allowed(e.cpu, arch) {
@@ -162,6 +167,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         queued.insert(w.key.clone())
         fetch.push(w.clone())
     }
+    let auth = gush.npmrc.load(o.dir)
     let salt = std.sys.Clock.now()
     let start: u64 = 0
     while start < fetch.len() {
@@ -170,8 +176,12 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let end = std.num.min(start + BATCH, fetch.len())
         let urls: Vec<str> = []
-        for i in start..end { urls.push(fetch[i].entry.resolved.clone()) }
-        let got = gush.fetch.get_all(urls, o.jobs)
+        let headers: Vec<str> = []
+        for i in start..end {
+            urls.push(fetch[i].entry.resolved.clone())
+            headers.push(gush.npmrc.header_for(auth, fetch[i].entry.resolved))
+        }
+        let got = gush.fetch.get_all(urls, headers, o.jobs)
         let i = start
         for r in move got {
             let w = fetch[i].clone()
@@ -392,6 +402,11 @@ pub fn format_size(n: u64) -> str {
     "$mb.$tenth MB"
 }
 
+/// The public registry's tarball URL for a package version.
+pub fn registry_url(name: str, version: str) -> str {
+    "https://registry.npmjs.org/$name/-/${gush.lock.bare_name(name)}-$version.tgz"
+}
+
 /// Node's name for this OS (`process.platform`).
 pub fn node_platform() -> str {
     match std.os.target() {
@@ -580,6 +595,11 @@ test "dependencies resolve like Node" {
     assert resolve_dep("node_modules/c", "b", m) == "B1"
     assert resolve_dep("node_modules/a/node_modules/x", "b", m) == "B2"
     assert resolve_dep("node_modules/a", "zzz", m) == "-"
+}
+
+test "registry urls" {
+    assert registry_url("@s/b", "1.2.3") == "https://registry.npmjs.org/@s/b/-/b-1.2.3.tgz"
+    assert registry_url("left-pad", "1.3.0") == "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"
 }
 
 test "os and cpu rules follow npm" {
