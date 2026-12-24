@@ -1,0 +1,630 @@
+namespace gush.berrypatch
+
+// Yarn's patch files and how Yarn applies them, ported from @yarnpkg/plugin-patch
+// (sources/tools/parse.ts, apply.ts and PatchFetcher.ts at @yarnpkg/cli/4.18.0; BSD-2-Clause,
+// Copyright (c) 2016-present, Yarn Contributors; the full notice is in berrycompat.blood).
+// Yarn differs from `git apply`: hunks are looked for around their (1-based, used as 0-based)
+// position with unbounded fuzz, lines compare with trailing whitespace ignored, and a file
+// section can carry `semver exclusivity <range>` so it only applies to matching versions
+// (that's how one built-in patch covers every TypeScript release).
+
+priv const CTX: u64 = 0
+priv const DEL: u64 = 1
+priv const INS: u64 = 2
+
+priv const RENAME: u64 = 0
+priv const DELETION: u64 = 1
+priv const CREATION: u64 = 2
+priv const PATCH: u64 = 3
+priv const MODE: u64 = 4
+
+pub struct Part {
+    pub kind: u64 = 0
+    pub lines: Vec<str> = []
+    pub no_eol: bool = false
+}
+
+pub struct Hunk {
+    pub orig_start: u64 = 0
+    pub orig_len: u64 = 0
+    pub new_start: u64 = 0
+    pub new_len: u64 = 0
+    pub parts: Vec<Part> = []
+}
+
+/// One change of a patch file: a rename, deletion, creation, patch or mode change.
+pub struct Effect {
+    pub kind: u64 = 0
+    pub semver: str = ""
+    pub path: str = ""
+    pub to: str = ""
+    pub mode: u64 = 0
+    pub hunks: Vec<Hunk> = []
+}
+
+@derive(Show)
+pub struct PatchError {
+    pub message: str
+}
+
+priv struct Deets {
+    semver: str = ""
+    diff_from: str = ""
+    diff_to: str = ""
+    old_mode: str = ""
+    new_mode: str = ""
+    deleted_mode: str = ""
+    new_file_mode: str = ""
+    rename_from: str = ""
+    rename_to: str = ""
+    from_path: str = ""
+    to_path: str = ""
+    hunks: Vec<Hunk> = []
+}
+
+/// Splits on "\n" like JavaScript's `split(/\n/)` (a trailing newline gives a last "").
+pub fn split_nl(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 10 {
+            let v: view str = s[start..i]
+            out.push(v.to_owned())
+            start = i + 1
+        }
+    }
+    let last: view str = s[start..n]
+    out.push(last.to_owned())
+    out
+}
+
+priv fn after(s: str, n: u64) -> str {
+    if n >= s.len() { return "" }
+    let v: view str = s[n..]
+    v.to_owned()
+}
+
+priv fn parse_num(s: str, at: u64) -> (u64, u64) {
+    let i = at
+    let v: u64 = 0
+    while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        v = v * 10 + (s.byte(i) - 48).to_u64()
+        i += 1
+    }
+    (v, i)
+}
+
+/// `@@ -a,b +c,d @@` (lengths default to 1, starts to at least 1).
+priv fn hunk_header(line: str) -> Hunk fails { PatchError } {
+    let l = line.trim()
+    let bad = PatchError { message: "Bad header line: '$line'" }
+    if !l.starts_with("@@ -") { fail bad }
+    let (a, i1) = parse_num(l, 4)
+    if i1 == 4 { fail bad }
+    let b: u64 = 1
+    let i = i1
+    if i < l.len() && l.byte(i) == 44 {
+        let (x, j) = parse_num(l, i + 1)
+        if j == i + 1 { fail bad }
+        b = x
+        i = j
+    }
+    if i + 2 > l.len() || l.byte(i) != 32 || l.byte(i + 1) != 43 { fail bad }
+    let (c, i2) = parse_num(l, i + 2)
+    if i2 == i + 2 { fail bad }
+    let d: u64 = 1
+    i = i2
+    if i < l.len() && l.byte(i) == 44 {
+        let (x, j) = parse_num(l, i + 1)
+        if j == i + 1 { fail bad }
+        d = x
+        i = j
+    }
+    let rest = after(l, i)
+    if !rest.starts_with(" @@") { fail bad }
+    Hunk { orig_start: std.num.max(a, 1), orig_len: b, new_start: std.num.max(c, 1), new_len: d }
+}
+
+priv fn commit_hunk(mut d: Deets, mut h: Option<Hunk>, mut part: Option<Part>) {
+    let po = std.mem.replace(mut part, .None)
+    match std.mem.replace(mut h, .None) {
+        .Some(hunk) => {
+            match po {
+                .Some(p) => hunk.parts.push(p)
+                .None => {}
+            }
+            d.hunks.push(hunk)
+        }
+        .None => {}
+    }
+}
+
+/// Parses a patch file into its effects, in order.
+pub fn parse(text: str) -> Vec<Effect> fails { PatchError } {
+    let lines = split_nl(text)
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = lines.pop() ?? "" }
+    let files: Vec<Deets> = []
+    let has_hunks: Vec<bool> = []
+    let cur = Deets {}
+    let cur_has_hunks = false
+    let in_hunks = false
+    let hunk: Option<Hunk> = .None
+    let part: Option<Part> = .None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if !in_hunks {
+            if line.starts_with("@@") {
+                in_hunks = true
+                cur_has_hunks = true
+                continue
+            }
+            if line.starts_with("diff --git ") {
+                if !cur.diff_from.is_empty() {
+                    commit_hunk(mut cur, mut hunk, mut part)
+                    files.push(cur)
+                    has_hunks.push(cur_has_hunks)
+                    cur = Deets {}
+                    cur_has_hunks = false
+                }
+                // /^diff --git a\/(.*?) b\/(.*?)\s*$/
+                if !line.starts_with("diff --git a/") { fail PatchError { message: "Bad diff line: $line" } }
+                let body = after(line, 13)
+                let sep = body.find(" b/") ?? std.u64.MAX
+                if sep == std.u64.MAX { fail PatchError { message: "Bad diff line: $line" } }
+                let fv: view str = body[..sep]
+                cur.diff_from = fv.to_owned()
+                cur.diff_to = rtrim(after(body, sep + 3))
+            } else if line.starts_with("old mode ") {
+                cur.old_mode = after(line, 9).trim()
+            } else if line.starts_with("new mode ") {
+                cur.new_mode = after(line, 9).trim()
+            } else if line.starts_with("deleted file mode ") {
+                cur.deleted_mode = after(line, 18).trim()
+            } else if line.starts_with("new file mode ") {
+                cur.new_file_mode = after(line, 14).trim()
+            } else if line.starts_with("rename from ") {
+                cur.rename_from = after(line, 12).trim()
+            } else if line.starts_with("rename to ") {
+                cur.rename_to = after(line, 10).trim()
+            } else if line.starts_with("semver exclusivity ") {
+                cur.semver = after(line, 19).trim()
+            } else if line.starts_with("--- ") {
+                cur.from_path = after(line, 6).trim()
+            } else if line.starts_with("+++ ") {
+                cur.to_path = after(line, 6).trim()
+            }
+            i += 1
+            continue
+        }
+        // Parsing hunks: the first character says what the line is (an empty line is context).
+        let c: u8 = if line.is_empty() { 32 } else { line.byte(0) }
+        if c == 64 {
+            commit_hunk(mut cur, mut hunk, mut part)
+            hunk = .Some(hunk_header(line)?)
+        } else if c == 92 {
+            if !line.starts_with("\\ No newline at end of file") { fail PatchError { message: "Unrecognized pragma in patch file: $line" } }
+            match std.mem.replace(mut part, .None) {
+                .Some(p) => {
+                    p.no_eol = true
+                    part = .Some(p)
+                }
+                .None => fail PatchError { message: "Bad parser state: No newline at EOF pragma encountered without context" }
+            }
+        } else if c == 32 || c == 45 || c == 43 {
+            let kind = if c == 32 { CTX } else if c == 45 { DEL } else { INS }
+            let hh: Hunk = match std.mem.replace(mut hunk, .None) {
+                .Some(h) => h
+                .None => fail PatchError { message: "Bad parser state: Hunk lines encountered before hunk header" }
+            }
+            let cp: Part = match std.mem.replace(mut part, .None) {
+                .Some(p) => {
+                    if p.kind != kind {
+                        hh.parts.push(p)
+                        Part { kind }
+                    } else { p }
+                }
+                .None => Part { kind }
+            }
+            cp.lines.push(after(line, 1))
+            part = .Some(cp)
+            hunk = .Some(hh)
+        } else {
+            // Not a hunk line: back to headers.
+            in_hunks = false
+            commit_hunk(mut cur, mut hunk, mut part)
+            files.push(cur)
+            has_hunks.push(cur_has_hunks)
+            cur = Deets {}
+            cur_has_hunks = false
+            continue
+        }
+        i += 1
+    }
+    commit_hunk(mut cur, mut hunk, mut part)
+    files.push(cur)
+    has_hunks.push(cur_has_hunks)
+    for f in files {
+        for h in f.hunks { verify(h)? }
+    }
+    interpret(files)?
+}
+
+priv fn verify(h: Hunk) fails { PatchError } {
+    let o: u64 = 0
+    let p: u64 = 0
+    for part in h.parts {
+        if part.kind == CTX { o += part.lines.len(); p += part.lines.len() }
+        else if part.kind == DEL { o += part.lines.len() }
+        else { p += part.lines.len() }
+    }
+    if o != h.orig_len || p != h.new_len {
+        fail PatchError { message: "hunk header integrity check failed (expected @@ +${h.orig_len} +${h.new_len} @@, got @@ +$o +$p @@)" }
+    }
+}
+
+/// Yarn's getPath: the path made relative to the package root.
+priv fn get_path(p: str) -> str {
+    let n = std.path.normalize("/$p")
+    let out = n.clone()
+    while out.starts_with("/") { out = after(out, 1) }
+    out
+}
+
+priv fn file_mode(m: str) -> u64 fails { PatchError } {
+    let v: u64 = 0
+    for i in 0..m.len() {
+        let b = m.byte(i)
+        if b < 48 || b > 55 { break }
+        v = v * 8 + (b - 48).to_u64()
+    }
+    let mode = v & 0o777
+    if mode != 0o644 && mode != 0o755 { fail PatchError { message: "Unexpected file mode string: $m" } }
+    mode
+}
+
+priv fn interpret(files: [Deets]) -> Vec<Effect> fails { PatchError } {
+    let out: Vec<Effect> = []
+    for f in files {
+        let kind = if !f.rename_from.is_empty() { RENAME }
+            else if !f.deleted_mode.is_empty() { DELETION }
+            else if !f.new_file_mode.is_empty() { CREATION }
+            else if !f.hunks.is_empty() { PATCH }
+            else { MODE }
+        let dest = ""
+        if kind == RENAME {
+            if f.rename_to.is_empty() { fail PatchError { message: "Bad parser state: rename from & to not given" } }
+            out.push(Effect { kind: RENAME, semver: f.semver.clone(), path: get_path(f.rename_from), to: get_path(f.rename_to) })
+            dest = f.rename_to.clone()
+        } else if kind == DELETION {
+            let p = if !f.diff_from.is_empty() { f.diff_from.clone() } else { f.from_path.clone() }
+            if p.is_empty() { fail PatchError { message: "Bad parse state: no path given for file deletion" } }
+            let e = Effect { kind: DELETION, semver: f.semver.clone(), path: get_path(p), mode: file_mode(f.deleted_mode)? }
+            if !f.hunks.is_empty() { e.hunks.push(f.hunks[0].clone()) }
+            out.push(e)
+        } else if kind == CREATION {
+            let p = if !f.diff_to.is_empty() { f.diff_to.clone() } else { f.to_path.clone() }
+            if p.is_empty() { fail PatchError { message: "Bad parse state: no path given for file creation" } }
+            let e = Effect { kind: CREATION, semver: f.semver.clone(), path: get_path(p), mode: file_mode(f.new_file_mode)? }
+            if !f.hunks.is_empty() { e.hunks.push(f.hunks[0].clone()) }
+            out.push(e)
+        } else {
+            dest = if !f.to_path.is_empty() { f.to_path.clone() } else { f.diff_to.clone() }
+        }
+        if !dest.is_empty() && !f.old_mode.is_empty() && !f.new_mode.is_empty() && f.old_mode != f.new_mode {
+            out.push(Effect { kind: MODE, semver: f.semver.clone(), path: get_path(dest), mode: file_mode(f.new_mode)? })
+        }
+        if !dest.is_empty() && !f.hunks.is_empty() {
+            out.push(Effect { kind: PATCH, semver: f.semver.clone(), path: get_path(dest), hunks: f.hunks.clone() })
+        }
+    }
+    if out.is_empty() { fail PatchError { message: "Unable to parse patch file: No changes found. Make sure the patch is a valid UTF8 encoded string" } }
+    out
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 13 || b == 10 || b == 11 || b == 12 }
+
+priv fn rtrim(s: str) -> str {
+    let e = s.len()
+    while e > 0 && is_ws(s.byte(e - 1)) { e -= 1 }
+    let v: view str = s[..e]
+    v.to_owned()
+}
+
+/// Lines compare with trailing whitespace ignored.
+priv fn lines_equal(a: str, b: str) -> bool {
+    let ea = a.len()
+    while ea > 0 && is_ws(a.byte(ea - 1)) { ea -= 1 }
+    let eb = b.len()
+    while eb > 0 && is_ws(b.byte(eb - 1)) { eb -= 1 }
+    if ea != eb { return false }
+    for i in 0..ea { if a.byte(i) != b.byte(i) { return false } }
+    true
+}
+
+priv struct Mod {
+    kind: u64 = 0
+    index: u64 = 0
+    del: u64 = 0
+    ins: Vec<str> = []
+}
+
+priv const SPLICE: u64 = 0
+priv const POP: u64 = 1
+priv const PUSH: u64 = 2
+
+priv fn evaluate(h: Hunk, file: [str], at: u64) -> Option<Vec<Mod>> {
+    let out: Vec<Mod> = []
+    let off = at
+    for part in h.parts {
+        if part.kind == INS {
+            out.push(Mod { kind: SPLICE, index: off, ins: part.lines.clone() })
+            if part.no_eol { out.push(Mod { kind: POP }) }
+            continue
+        }
+        for l in part.lines {
+            if off >= file.len() || !lines_equal(file[off], l) { return .None }
+            off += 1
+        }
+        if part.kind == DEL {
+            out.push(Mod { kind: SPLICE, index: off - part.lines.len(), del: part.lines.len() })
+            if part.no_eol { out.push(Mod { kind: PUSH }) }
+        }
+    }
+    .Some(out)
+}
+
+/// Applies one file's hunks to its text, or says which hunk didn't match.
+pub fn patch_text(text: str, hunks: [Hunk]) -> Result<str, u64> {
+    let file = split_nl(text)
+    let all: Vec<Mod> = []
+    let fixup: i64 = 0
+    let frozen: i64 = 0
+    let n = file.len().to_i64()
+    let hi: u64 = 0
+    for h in hunks {
+        let first = std.num.max(frozen, h.new_start.to_i64() + fixup)
+        let max_prefix = std.num.max(0, first - frozen)
+        let max_suffix = std.num.max(0, n - first - h.orig_len.to_i64())
+        let max_fuzz = std.num.max(max_prefix, max_suffix)
+        let offset: i64 = 0
+        let location: i64 = 0
+        let found: Option<Vec<Mod>> = .None
+        while offset <= max_fuzz {
+            if offset <= max_prefix {
+                location = first - offset
+                if location >= 0 {
+                    found = evaluate(h, file, location.to_u64())
+                    if found.is_some() {
+                        offset = 0 - offset
+                        break
+                    }
+                }
+            }
+            if offset <= max_suffix {
+                location = first + offset
+                found = evaluate(h, file, location.to_u64())
+                if found.is_some() { break }
+            }
+            offset += 1
+        }
+        let .Some(mods) = found else { return .Err(hi) }
+        for m in move mods { all.push(m) }
+        fixup += offset
+        frozen = location + h.orig_len.to_i64()
+        hi += 1
+    }
+    // The splices come in file order; pops and pushes act on the end.
+    let out: Vec<str> = []
+    let tail: Vec<u64> = []
+    let cursor: u64 = 0
+    for m in all {
+        if m.kind == SPLICE {
+            while cursor < m.index && cursor < file.len() {
+                out.push(file[cursor].clone())
+                cursor += 1
+            }
+            for l in m.ins { out.push(l.clone()) }
+            cursor += m.del
+        } else {
+            tail.push(m.kind)
+        }
+    }
+    while cursor < file.len() {
+        out.push(file[cursor].clone())
+        cursor += 1
+    }
+    for t in tail {
+        if t == POP { let _ = out.pop() ?? "" } else { out.push("") }
+    }
+    .Ok(std.text.join(out, "\n"))
+}
+
+/// Yarn's semverUtils.satisfiesWithPrereleases: prereleases count, and failing that the
+/// version and range are compared without their prerelease parts.
+pub fn satisfies_pre(range: str, version: str) -> bool {
+    let r = gush.semver.parse_range(range) catch { gush.semver.BadSemver { .. } => return false }
+    let v = gush.semver.parse(version) catch { gush.semver.BadSemver { .. } => return false }
+    for set in r.sets {
+        let ok = true
+        for c in set { if !cmp_ok(c.op, gush.semver.compare(v, c.v)) { ok = false } }
+        if ok { return true }
+    }
+    let bare = gush.semver.Version { major: v.major, minor: v.minor, patch: v.patch }
+    for set in r.sets {
+        let ok = true
+        for c in set {
+            let cv = gush.semver.Version { major: c.v.major, minor: c.v.minor, patch: c.v.patch }
+            if !cmp_ok(c.op, gush.semver.compare(bare, cv)) { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn cmp_ok(op: gush.semver.Op, o: Ordering) -> bool {
+    match op {
+        .Lt => o == Ordering.Less
+        .Le => o != Ordering.Greater
+        .Gt => o == Ordering.Greater
+        .Ge => o != Ordering.Less
+        .Eq => o == Ordering.Equal
+    }
+}
+
+/// The state of one file while a patch is being applied (nothing is written until the whole
+/// patch applies, so a failed optional patch leaves the package as it was).
+priv struct Staged {
+    exists: bool = false
+    text: str = ""
+    exec: bool = false
+}
+
+priv fn staged(mut files: Map<str, Staged>, dir: str, rel: str) -> Option<Staged> needs { std.sys.Fs } {
+    if files.lookup(rel) is .Some(s) {
+        if s.exists { return .Some(s) }
+        return .None
+    }
+    let full = std.path.join(dir, rel)
+    let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .None }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let s = Staged { exists: true, text, exec: (st.mode.to_u32() & 0o100) != 0 }
+    files.insert(rel.clone(), s.clone())
+    .Some(s)
+}
+
+/// How applying a patch went: `failed` is "" on success; `fallback` says the failure is one
+/// Yarn tolerates for optional patches (a hunk that doesn't match, a missing file).
+pub struct Outcome {
+    pub failed: str = ""
+    pub fallback: bool = false
+}
+
+/// Applies `text` (a patch file) to the package unpacked in `dir`, as Yarn does for a package
+/// of version `version`. Nothing changes unless every effect applies.
+pub fn apply(dir: str, text: str, version: str) -> Outcome needs { std.sys.Fs, gush.store.Sys } {
+    let effects = parse(text) catch { PatchError { message } => return Outcome { failed: message } }
+    let files: Map<str, Staged> = Map.new()
+    let order: Vec<str> = []
+    for e in effects {
+        if !e.semver.is_empty() && !version.is_empty() && !satisfies_pre(e.semver, version) { continue }
+        if e.kind == DELETION {
+            let .Some(_) = staged(mut files, dir, e.path) else { return missing(e.path) }
+            files.insert(e.path.clone(), Staged {})
+            order.push(e.path.clone())
+        } else if e.kind == RENAME {
+            let .Some(s) = staged(mut files, dir, e.path) else { return missing(e.path) }
+            files.insert(e.path.clone(), Staged {})
+            files.insert(e.to.clone(), s)
+            order.push(e.path.clone())
+            order.push(e.to.clone())
+        } else if e.kind == CREATION {
+            let body = if e.hunks.is_empty() || e.hunks[0].parts.is_empty() { "" } else {
+                let p0 = e.hunks[0].parts[0].clone()
+                let t = std.text.join(p0.lines, "\n")
+                if !p0.no_eol { t.push("\n") }
+                t
+            }
+            files.insert(e.path.clone(), Staged { exists: true, text: body, exec: (e.mode & 0o100) != 0 })
+            order.push(e.path.clone())
+        } else if e.kind == PATCH {
+            let .Some(s) = staged(mut files, dir, e.path) else { return missing(e.path) }
+            match patch_text(s.text, e.hunks) {
+                .Ok(t) => {
+                    files.insert(e.path.clone(), Staged { exists: true, text: t, exec: s.exec })
+                    order.push(e.path.clone())
+                }
+                .Err(h) => return Outcome { failed: "${e.path}: Cannot apply hunk #${h + 1}", fallback: true }
+            }
+        } else {
+            // Yarn only changes the mode when the file's executable bit already agrees.
+            let .Some(s) = staged(mut files, dir, e.path) else { return missing(e.path) }
+            let want = (e.mode & 0o100) != 0
+            if want == s.exec {
+                files.insert(e.path.clone(), Staged { exists: true, text: s.text.clone(), exec: want })
+                order.push(e.path.clone())
+            }
+        }
+    }
+    let done: Set<str> = []
+    for rel in order {
+        if !done.insert(rel.clone()) { continue }
+        let s = files.lookup(rel) ?? Staged {}
+        let full = std.path.join(dir, rel)
+        let r = try {
+            if !s.exists {
+                if std.sys.Fs.exists(full)? { std.sys.Fs.remove(full)? }
+            } else {
+                std.sys.Fs.make_dir_all(std.path.parent(full) ?? dir.clone())?
+                std.sys.Fs.write_atomic(full, std.bytes.of_str(s.text))?
+                if s.exec { gush.store.make_executable(full) }
+            }
+        }
+        if r is .Err(_) { return Outcome { failed: "could not write $rel" } }
+    }
+    Outcome {}
+}
+
+priv fn missing(p: str) -> Outcome {
+    Outcome { failed: "ENOENT: no such file or directory, $p", fallback: true }
+}
+
+/// Yarn's built-in patch for a `optional!builtin<compat/NAME>` reference ("" if unknown).
+pub fn builtin(name: str) -> str {
+    let packed = gush.berrycompat.packed(name)
+    if packed.is_empty() { return "" }
+    let r: Option<str> = try {
+        let z = std.enc.base64_decode_vec(std.bytes.of_str(packed), std.enc.Base64.Standard)?
+        let raw = std.compress.zstd.decompress(z, 64_000_000)?
+        std.text.from_utf8(raw)?
+    }
+    r ?? ""
+}
+
+/// A short fingerprint of a built-in patch (it keys the patched copy in the store).
+pub fn builtin_id(name: str) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(gush.berrycompat.packed(name)))[..])
+    let v: view str = h[..16]
+    v.to_owned()
+}
+
+/// Applies Yarn's built-in patch `name` to the package in `dir`. These patches are optional:
+/// one that doesn't apply leaves the package as it was. Returns "" or a hard error.
+pub fn apply_builtin(dir: str, name: str, version: str) -> str needs { std.sys.Fs, gush.store.Sys } {
+    let text = builtin(name)
+    if text.is_empty() { return "" }
+    let o = apply(dir, text, version)
+    if o.failed.is_empty() || o.fallback { return "" }
+    o.failed
+}
+
+test "split_nl keeps a trailing empty line" {
+    let v = split_nl("a\nb\n")
+    assert v.len() == 3
+    assert v[2] == ""
+}
+
+test "hunks apply with fuzz and trailing whitespace ignored" {
+    let p = "diff --git a/f.js b/f.js\n--- a/f.js\n+++ b/f.js\n@@ -2,3 +2,3 @@\n b\n-c\n+C\n d\n"
+    let effects = parse(p) catch { PatchError { .. } => [] }
+    assert effects.len() == 1
+    let r = patch_text("x\ny\na\nb  \nc\nd\ne", effects[0].hunks)
+    assert r is .Ok(_)
+    if r is .Ok(t) { assert t == "x\ny\na\nb  \nC\nd\ne" }
+}
+
+test "semver exclusivity picks sections by version" {
+    assert satisfies_pre(">=3.2 <3.5", "3.4.1")
+    assert !satisfies_pre(">=3.2 <3.5", "3.5.0")
+    assert satisfies_pre("^5", "5.9.0-beta")
+}
+
+test "built-in patches decode" {
+    let t = builtin("resolve")
+    assert t.starts_with("diff --git a/lib/normalize-options.js")
+    assert builtin("left-pad") == ""
+}

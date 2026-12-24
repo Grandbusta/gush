@@ -239,7 +239,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let final_key = key.clone()
         let (patch_id, patch_rel) = if e.link { ("", "") } else if !e.patch_file.is_empty() { (e.patch_file.clone(), e.patch_file.clone()) } else { patch_for(patches, e.name, e.version) }
         let patch_abs = ""
-        if !patch_rel.is_empty() {
+        if patch_rel.starts_with("yarn-builtin:") {
+            // Yarn's built-in compatibility patches (embedded; see berrypatch.blood).
+            patch_abs = patch_rel.clone()
+            final_key = "$key-patch-${gush.berrypatch.builtin_id(builtin_name(patch_rel))}"
+        } else if !patch_rel.is_empty() {
             patch_abs = std.path.join(std.sys.Fs.resolve(o.dir) ?? o.dir.clone(), patch_rel)
             let data = std.sys.Fs.read(patch_abs) catch {
                 std.sys.IoError { .. } => fail InstallError { message: "${e.name}@${e.version}: patch file $patch_rel (from patchedDependencies) is missing" }
@@ -276,7 +280,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 
     // 2. Compare with what the last install left behind.
     let modules = std.path.join(o.dir, "node_modules")
-    let state_path = std.path.join(modules, STATE_FILE)
+    let state_path = if lock.state_file.is_empty() { std.path.join(modules, STATE_FILE) } else { std.path.join(o.dir, lock.state_file) }
     let old: Map<str, str> = Map.new()
     let old_node = ""
     if std.sys.Fs.exists(state_path)? {
@@ -478,7 +482,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let tmp = std.path.join(tmp_root, "patch-${w.key}-$salt")
         if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
         gush.store.copy_tree(base, tmp)?
-        let problem = apply_patch(tmp, w.patch)
+        let problem = if w.patch.starts_with("yarn-builtin:") { gush.berrypatch.apply_builtin(tmp, builtin_name(w.patch), w.entry.version) } else { apply_patch(tmp, w.patch) }
         if !problem.is_empty() {
             let _ = try std.sys.Fs.remove_tree(tmp)
             fail InstallError { message: "could not apply ${w.patch_rel} to ${w.entry.name}@${w.entry.version}: $problem" }
@@ -596,6 +600,12 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
+    for af in lock.after_files {
+        let f = std.path.join(o.dir, af.0)
+        std.sys.Fs.make_dir_all(std.path.parent(f) ?? o.dir.clone())?
+        std.sys.Fs.write_atomic(f, std.bytes.of_str(af.1))?
+    }
+
     // 6. Install scripts: deepest packages first, packages at one depth side by side,
     //    then the project's own.
     if scripts_asked && !cross.is_empty() { sum.warnings.push("install scripts were not run: $cross") }
@@ -617,7 +627,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 let pkg_dir = std.path.join(o.dir, w.entry.path)
                 let plan = lifecycle_plan(pkg_dir, ["preinstall", "install", "postinstall"], true)
                 if plan.is_empty() { continue }
-                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone() }, plan))
+                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone(), node_options: lock.node_options.clone() }, plan))
                 who.push(at - 1)
                 sum.scripts += plan.len()
             }
@@ -652,7 +662,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
 
     // 7. Remember what is installed, for the next run.
-    std.sys.Fs.make_dir_all(modules)?
+    std.sys.Fs.make_dir_all(std.path.parent(state_path) ?? modules.clone())?
     let state_node_id = if o.ignore_scripts { old_node } else { node_id.clone() }
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state_node(desired, state_node_id)))?
     remember(o.dir, wants, desired, node_id)
@@ -914,7 +924,7 @@ priv fn root_store() -> str needs { std.sys.Env } { gush.store.root() }
 /// ports of Yarn's virtual-package resolution, tree building and hoister; tarball URLs and
 /// integrity from the registry (Yarn's own checksums are of its zip archives, so they can't
 /// check a registry tarball), cached for good.
-priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let rc = std.sys.Fs.read_text(std.path.join(o.dir, ".yarnrc.yml")) ?? ""
     let linker = "pnp"
     for raw in rc.lines() {
@@ -924,9 +934,10 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
             linker = v.to_owned().trim().replace("\"", "").replace("'", "")
         }
     }
-    if linker != "node-modules" {
-        fail InstallError { message: "this Yarn project uses nodeLinker: $linker. gush installs node_modules, so it needs `nodeLinker: node-modules` in .yarnrc.yml." }
+    if linker != "node-modules" && linker != "pnp" && linker != "pnpm" {
+        fail InstallError { message: "this Yarn project uses nodeLinker: $linker, which gush doesn't support (it supports node-modules, pnp and pnpm)." }
     }
+    if linker != "pnp" { remove_pnp_files(o.dir, rc)? }
     let lock = gush.berrylock.parse(std.bytes.of_str(text)) catch {
         gush.berrylock.BerryError { message } => fail InstallError { message }
     }
@@ -947,14 +958,20 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         let c = std.json.Cursor.new(pj)
         gush.lock.read_spec_pairs(c, "resolutions", mut rules)?
     }
+    gush.berrylock.normalize(mut lock, gush.berrylock.builtin_extensions())
     gush.berrylock.apply_resolutions(mut lock, rules, root_loc)
+    gush.berrylock.apply_compat_patches(mut lock)
+    gush.berrylock.bind_local(mut lock)
     let ws_locs: Vec<str> = [root_loc.clone()]
     let folders: Map<str, str> = Map.new()
     folders.insert(root_loc.clone(), "")
     let ws: Vec<(str, str, Vec<str>)> = []
     let root_pk = lock.by_loc.lookup(root_loc) ?? 0
     ws.push((root_loc.clone(), "", peer_list(lock.pkgs[root_pk])))
-    for folder in gush.project.expand_workspaces(o.dir, gush.project.workspace_globs(pj)) {
+    // Yarn's project.workspaces: the project, then the matched folders in sorted order.
+    let ws_folders = gush.project.expand_workspaces(o.dir, gush.project.workspace_globs(pj))
+    ws_folders.sort()
+    for folder in ws_folders {
         let .Some(loc) = by_folder.lookup(folder) else {
             fail InstallError { message: "package.json and yarn.lock are out of sync: workspace $folder is not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
         }
@@ -964,13 +981,19 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         ws.push((loc.clone(), folder.clone(), peer_list(lock.pkgs[pk])))
     }
     gush.berrylock.resolve_virtuals(mut lock, ws_locs)
+    if linker == "pnp" { return berry_pnp(o, rc, lock, ws_locs, folders, pj)? }
+    if linker == "pnpm" { return berry_pnpm(o, rc, lock, folders, root_loc, pj)? }
     ws = gush.berrylock.workspace_order(lock, root_loc, ws)
     let tree = gush.berrylock.build_tree(lock, root_loc, ws, (node_platform(), node_arch(), node_libc()))
     let dbg = std.sys.Env.var("GUSH_DEBUG_HOIST") ?? ""
     if !dbg.is_empty() { for n in dbg.split(",") { tree.debug_names.push(n.clone()) } }
     let hoisted = gush.berrylock.hoist(tree)
     for l in hoisted.debug { std.sys.Stdio.eprintln(l) }
-    let placed = gush.berrylock.places(hoisted, lock, folders)
+    let soft_dirs = soft_folders(lock, folders)
+    let place_folders: Map<str, str> = Map.new()
+    folders.for_each { k, v => place_folders.insert(k.clone(), v.clone()) }
+    soft_dirs.for_each { k, v => place_folders.insert(k.clone(), v.clone()) }
+    let placed = gush.berrylock.places(hoisted, lock, place_folders)
     // Other platforms' packages, and everything inside them, are left out.
     let platform = node_platform()
     let arch = node_arch()
@@ -996,10 +1019,17 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let wanted: Vec<(str, str)> = []
     let seen: Set<str> = []
     let sources: Map<str, (str, str, str)> = Map.new()
+    let local_dist: Map<str, (str, str)> = Map.new()
     for pl in kept {
-        if !pl.soft_target.is_empty() || sources.contains(pl.locator) { continue }
+        if !pl.soft_target.is_empty() || sources.contains(pl.locator) || place_folders.contains(pl.locator) { continue }
         let pk = lock.by_loc.lookup(pl.locator) ?? 0
         let p = lock.pkgs[pk].clone()
+        let other = berry_other_source(o, p, folders)?
+        if !other.0.is_empty() {
+            local_dist.insert(pl.locator.clone(), other)
+            sources.insert(pl.locator.clone(), (p.name.clone(), p.version.clone(), ""))
+            continue
+        }
         let (base_name, base_version, patch) = berry_source(p) catch {
             InstallError { message } => fail InstallError { message }
         }
@@ -1020,17 +1050,22 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let _r: Option<()> = try {
         gush.lock.read_specs(std.json.Cursor.new(pj), mut out.root_specs)?
     }
+    let deps_meta = read_dependencies_meta(pj)
+    let scripts_on = yarn_scripts_default(rc, pj)
     for pl in kept {
-        if !pl.soft_target.is_empty() || pl.soft_target == "" && folders.contains(pl.locator) {
-            let target = folders.lookup(pl.locator) ?? pl.soft_target.clone()
+        if !pl.soft_target.is_empty() || pl.soft_target == "" && place_folders.contains(pl.locator) {
+            let target = place_folders.lookup(pl.locator) ?? pl.soft_target.clone()
             out.entries.push(gush.lock.Entry { path: pl.path.clone(), name: pl.name.clone(), link: true, resolved: target })
             continue
         }
         let src = sources.lookup(pl.locator) ?? ("", "", "")
-        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let d = local_dist.lookup(pl.locator) ?? dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        // Yarn builds a package when scripts are enabled or dependenciesMeta says `built: true`.
+        let bpk = lock.by_loc.lookup(pl.locator) ?? 0
+        let (built, _) = dependency_meta(deps_meta, lock.pkgs[bpk].name, lock.pkgs[bpk].version)
         out.entries.push(gush.lock.Entry {
             path: pl.path.clone(), name: src.0.clone(), version: src.1.clone(),
-            resolved: d.0.clone(), integrity: d.1.clone(), has_install_script: true, patch_file: src.2.clone(),
+            resolved: d.0.clone(), integrity: d.1.clone(), has_install_script: built != "false" && (scripts_on || built == "true"), patch_file: src.2.clone(),
         })
     }
     let all_targets: Set<str> = []
@@ -1039,6 +1074,20 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         for b in lock.pkgs[pk].bins { let _ = all_targets.insert("${pl.path}/${b.1}") }
     }
     out.bin_links = gush.berrylock.bin_links(lock, kept, all_targets)
+    // Each workspace's own commands go in its own node_modules/.bin (Yarn's location tree has
+    // the workspace folders as roots), over any dependency's command of the same name.
+    folders.for_each { wloc, wfolder =>
+        let wpk = lock.by_loc.lookup(wloc) ?? std.u64.MAX
+        if wpk != std.u64.MAX {
+            for b in lock.pkgs[wpk].bins {
+                if b.1.is_empty() { continue }
+                let target = std.path.normalize(if wfolder.is_empty() { b.1.clone() } else { "$wfolder/${b.1}" })
+                if !(std.sys.Fs.exists(std.path.join(o.dir, target)) ?? false) { continue }
+                out.bin_links.push((if wfolder.is_empty() { "node_modules/.bin" } else { "$wfolder/node_modules/.bin" }, b.0.clone(), target))
+            }
+        }
+    }
+    out.after_files.push(("node_modules/.yarn-state.yml", gush.berrylock.yarn_state(root_loc, kept, out.bin_links)))
     out
 }
 
@@ -1049,8 +1098,8 @@ priv fn peer_list(p: gush.berrylock.BPkg) -> Vec<str> {
 }
 
 /// A Berry package's registry source (name, version) and patch file ("" if none). Yarn's
-/// built-in compatibility patches (`optional!builtin<...>`) only matter under Plug'n'Play and
-/// are not applied.
+/// built-in compatibility patches (`optional!builtin<compat/...>`) come back as
+/// `yarn-builtin:<name>`.
 priv fn berry_source(p: gush.berrylock.BPkg) -> (str, str, str) fails { InstallError } {
     let r = gush.berrylock.devirtualize(p.reference)
     if r.starts_with("npm:") {
@@ -1078,7 +1127,9 @@ priv fn berry_source(p: gush.berrylock.BPkg) -> (str, str, str) fails { InstallE
         let (bn, br) = gush.berrylock.split_locator(base)
         if !br.starts_with("npm:") { fail InstallError { message: "${p.locator}: gush only patches registry packages" } }
         let ver_view: view str = br[4..]
-        let file = if patch_path.contains("builtin<") { "" }
+        let file = if patch_path.starts_with("optional!builtin<compat/") || patch_path.starts_with("builtin<compat/") {
+                "yarn-builtin:${patch_path.replace("optional!", "").replace("builtin<compat/", "").replace(">", "")}" }
+            else if patch_path.contains("builtin<") { "" }
             else if patch_path.starts_with("~/") { let x: view str = patch_path[2..]
                 x.to_owned() }
             else { std.path.normalize(patch_path) }
@@ -1111,6 +1162,12 @@ pub fn read_patches(manifest: [u8]) -> Vec<(str, str)> {
         }
     }
     out
+}
+
+/// `yarn-builtin:typescript` -> `typescript`.
+priv fn builtin_name(marker: str) -> str {
+    let v: view str = marker[13..]
+    v.to_owned()
 }
 
 /// The patch for `name@version`: an exact `name@version` entry first, then a `name@range`
@@ -1524,6 +1581,7 @@ priv struct ScriptEnv {
     pub version: str = ""
     /// More PATH entries (npm's bundled node-gyp), or empty.
     pub extra_path: str = ""
+    pub node_options: str = ""
 }
 
 /// One shell command that runs a package's lifecycle scripts in order, stopping at the
@@ -1542,6 +1600,7 @@ priv fn script_command(env: ScriptEnv, plan: [(str, str)]) -> std.sys.Command ne
     std.sys.arg(mut cmd, "npm_package_version=${env.version}")
     std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
     std.sys.arg(mut cmd, "INIT_CWD=${env.root}")
+    if !env.node_options.is_empty() { std.sys.arg(mut cmd, "NODE_OPTIONS=${env.node_options}") }
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)

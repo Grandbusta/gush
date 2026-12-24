@@ -188,13 +188,24 @@ it pins, laid out the way that Yarn would:
 - **Yarn 1:** the lockfile doesn't record where packages go, so Gush runs a port of Yarn 1's
   hoister (with its peer-dependency resolution and `.bin` linking) on the same inputs. On immer
   the result is identical to Yarn 1.22's: 1,529 packages and 240 commands, 7× faster warm.
-- **Yarn 2–4** with `nodeLinker: node-modules`: ports of Yarn's virtual-package (peer)
-  resolution, its hoister and its linker, with `resolutions` and `.yarn/patches`. Downloads are
-  checked against the registry's integrity (Yarn's own checksums are of its zip archives).
-  On jest: the same 2,155 packages, 70 workspace links and 123 commands as Yarn 4.18, 5× faster
-  warm. Yarn's built-in compatibility patches (for TypeScript, fsevents and resolve, used by
-  Plug'n'Play) are not applied, so those few packages keep their published files.
-  Plug'n'Play projects aren't supported.
+- **Yarn 2–4**: ports of Yarn's package normalization (package extensions, implied `@types`
+  peers), virtual-package (peer) resolution, `resolutions`, `.yarn/patches` and Yarn's built-in
+  compatibility patches (TypeScript, fsevents, resolve), applied with Yarn's own patch algorithm.
+  Downloads are checked against the registry's integrity (Yarn's checksums are of its zip
+  archives). `link:`, `portal:`, `file:` (folders and tarballs) and git sources work; `exec:`
+  doesn't. All three linkers:
+  - `nodeLinker: node-modules`: Yarn's hoister and linker. On jest: the same 2,155 packages
+    (file for file), 70 workspace links and 123 commands as Yarn 4.18, 5× faster warm, plus
+    `node_modules/.yarn-state.yml`, so a later `yarn install` has nothing to relink.
+  - `nodeLinker: pnp` (Yarn's default): `.pnp.cjs` and `.pnp.loader.mjs` with Yarn's own
+    runtime. Gush's store stands in for Yarn's global cache (unpacked, so no zip layer), and the
+    packages Yarn unplugs (build scripts, native files, `dependenciesMeta`) go to
+    `.yarn/unplugged`. On jest the package map is the same as Yarn 4.18's apart from where cached
+    packages live (2,686 entries), and all 9,931 dependency edges resolve to the same packages.
+  - `nodeLinker: pnpm`: `node_modules/.store/<package>/package` with links beside it, and
+    `.package-map.json`, as Yarn writes them.
+  Build scripts follow Yarn: off by default from Yarn 4.14 (`enableScripts`), on for
+  `dependenciesMeta.<name>.built: true`.
 
 To change dependencies, use `yarn add` / `yarn remove`.
 
