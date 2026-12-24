@@ -1,0 +1,187 @@
+namespace gush.add
+
+/// What `gush install` / `add` / `remove` / `update` should do.
+pub struct Request {
+    pub opts: gush.install.Options = gush.install.Options {}
+    /// Packages to add, as typed (`react`, `react@^18`, `@types/node@22`).
+    pub adds: Vec<str> = []
+    /// Packages to remove.
+    pub removes: Vec<str> = []
+    /// The group added packages go to.
+    pub group: str = "dependencies"
+    /// Save exact versions instead of `^` ranges.
+    pub exact: bool = false
+    /// Re-resolve ignoring locked versions (of `targets`, or of everything when empty).
+    pub update: bool = false
+    pub targets: Vec<str> = []
+}
+
+/// What happened, for the report.
+pub struct Outcome {
+    pub summary: gush.install.Summary = gush.install.Summary {}
+    /// The lockfile was rebuilt from package.json.
+    pub resolved: bool = false
+    pub resolved_count: u64 = 0
+    pub metadata_requests: u64 = 0
+    pub lock_written: bool = false
+    /// `name@version` of each package added to package.json.
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+}
+
+/// Runs an install request: edits package.json, re-resolves when needed, writes
+/// package-lock.json, then installs from it.
+pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
+    let out = Outcome {}
+    let dir = req.opts.dir.clone()
+    let manifest_path = std.path.join(dir, "package.json")
+    if !std.sys.Fs.exists(manifest_path)? {
+        fail gush.install.InstallError { message: "no package.json in $dir (run `npm init -y` to create one)" }
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } => fail gush.install.InstallError { message: "package.json is not UTF-8 text" },
+    }
+
+    // 1. Edit package.json.
+    let changes: Vec<gush.project.Change> = []
+    if !req.adds.is_empty() {
+        let regs = gush.registry.load_registries(dir)
+        let auth = gush.npmrc.load(dir)
+        let cache = gush.registry.cache_dir()
+        for arg in req.adds {
+            let (name, spec) = gush.project.split_spec(arg)
+            if name.is_empty() { fail err("can't read package name in \"$arg\"") }
+            let (real, range) = gush.resolve.unalias(name, spec)
+            if !gush.resolve.registry_spec(range) {
+                fail err("$arg: gush can't install git, file or URL dependencies yet")
+            }
+            // Always ask the registry for what's being added: "latest" should be current.
+            let p = gush.registry.fetch(regs, auth, cache, real, 0) catch {
+                gush.registry.RegistryError { message } => fail err(message)
+            }
+            let want = if range.is_empty() { "latest" } else { range.clone() }
+            let version = p.pick(want)
+            if version.is_empty() { fail err("no version of $real matches \"$want\"") }
+            let saved = save_spec(spec, range, version, req.exact)
+            changes.push(gush.project.Change { group: req.group.clone(), name: name.clone(), spec: saved })
+            out.added.push("$name@$version")
+        }
+    }
+    for name in req.removes {
+        changes.push(gush.project.Change { group: "", name: name.clone() })
+        out.removed.push(name.clone())
+    }
+    if !changes.is_empty() {
+        let edited = gush.project.edit(text, changes) catch {
+            gush.project.ProjectError { message } => fail err(message)
+        }
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))?
+        text = edited
+    }
+
+    // 2. Is the lockfile still good?
+    let lock_path = std.path.join(dir, "package-lock.json")
+    let old: Vec<gush.lock.Entry> = []
+    let in_sync = false
+    if std.sys.Fs.exists(lock_path)? {
+        let lock_bytes = std.sys.Fs.read(lock_path)?
+        let parsed = try gush.lock.parse(lock_bytes)
+        if parsed is .Ok(lock) {
+            let specs: Map<str, str> = Map.new()
+            let ok = try {
+                gush.lock.read_specs(std.json.Cursor.new(std.bytes.of_str(text)), mut specs)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !ok { fail err("package.json is not valid JSON") }
+            in_sync = gush.lock.spec_mismatch(specs, lock.root_specs).is_empty()
+            old = lock.entries.clone()
+        }
+    }
+
+    // 3. Resolve when package.json changed, the lock is missing or stale, or asked to update.
+    if req.update || !in_sync {
+        if req.update {
+            if req.targets.is_empty() {
+                old = []
+            } else {
+                old.retain { e => !req.targets.contains(e.name) }
+            }
+        }
+        let bytes = std.bytes.of_str(text)
+        let root = gush.project.read_node(bytes, "") catch {
+            gush.project.ProjectError { message } => fail err(message)
+        }
+        if root.name.is_empty() { root.name = std.path.file_name(std.sys.Fs.resolve(dir) ?? dir.clone()) ?? "project" }
+        let globs = gush.project.workspace_globs(bytes)
+        let ws_nodes: Vec<gush.resolve.Node> = []
+        for ws in gush.project.expand_workspaces(dir, globs) {
+            let ws_text = std.sys.Fs.read(std.path.join(std.path.join(dir, ws), "package.json"))?
+            let n = gush.project.read_node(ws_text, ws) catch {
+                gush.project.ProjectError { message } => fail err(message)
+            }
+            if n.name.is_empty() { n.name = std.path.file_name(ws) ?? ws.clone() }
+            ws_nodes.push(n)
+        }
+        if req.opts.progress { show("Resolving dependencies…") }
+        let tree = gush.resolve.resolve(gush.resolve.Input {
+            dir: dir.clone(),
+            root,
+            workspace_nodes: ws_nodes,
+            workspace_globs: globs,
+            old,
+        }) catch {
+            gush.resolve.ResolveError { message } => fail err(message)
+        }
+        if req.opts.progress { show("") }
+        let rendered = gush.lockwrite.render(tree)
+        let previous = std.sys.Fs.read_text(lock_path) ?? ""
+        if rendered != previous {
+            std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(rendered))?
+            out.lock_written = true
+        }
+        out.resolved = true
+        out.metadata_requests = tree.fetched
+        out.resolved_count = tree.nodes.len() - 1
+        out.summary.warnings.append_move(tree.warnings)
+    }
+
+    // 4. Install from the lockfile.
+    let s = gush.install.run(req.opts)?
+    let warnings = std.mem.replace(mut out.summary.warnings, [])
+    out.summary = s
+    out.summary.warnings.append_move(warnings)
+    out
+}
+
+/// The range npm writes into package.json for an added package.
+pub fn save_spec(typed: str, range: str, version: str, exact: bool) -> str {
+    if typed.starts_with("npm:") { return typed.clone() }
+    if exact { return version.clone() }
+    let r = range.trim()
+    // A range with operators is kept as typed; a bare or partial version or a tag gets `^`.
+    let has_op = r.contains("^") || r.contains("~") || r.contains(">") || r.contains("<") || r.contains("||") || r.contains(" - ") || r.contains("x") || r.contains("*")
+    if has_op && gush.semver.is_range(r) { return r.clone() }
+    "^$version"
+}
+
+priv fn err(message: str) -> gush.install.InstallError {
+    gush.install.InstallError { message: message.clone() }
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } {
+    let line = "\r\u{1b}[K$text"
+    let _ignored: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+}
+
+test "saves ranges like npm" {
+    assert save_spec("", "", "18.3.1", false) == "^18.3.1"
+    assert save_spec("latest", "latest", "18.3.1", false) == "^18.3.1"
+    assert save_spec("18", "18", "18.3.1", false) == "^18.3.1"
+    assert save_spec("~18.2.0", "~18.2.0", "18.2.4", false) == "~18.2.0"
+    assert save_spec(">=1 <3", ">=1 <3", "2.9.0", false) == ">=1 <3"
+    assert save_spec("", "", "18.3.1", true) == "18.3.1"
+    assert save_spec("npm:string-width@^4", "^4", "4.2.3", false) == "npm:string-width@^4"
+}

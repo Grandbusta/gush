@@ -87,6 +87,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     // 1. Decide what belongs in node_modules.
     let wants: Vec<Want> = []
     let desired: Map<str, str> = Map.new()
+    let skipped: Vec<str> = []
     let platform = node_platform()
     let arch = node_arch()
     for locked in lock.entries {
@@ -103,6 +104,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         if o.omit_dev && o.omit_optional && e.dev_optional { continue }
         if !allowed(e.os, platform) || !allowed(e.cpu, arch) {
             sum.skipped_platform += 1
+            skipped.push(e.path.clone())
             continue
         }
         let key = if e.link {
@@ -121,6 +123,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         desired.insert(e.path.clone(), key.clone())
         wants.push(Want { entry: e.clone(), key })
     }
+    // Nothing goes inside a package that was skipped, and optional packages that nothing kept
+    // depends on go too (they were only there for a package this machine can't use).
+    prune_orphans(mut wants, mut desired, skipped, lock, mut sum)
     sum.total = wants.len()
 
     // 2. Compare with what the last install left behind.
@@ -139,6 +144,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         if !keep {
             let full = std.path.join(o.dir, k)
             remove_path(full)?
+            remove_empty_parents(full, modules)
             removed_paths.push(k.clone())
         }
     }
@@ -157,59 +163,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         return sum
     }
 
-    // 3. Fetch what the store lacks.
     let store = gush.store.root()
     std.sys.Fs.make_dir_all(store)?
-    let fetch: Vec<Want> = []
-    let queued: Set<str> = []
-    for w in to_add {
-        if w.entry.link { continue }
-        if queued.contains(w.key) { continue }
-        if gush.store.has(store, w.key) { continue }
-        queued.insert(w.key.clone())
-        fetch.push(w.clone())
-    }
-    let auth = gush.npmrc.load(o.dir)
-    let salt = std.sys.Clock.now()
-    // A pool of workers, each taking the next package: download, check its hash, unpack it
-    // into the store, repeat. The link stays busy (no batch waits for its slowest file),
-    // unpacking overlaps with the downloads still in flight, and memory holds one tarball
-    // per worker.
-    let jobs: Vec<FetchJob> = []
-    for w in fetch {
-        jobs.push(FetchJob {
-            url: w.entry.resolved.clone(),
-            auth: gush.npmrc.header_for(auth, w.entry.resolved),
-            integrity: w.entry.integrity.clone(),
-            key: w.key.clone(),
-            label: "${w.entry.name}@${w.entry.version}",
-            bins: w.entry.bins.clone(),
-            store: store.clone(),
-            salt,
-        })
-    }
-    let done = std.sync.Atomic.new(0u64)
-    let total = jobs.len()
-    let show = o.progress
-    let outcomes = std.tasks.for_n_bounded(total, std.num.max(o.jobs, 1)) { i =>
-        let out = fetch_and_store(jobs[i], i)
-        let n = done.fetch_add(1, std.sync.Ordering.Relaxed) + 1
-        if show { show_progress("Downloading $n/$total packages") }
-        out
-    }
-    for k in 0..outcomes.len() {
-        let w = fetch[k].clone()
-        let oc = outcomes[k].clone()
-        if oc.ok {
-            sum.downloaded += 1
-            sum.downloaded_bytes += oc.bytes
-        } else if oc.fatal || !w.entry.optional {
-            fail InstallError { message: oc.reason }
-        } else {
-            sum.warnings.push("skipped optional ${w.entry.name}: ${oc.reason}")
-        }
-    }
-    if o.progress && !fetch.is_empty() { show_progress("") }
 
     // Packages whose install scripts already ran once in this exact setting come from the
     // store pre-built, and their scripts are skipped.
@@ -227,16 +182,97 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
-    // 4. Place packages, parents before children; each depth level in parallel.
+    // 3. One pool of workers does the downloads and the top-level placements. Each takes the
+    //    next package: download it if the store lacks it, check its hash, unpack it into the
+    //    store, and, if it sits directly in node_modules, clone it into place right away. The
+    //    link stays busy, unpacking and cloning overlap with downloads in flight, and memory
+    //    holds one tarball per worker. Nested packages wait for their parent folder (step 4).
+    let auth = gush.npmrc.load(o.dir)
+    let salt = std.sys.Clock.now()
+    let queued: Set<str> = []
+    let jobs: Vec<FetchJob> = []
+    let job_want: Vec<u64> = []
+    for wi in 0..to_add.len() {
+        let w = to_add[wi].clone()
+        if w.entry.link { continue }
+        let fetch_here = !queued.contains(w.key) && !gush.store.has(store, w.key)
+        if fetch_here { queued.insert(w.key.clone()) }
+        let src = if prebuilt.contains(w.entry.path) {
+            gush.store.built_dir(store, side_keys.lookup(w.entry.path) ?? "")
+        } else {
+            gush.store.package_dir(store, w.key)
+        }
+        let top = w.entry.depth() == 1
+        let in_store = !fetch_here && !queued.contains(w.key)
+        let place_here = top && (fetch_here || in_store)
+        if !fetch_here && !place_here { continue }
+        jobs.push(FetchJob {
+            url: w.entry.resolved.clone(),
+            auth: gush.npmrc.header_for(auth, w.entry.resolved),
+            integrity: w.entry.integrity.clone(),
+            key: w.key.clone(),
+            label: "${w.entry.name}@${w.entry.version}",
+            bins: w.entry.bins.clone(),
+            store: store.clone(),
+            salt,
+            fetch: fetch_here,
+            place_src: if place_here { src } else { "" },
+            place_dst: if place_here { std.path.join(o.dir, w.entry.path) } else { "" },
+        })
+        job_want.push(wi)
+    }
+    let done = std.sync.Atomic.new(0u64)
+    let total = jobs.len()
+    let downloads = queued.len()
+    let show = o.progress && downloads > 0
+    let outcomes = std.tasks.for_n_bounded(total, std.num.max(o.jobs, 1)) { i =>
+        let out = fetch_and_store(jobs[i], i)
+        if jobs[i].fetch {
+            let n = done.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+            if show { show_progress("Downloading $n/$downloads packages") }
+        }
+        out
+    }
+    if show { show_progress("") }
+    let placed: Set<str> = []
+    for k in 0..outcomes.len() {
+        let w = to_add[job_want[k]].clone()
+        let oc = outcomes[k].clone()
+        if jobs[k].fetch {
+            if oc.ok {
+                sum.downloaded += 1
+                sum.downloaded_bytes += oc.bytes
+            } else if oc.fatal || !w.entry.optional {
+                fail InstallError { message: oc.reason }
+            } else {
+                sum.warnings.push("skipped optional ${w.entry.name}: ${oc.reason}")
+                continue
+            }
+        }
+        if !jobs[k].place_dst.is_empty() {
+            match oc.place_code {
+                0 => sum.cloned += 1
+                1 => sum.hardlinked += 1
+                2 => sum.copied += 1
+                _ => fail InstallError { message: "could not place ${w.entry.path} in node_modules" }
+            }
+            if !jobs[k].fetch { sum.reused += 1 }
+            sum.added += 1
+            placed.insert(w.entry.path.clone())
+        }
+    }
+
+    // 4. Place the rest, parents before children; each depth level in parallel.
     to_add.sort_by { a, b => a.entry.depth().cmp(b.entry.depth()) }
     let idx: u64 = 0
     while idx < to_add.len() {
         let d = to_add[idx].entry.depth()
-        let jobs: Vec<Job> = []
+        let level: Vec<Job> = []
         let owners: Vec<u64> = []
         while idx < to_add.len() && to_add[idx].entry.depth() == d {
             let w = to_add[idx].clone()
             idx += 1
+            if placed.contains(w.entry.path) { continue }
             let dst = std.path.join(o.dir, w.entry.path)
             if w.entry.link {
                 if std.sys.Fs.exists(dst) ?? false { remove_path(dst)? }
@@ -258,10 +294,10 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 continue
             }
             if !queued.contains(w.key) { sum.reused += 1 }
-            jobs.push(Job { src, dst })
+            level.push(Job { src, dst })
             owners.push(idx - 1)
         }
-        let codes = std.tasks.par_map_dynamic(jobs, 4) { j => place(j) }
+        let codes = std.tasks.par_map_dynamic(level, 4) { j => place(j) }
         for k in 0..codes.len() {
             match codes[k] {
                 0 => sum.cloned += 1
@@ -393,6 +429,62 @@ priv fn side_key(w: Want, desired: Map<str, str>, node_id: str) -> str {
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))[..])
 }
 
+priv fn prune_orphans(mut wants: Vec<Want>, mut desired: Map<str, str>, skipped: [str], lock: gush.lock.Lock, mut sum: Summary) {
+    if skipped.is_empty() { return }
+    let has_links = false
+    for w in wants { if w.entry.link { has_links = true } }
+    loop {
+        let drop: Set<str> = []
+        // Inside a skipped package.
+        for w in wants {
+            for sp in skipped {
+                if w.entry.path.starts_with("$sp/") { drop.insert(w.entry.path.clone()) }
+            }
+        }
+        // Optional and needed by nothing that stays (workspaces' needs aren't in the lock
+        // entries, so leave those projects alone).
+        if !has_links {
+            let needed: Set<str> = []
+            lock.root_specs.for_each { k, _ =>
+                let sp = k.find(" ") ?? 0
+                let n_view: view str = k[sp + 1..]
+                let _added = needed.insert("node_modules/${n_view.to_owned()}")
+            }
+            for w in wants {
+                if drop.contains(w.entry.path) { continue }
+                for d in w.entry.deps {
+                    let target = resolve_path(w.entry.path, d, desired)
+                    if !target.is_empty() { let _ = needed.insert(target) }
+                }
+            }
+            for w in wants {
+                if (w.entry.optional || w.entry.dev_optional) && !needed.contains(w.entry.path) {
+                    drop.insert(w.entry.path.clone())
+                }
+            }
+        }
+        if drop.is_empty() { break }
+        wants.retain { w => !drop.contains(w.entry.path) }
+        for p in drop.items_view() { desired.remove(p) }
+        sum.skipped_platform += drop.len()
+    }
+}
+
+/// The folder Node would load `name` from, starting inside `path`, among `present` paths.
+pub fn resolve_path(path: str, name: str, present: Map<str, str>) -> str {
+    let base = path.clone()
+    loop {
+        let candidate = "$base/node_modules/$name"
+        if present.contains(candidate) { return candidate }
+        let at = std.text.rfind(base, "/node_modules/") ?? std.u64.MAX
+        if at == std.u64.MAX { break }
+        let head: view str = base[..at]
+        base = head.to_owned()
+    }
+    let top = "node_modules/$name"
+    if present.contains(top) { top } else { "" }
+}
+
 /// Rewrites the status line on stderr (an empty text clears it).
 priv fn show_progress(text: str) needs { std.sys.Stdio } {
     let line = "\r\u{1b}[K$text"
@@ -466,6 +558,22 @@ priv fn remove_path(p: str) needs { std.sys.Fs } fails { std.sys.IoError } {
         std.sys.Fs.remove_tree(p)?
     } else {
         std.sys.Fs.remove(p)?
+    }
+}
+
+/// Removes folders above `path` that became empty (`node_modules`, `@scope`), stopping at
+/// `stop` or at the first folder that still holds something.
+priv fn remove_empty_parents(path: str, stop: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    loop {
+        if dir.is_empty() || dir == stop || !dir.starts_with(stop) { break }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => break
+        }
+        if !entries.is_empty() { break }
+        let gone = try std.sys.Fs.remove(dir)
+        if gone is .Err(_) { break }
+        dir = std.path.parent(dir) ?? ""
     }
 }
 
@@ -591,6 +699,11 @@ priv struct FetchJob {
     pub bins: Vec<(str, str)>
     pub store: str
     pub salt: u64
+    /// Download it (false: the store has it already).
+    pub fetch: bool = true
+    /// Clone it to `place_dst` afterwards (both empty: leave placing for later).
+    pub place_src: str = ""
+    pub place_dst: str = ""
 }
 
 /// How one download went.
@@ -600,10 +713,15 @@ priv struct FetchOutcome {
     pub reason: str = ""
     /// A failure even an optional package must not skip (a hash mismatch).
     pub fatal: bool = false
+    /// How it was placed: 0 clone, 1 hardlink, 2 copy, 255 not placed.
+    pub place_code: u8 = 255
 }
 
 /// Downloads one package, checks it against its integrity hash and unpacks it into the store.
-priv fn fetch_and_store(j: FetchJob, n: u64) -> FetchOutcome needs { http.Client, std.sys.Fs } {
+priv fn fetch_and_store(j: FetchJob, n: u64) -> FetchOutcome needs { http.Client, std.sys.Fs, gush.store.Sys } {
+    if !j.fetch {
+        return FetchOutcome { ok: true, place_code: place(Job { src: j.place_src.clone(), dst: j.place_dst.clone() }) }
+    }
     let got = gush.fetch.get_one(j.url, j.auth)
     let body = match move got {
         .Ok(b) => b
@@ -625,7 +743,8 @@ priv fn fetch_and_store(j: FetchJob, n: u64) -> FetchOutcome needs { http.Client
     if stored is .Err(_) {
         return FetchOutcome { reason: "${j.label}: could not write it to the store", fatal: true }
     }
-    FetchOutcome { ok: true, bytes: body.len() }
+    let code = if j.place_dst.is_empty() { 255u8 } else { place(Job { src: j.place_src.clone(), dst: j.place_dst.clone() }) }
+    FetchOutcome { ok: true, bytes: body.len(), place_code: code }
 }
 
 /// One package to clone into place.

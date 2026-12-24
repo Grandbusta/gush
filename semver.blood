@@ -1,0 +1,404 @@
+namespace gush.semver
+
+/// A version as npm reads it: `1.2.3`, `v1.2.3-beta.1+build`.
+@derive(Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    /// Prerelease identifiers (`beta`, `1`), empty for a release.
+    pub pre: Vec<str> = []
+}
+
+/// A primitive comparison inside a range.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+}
+
+pub struct Comparator {
+    pub op: Op
+    pub v: Version
+}
+
+/// A range: OR of AND-sets of comparators. An empty AND-set matches everything.
+pub struct Range {
+    pub sets: Vec<Vec<Comparator>> = []
+}
+
+/// Text that is not a version or range.
+@derive(Show)
+pub struct BadSemver {
+    pub text: str
+}
+
+/// Parses a full version (`1.2.3`, with optional `v`/`=` prefix, prerelease and build).
+pub fn parse(text: str) -> Version fails { BadSemver } {
+    let p = parse_partial(text)?
+    if p.missing > 0 { fail BadSemver { text: text.clone() } }
+    p.v
+}
+
+/// The version text without build metadata, as npm writes it.
+pub fn Version.to_str(v: Version) -> str {
+    let s = "${v.major}.${v.minor}.${v.patch}"
+    if !v.pre.is_empty() { s.push("-${std.text.join(v.pre.clone(), ".")}") }
+    s
+}
+
+/// Semver precedence.
+pub fn compare(a: Version, b: Version) -> Ordering {
+    if a.major != b.major { return a.major.cmp(b.major) }
+    if a.minor != b.minor { return a.minor.cmp(b.minor) }
+    if a.patch != b.patch { return a.patch.cmp(b.patch) }
+    // A release outranks any of its prereleases.
+    if a.pre.is_empty() && b.pre.is_empty() { return .Equal }
+    if a.pre.is_empty() { return .Greater }
+    if b.pre.is_empty() { return .Less }
+    let n = std.num.min(a.pre.len(), b.pre.len())
+    for i in 0..n {
+        let c = compare_ident(a.pre[i], b.pre[i])
+        if c != Ordering.Equal { return c }
+    }
+    a.pre.len().cmp(b.pre.len())
+}
+
+priv fn compare_ident(a: str, b: str) -> Ordering {
+    let an = numeric(a)
+    let bn = numeric(b)
+    if an && bn {
+        let x = std.num.parse_u64(a) ?? 0
+        let y = std.num.parse_u64(b) ?? 0
+        return x.cmp(y)
+    }
+    // Numeric identifiers sort before alphanumeric ones.
+    if an { return .Less }
+    if bn { return .Greater }
+    a.cmp(b)
+}
+
+priv fn numeric(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// A version where some trailing parts may be missing or wildcards (`1`, `1.2`, `1.x`).
+priv struct Partial {
+    pub v: Version
+    /// How many of minor/patch are missing (0, 1 = patch, 2 = minor and patch, 3 = all).
+    pub missing: u64
+}
+
+priv fn is_wild(s: str) -> bool { s == "x" || s == "X" || s == "*" }
+
+priv fn parse_partial(text: str) -> Partial fails { BadSemver } {
+    let t = text.trim()
+    let from: u64 = 0
+    while from < t.len() && (t.byte(from) == 'v' || t.byte(from) == 'V' || t.byte(from) == '=' || t.byte(from) == ' ') {
+        from += 1
+    }
+    let body_view: view str = t[from..]
+    let body = body_view.to_owned()
+    if body.is_empty() || is_wild(body) {
+        return Partial { v: Version { major: 0, minor: 0, patch: 0 }, missing: 3 }
+    }
+    // Drop build metadata, split off prerelease.
+    let plus = body.find("+") ?? body.len()
+    let core_pre_view: view str = body[..plus]
+    let core_pre = core_pre_view.to_owned()
+    let dash = core_pre.find("-") ?? core_pre.len()
+    let core_view: view str = core_pre[..dash]
+    let core = core_view.to_owned()
+    let pre: Vec<str> = []
+    if dash < core_pre.len() {
+        let pre_view: view str = core_pre[dash + 1..]
+        let pre_text = pre_view.to_owned()
+        for id in pre_text.split(".") {
+            if id.is_empty() { fail BadSemver { text: text.clone() } }
+            pre.push(id.clone())
+        }
+    }
+    let parts = core.split(".")
+    if parts.len() > 3 || parts.is_empty() { fail BadSemver { text: text.clone() } }
+    let nums: Vec<u64> = []
+    let missing: u64 = 3 - parts.len()
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if is_wild(p) {
+            missing = 3 - i
+            break
+        }
+        if !numeric(p) { fail BadSemver { text: text.clone() } }
+        let n = std.num.parse_u64(p) catch {
+            _ => fail BadSemver { text: text.clone() }
+        }
+        nums.push(n)
+    }
+    while nums.len() < 3 { nums.push(0) }
+    if missing > 0 && !pre.is_empty() { fail BadSemver { text: text.clone() } }
+    Partial { v: Version { major: nums[0], minor: nums[1], patch: nums[2], pre }, missing }
+}
+
+priv fn ver(major: u64, minor: u64, patch: u64) -> Version {
+    Version { major, minor, patch }
+}
+
+/// `x.y.z-0`: the lowest version of x.y.z, used for exclusive upper bounds.
+priv fn floor(major: u64, minor: u64, patch: u64) -> Version {
+    Version { major, minor, patch, pre: ["0"] }
+}
+
+/// Parses an npm range: `^1.2.3`, `~1.2`, `>=1 <2`, `1.x || 2`, `1.2.3 - 2.3`, `*`, ``.
+pub fn parse_range(text: str) -> Range fails { BadSemver } {
+    let r = Range {}
+    for alt in text.split("||") {
+        r.sets.push(parse_set(alt.trim())?)
+    }
+    r
+}
+
+priv fn parse_set(text: str) -> Vec<Comparator> fails { BadSemver } {
+    let out: Vec<Comparator> = []
+    let hyphen = text.find(" - ") ?? std.u64.MAX
+    if hyphen != std.u64.MAX {
+        let lo_view: view str = text[..hyphen]
+        let hi_view: view str = text[hyphen + 3..]
+        let lo = parse_partial(lo_view.to_owned())?
+        let hi = parse_partial(hi_view.to_owned())?
+        if lo.missing < 3 { out.push(Comparator { op: .Ge, v: lo.v }) }
+        push_upper_inclusive(hi, mut out)
+        return out
+    }
+    for tok in tokens(text) {
+        desugar(tok, mut out)?
+    }
+    out
+}
+
+/// Splits a set into comparator tokens, joining an operator to the version after it
+/// (`>= 1.2` -> `>=1.2`).
+priv fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pending = ""
+    for raw in text.split(" ") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if t == ">" || t == ">=" || t == "<" || t == "<=" || t == "=" || t == "^" || t == "~" || t == "~>" {
+            pending.push(t)
+            continue
+        }
+        out.push("$pending$t")
+        pending = ""
+    }
+    if !pending.is_empty() { out.push(pending) }
+    out
+}
+
+priv fn push_upper_inclusive(hi: Partial, mut out: Vec<Comparator>) {
+    let v = hi.v.clone()
+    match hi.missing {
+        0 => out.push(Comparator { op: .Le, v })
+        1 => out.push(Comparator { op: .Lt, v: floor(v.major, v.minor + 1, 0) })
+        2 => out.push(Comparator { op: .Lt, v: floor(v.major + 1, 0, 0) })
+        _ => {}
+    }
+}
+
+priv fn desugar(tok: str, mut out: Vec<Comparator>) fails { BadSemver } {
+    let op = ""
+    let rest = tok.clone()
+    for prefix in ["~>", ">=", "<=", ">", "<", "=", "^", "~"] {
+        if tok.starts_with(prefix) {
+            op = prefix.clone()
+            let r: view str = tok[prefix.len()..]
+            rest = r.to_owned()
+            break
+        }
+    }
+    let p = parse_partial(rest)?
+    let v = p.v.clone()
+    let m = p.missing
+    if op == "^" {
+        if m == 3 { return }
+        out.push(Comparator { op: .Ge, v: v.clone() })
+        if v.major > 0 || m >= 2 {
+            out.push(Comparator { op: .Lt, v: floor(v.major + 1, 0, 0) })
+        } else if v.minor > 0 || m == 1 {
+            out.push(Comparator { op: .Lt, v: floor(0, v.minor + 1, 0) })
+        } else {
+            out.push(Comparator { op: .Lt, v: floor(0, 0, v.patch + 1) })
+        }
+        return
+    }
+    if op == "~" || op == "~>" {
+        if m == 3 { return }
+        out.push(Comparator { op: .Ge, v: v.clone() })
+        if m >= 2 {
+            out.push(Comparator { op: .Lt, v: floor(v.major + 1, 0, 0) })
+        } else {
+            out.push(Comparator { op: .Lt, v: floor(v.major, v.minor + 1, 0) })
+        }
+        return
+    }
+    if op == ">" {
+        match m {
+            0 => out.push(Comparator { op: .Gt, v })
+            1 => out.push(Comparator { op: .Ge, v: ver(v.major, v.minor + 1, 0) })
+            2 => out.push(Comparator { op: .Ge, v: ver(v.major + 1, 0, 0) })
+            // `>*` matches nothing.
+            _ => out.push(Comparator { op: .Lt, v: floor(0, 0, 0) })
+        }
+        return
+    }
+    if op == ">=" {
+        if m < 3 { out.push(Comparator { op: .Ge, v }) }
+        return
+    }
+    if op == "<" {
+        if m == 3 {
+            out.push(Comparator { op: .Lt, v: floor(0, 0, 0) })
+        } else if m == 0 {
+            out.push(Comparator { op: .Lt, v })
+        } else {
+            out.push(Comparator { op: .Lt, v: floor(v.major, v.minor, v.patch) })
+        }
+        return
+    }
+    if op == "<=" {
+        push_upper_inclusive(p, mut out)
+        return
+    }
+    // Plain or `=`: exact for a full version, an x-range otherwise.
+    match m {
+        0 => out.push(Comparator { op: .Eq, v })
+        3 => {}
+        _ => {
+            out.push(Comparator { op: .Ge, v: v.clone() })
+            push_upper_inclusive(p, mut out)
+        }
+    }
+}
+
+priv fn test_one(c: Comparator, v: Version) -> bool {
+    let o = compare(v, c.v)
+    match c.op {
+        .Lt => o == Ordering.Less
+        .Le => o != Ordering.Greater
+        .Gt => o == Ordering.Greater
+        .Ge => o != Ordering.Less
+        .Eq => o == Ordering.Equal
+    }
+}
+
+priv fn test_set(set: [Comparator], v: Version) -> bool {
+    for c in set {
+        if !test_one(c, v) { return false }
+    }
+    if v.pre.is_empty() { return true }
+    // npm's rule: a prerelease only matches when some comparator names a prerelease of the
+    // same major.minor.patch.
+    for c in set {
+        if !c.v.pre.is_empty() && c.v.major == v.major && c.v.minor == v.minor && c.v.patch == v.patch {
+            // The internal `-0` floors of upper bounds don't count.
+            if !(c.v.pre.len() == 1 && c.v.pre[0] == "0" && (c.op == Op.Lt)) { return true }
+        }
+    }
+    false
+}
+
+/// True when `v` is in `r`.
+pub fn satisfies(r: Range, v: Version) -> bool {
+    for set in r.sets {
+        if test_set(set, v) { return true }
+    }
+    false
+}
+
+/// True when the version text is in the range text (false if either doesn't parse).
+pub fn satisfies_str(range: str, version: str) -> bool {
+    let ok = try {
+        let r = parse_range(range)?
+        let v = parse(version)?
+        satisfies(r, v)
+    } catch {
+        BadSemver { .. } => false
+    }
+    ok
+}
+
+/// True when `text` reads as a range (as opposed to a dist-tag such as `latest`).
+pub fn is_range(text: str) -> bool {
+    let ok = try {
+        let _ = parse_range(text)?
+        true
+    } catch {
+        BadSemver { .. } => false
+    }
+    ok
+}
+
+test "parses and orders versions" {
+    let a = parse("1.2.3")?
+    assert a.major == 1 && a.minor == 2 && a.patch == 3
+    assert parse("v1.0.0-beta.2+abc")?.to_str() == "1.0.0-beta.2"
+    assert compare(parse("1.0.0-alpha")?, parse("1.0.0")?) == Ordering.Less
+    assert compare(parse("1.0.0-alpha.1")?, parse("1.0.0-alpha.beta")?) == Ordering.Less
+    assert compare(parse("1.0.0-beta.2")?, parse("1.0.0-beta.11")?) == Ordering.Less
+    assert compare(parse("1.10.0")?, parse("1.9.0")?) == Ordering.Greater
+}
+
+test "caret and tilde follow npm" {
+    assert satisfies_str("^1.2.3", "1.9.9")
+    assert !satisfies_str("^1.2.3", "2.0.0")
+    assert !satisfies_str("^1.2.3", "1.2.2")
+    assert satisfies_str("^0.2.3", "0.2.9")
+    assert !satisfies_str("^0.2.3", "0.3.0")
+    assert satisfies_str("^0.0.3", "0.0.3")
+    assert !satisfies_str("^0.0.3", "0.0.4")
+    assert satisfies_str("^1.2", "1.5.0")
+    assert satisfies_str("~1.2.3", "1.2.9")
+    assert !satisfies_str("~1.2.3", "1.3.0")
+    assert satisfies_str("~1", "1.9.0")
+    assert !satisfies_str("~1", "2.0.0")
+}
+
+test "x-ranges, comparators, hyphens and ors" {
+    assert satisfies_str("1.x", "1.4.0")
+    assert !satisfies_str("1.x", "2.0.0")
+    assert satisfies_str("*", "3.0.0")
+    assert satisfies_str("", "0.0.1")
+    assert satisfies_str("1.2.3", "1.2.3")
+    assert !satisfies_str("1.2.3", "1.2.4")
+    assert satisfies_str(">=1.0.0 <2.0.0", "1.5.0")
+    assert !satisfies_str(">=1.0.0 <2.0.0", "2.0.0")
+    assert satisfies_str(">= 1.2 < 3", "2.9.9")
+    assert satisfies_str("1.2.3 - 2.3", "2.3.9")
+    assert !satisfies_str("1.2.3 - 2.3", "2.4.0")
+    assert satisfies_str("^1.0.0 || ^2.0.0", "2.1.0")
+    assert !satisfies_str("^1.0.0 || ^2.0.0", "3.0.0")
+    assert satisfies_str(">1.2", "1.3.0")
+    assert !satisfies_str(">1.2", "1.2.9")
+    assert satisfies_str("<=1.2", "1.2.9")
+}
+
+test "prereleases need an explicit opt in" {
+    assert !satisfies_str("^1.0.0", "1.1.0-beta.1")
+    assert satisfies_str("^1.1.0-beta.0", "1.1.0-beta.1")
+    assert !satisfies_str("^1.1.0-beta.0", "1.2.0-beta.1")
+    assert satisfies_str("^1.1.0-beta.0", "1.2.0")
+    assert !satisfies_str("<2.0.0", "2.0.0-rc.1")
+}
+
+test "tags are not ranges" {
+    assert is_range("^1.0.0")
+    assert is_range("latest") == false
+    assert is_range("next") == false
+}

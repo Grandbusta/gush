@@ -24,6 +24,11 @@ pub struct Entry {
     pub cpu: Vec<str> = []
     /// Names this package depends on (regular, optional and peer).
     pub deps: Vec<str> = []
+    /// The ranges behind `deps`, per group.
+    pub dependencies: Vec<(str, str)> = []
+    pub optional_dependencies: Vec<(str, str)> = []
+    pub peer_dependencies: Vec<(str, str)> = []
+    pub peer_optional: Vec<str> = []
 }
 
 /// A parsed lockfile.
@@ -110,6 +115,17 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
                 read_keys(d, mut e.deps)?
             }
         }
+        read_spec_pairs(v, "dependencies", mut e.dependencies)?
+        read_spec_pairs(v, "optionalDependencies", mut e.optional_dependencies)?
+        read_spec_pairs(v, "peerDependencies", mut e.peer_dependencies)?
+        if v.opt_field("peerDependenciesMeta")? is .Some(meta) {
+            let it = meta
+            while it.next_field()? is .Some(f) {
+                if f.value.bool_or("optional", false)? {
+                    e.peer_optional.push(std.text.from_utf8_slice(f.key_raw) ?? "")
+                }
+            }
+        }
         lock.entries.push(move e)
     }
     for e in mut lock.entries {
@@ -169,6 +185,15 @@ pub fn spec_mismatch(manifest: Map<str, str>, locked: Map<str, str>) -> str {
         }
     }
     found
+}
+
+priv fn read_spec_pairs(v: std.json.Cursor, key: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let .Some(obj) = v.opt_field(key)? else { return }
+    let it = obj
+    while it.next_field()? is .Some(f) {
+        let spec = if f.value.kind()? == std.json.Kind.Str { f.value.as_str()? } else { "*" }
+        out.push((std.text.from_utf8_slice(f.key_raw) ?? "", spec))
+    }
 }
 
 priv fn read_keys(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
@@ -270,6 +295,8 @@ test "parses a v3 lockfile" {
     assert a.depth() == 1
     assert a.deps.len() == 2
     assert a.deps[0] == "@s/b"
+    assert a.dependencies[0].1 == "^2.0.0"
+    assert a.peer_dependencies[0].0 == "react"
     let b = lock.entries[1]
     assert b.name == "@s/b"
     assert b.dev && b.optional

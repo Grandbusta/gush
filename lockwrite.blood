@@ -1,0 +1,141 @@
+namespace gush.lockwrite
+
+/// Renders a resolved tree as an npm v3 `package-lock.json`.
+pub fn render(t: gush.resolve.Tree) -> str {
+    let root = t.nodes[0].clone()
+    let out = "{\n"
+    out.push("  \"name\": ${q(root.name)},\n")
+    if !root.version.is_empty() { out.push("  \"version\": ${q(root.version)},\n") }
+    out.push("  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n")
+    let order: Vec<u64> = []
+    for i in 0..t.nodes.len() { order.push(i) }
+    order.sort_by { a, b => t.nodes[a].path.cmp(t.nodes[b].path) }
+    let first = true
+    for i in order {
+        let n = t.nodes[i].clone()
+        if !first { out.push(",\n") }
+        first = false
+        out.push("    ${q(n.path)}: ")
+        out.push(entry(n, t.workspaces, 3))
+    }
+    out.push("\n  }\n}\n")
+    out
+}
+
+priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
+    let fields: Vec<str> = []
+    if n.link {
+        fields.push("${q("resolved")}: ${q(n.resolved)}")
+        fields.push("${q("link")}: true")
+        return object(fields, depth)
+    }
+    if n.source {
+        if !n.name.is_empty() { fields.push("${q("name")}: ${q(n.name)}") }
+        if !n.version.is_empty() { fields.push("${q("version")}: ${q(n.version)}") }
+        if n.path.is_empty() && !workspaces.is_empty() {
+            let items: Vec<str> = []
+            for w in workspaces { items.push(q(w)) }
+            fields.push("${q("workspaces")}: ${array(items, depth + 1)}")
+        }
+        push_map(mut fields, "dependencies", n.deps, depth)
+        push_map(mut fields, "devDependencies", n.dev_deps, depth)
+        push_map(mut fields, "optionalDependencies", n.optional_deps, depth)
+        push_map(mut fields, "peerDependencies", n.peer_deps, depth)
+        if !n.path.is_empty() { push_map(mut fields, "bin", n.bins, depth) }
+        return object(fields, depth)
+    }
+    if n.name != n.pkg_name { fields.push("${q("name")}: ${q(n.pkg_name)}") }
+    fields.push("${q("version")}: ${q(n.version)}")
+    if !n.resolved.is_empty() { fields.push("${q("resolved")}: ${q(n.resolved)}") }
+    if !n.integrity.is_empty() { fields.push("${q("integrity")}: ${q(n.integrity)}") }
+    if n.dev { fields.push("${q("dev")}: true") }
+    if n.optional { fields.push("${q("optional")}: true") }
+    if n.dev_optional { fields.push("${q("devOptional")}: true") }
+    if n.has_install_script { fields.push("${q("hasInstallScript")}: true") }
+    push_map(mut fields, "dependencies", n.deps, depth)
+    push_map(mut fields, "bin", n.bins, depth)
+    push_map(mut fields, "optionalDependencies", n.optional_deps, depth)
+    push_map(mut fields, "peerDependencies", n.peer_deps, depth)
+    if !n.peer_optional.is_empty() {
+        let metas: Vec<str> = []
+        for p in n.peer_optional {
+            metas.push("${q(p)}: ${object(["${q("optional")}: true"], depth + 2)}")
+        }
+        fields.push("${q("peerDependenciesMeta")}: ${object(metas, depth + 1)}")
+    }
+    if !n.os.is_empty() { fields.push("${q("os")}: ${array(quoted(n.os), depth + 1)}") }
+    if !n.cpu.is_empty() { fields.push("${q("cpu")}: ${array(quoted(n.cpu), depth + 1)}") }
+    object(fields, depth)
+}
+
+priv fn quoted(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { out.push(q(x)) }
+    out
+}
+
+priv fn push_map(mut fields: Vec<str>, key: str, pairs: [(str, str)], depth: u64) {
+    if pairs.is_empty() { return }
+    let items: Vec<str> = []
+    for p in pairs { items.push("${q(p.0)}: ${q(p.1)}") }
+    fields.push("${q(key)}: ${object(items, depth + 1)}")
+}
+
+priv fn pad(depth: u64) -> str {
+    let s = ""
+    for _ in 0..depth { s.push("  ") }
+    s
+}
+
+priv fn object(fields: [str], depth: u64) -> str {
+    if fields.is_empty() { return "{}" }
+    let s = "{\n"
+    for i in 0..fields.len() {
+        s.push("${pad(depth + 1)}${fields[i]}")
+        if i + 1 < fields.len() { s.push(",") }
+        s.push("\n")
+    }
+    s.push("${pad(depth)}}")
+    s
+}
+
+priv fn array(items: [str], depth: u64) -> str {
+    if items.is_empty() { return "[]" }
+    let s = "[\n"
+    for i in 0..items.len() {
+        s.push("${pad(depth)}${items[i]}")
+        if i + 1 < items.len() { s.push(",") }
+        s.push("\n")
+    }
+    s.push("${pad(depth - 1)}]")
+    s
+}
+
+/// A JSON string literal.
+pub fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+test "renders a lockfile npm and gush can read back" {
+    let t = gush.resolve.Tree {}
+    let _ = t.add(gush.resolve.Node { path: "", name: "app", pkg_name: "app", version: "1.0.0", source: true, deps: [("a", "^1.0.0")], dev_deps: [("b", "^2.0.0")] })
+    let _ = t.add(gush.resolve.Node {
+        path: "node_modules/a", name: "a", pkg_name: "a", version: "1.2.0",
+        resolved: "https://registry.npmjs.org/a/-/a-1.2.0.tgz", integrity: "sha512-abc",
+        bins: [("a", "cli.js")], peer_deps: [("react", "*")], peer_optional: ["react"],
+    })
+    let _ = t.add(gush.resolve.Node {
+        path: "node_modules/b", name: "b", pkg_name: "b", version: "2.0.0", dev: true,
+        resolved: "https://registry.npmjs.org/b/-/b-2.0.0.tgz", integrity: "sha512-def", os: ["darwin"],
+    })
+    let text = render(t)
+    let lock = gush.lock.parse(std.bytes.of_str(text))?
+    assert lock.version == 3
+    assert lock.root_name == "app"
+    assert lock.entries.len() == 2
+    assert lock.entries[0].bins[0].0 == "a"
+    assert lock.entries[0].peer_optional[0] == "react"
+    assert lock.entries[1].dev
+    assert lock.entries[1].os[0] == "darwin"
+    assert lock.root_specs.lookup("devDependencies b") == .Some("^2.0.0")
+}

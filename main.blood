@@ -6,8 +6,13 @@ const HELP: str = """
     gush: fast installs for npm projects, from a shared store.
 
     Usage:
-      gush ci [options]        Install exactly what package-lock.json says
-      gush install [options]   Same as ci (resolving new versions is coming)
+      gush install             Install the project (resolving package.json if the lockfile
+                               is missing or out of date, then writing package-lock.json)
+      gush install <pkg>...    Add packages to package.json and install them
+                               (also: gush add; -D dev, -O optional, -E exact version)
+      gush remove <pkg>...     Remove packages (also: rm, uninstall)
+      gush update [<pkg>...]   Move packages to the newest versions their ranges allow
+      gush ci [options]        Install exactly what package-lock.json says, never changing it
       gush store path          Print where the shared store lives
       gush store status        Show how many packages the store holds
       gush store prune         Delete the whole store (it refills on the next install)
@@ -31,6 +36,10 @@ const HELP: str = """
 pub struct Args {
     pub command: str = ""
     pub sub: str = ""
+    /// Every positional argument after the command.
+    pub packages: Vec<str> = []
+    pub group: str = "dependencies"
+    pub exact: bool = false
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
     pub error: str = ""
@@ -49,6 +58,14 @@ pub fn parse_args(argv: [str]) -> Args {
             a.install.omit_optional = true
         } else if t == "--verbose" || t == "-d" {
             a.verbose = true
+        } else if t == "-D" || t == "--save-dev" || t == "--dev" {
+            a.group = "devDependencies"
+        } else if t == "-O" || t == "--save-optional" || t == "--optional" {
+            a.group = "optionalDependencies"
+        } else if t == "-P" || t == "--save-prod" {
+            a.group = "dependencies"
+        } else if t == "-E" || t == "--save-exact" || t == "--exact" {
+            a.exact = true
         } else if t == "--ignore-scripts" {
             a.install.ignore_scripts = true
         } else if t == "-C" || t == "--dir" {
@@ -70,16 +87,17 @@ pub fn parse_args(argv: [str]) -> Args {
             return a
         } else if a.command.is_empty() {
             a.command = t
-        } else if a.sub.is_empty() {
-            a.sub = t
         } else {
-            a.error = "unexpected argument $t"
-            return a
+            if a.sub.is_empty() { a.sub = t.clone() }
+            a.packages.push(t)
         }
     }
-    if a.command == "i" || a.command == "install" || a.command == "clean-install" || a.command == "ic" {
-        a.command = "ci"
-    }
+    if a.command == "clean-install" || a.command == "ic" { a.command = "ci" }
+    if a.command == "i" || a.command == "add" || a.command == "a" { a.command = "install" }
+    if a.command == "rm" || a.command == "uninstall" || a.command == "un" || a.command == "r" { a.command = "remove" }
+    if a.command == "up" || a.command == "upgrade" { a.command = "update" }
+    if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
+    if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
     a
 }
 
@@ -98,16 +116,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         return 0
     }
     if a.command == "store" { return store_command(a.sub) }
-    if a.command != "ci" {
+    if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" {
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
     }
     let opts = a.install.clone()
     opts.progress = std.sys.Stdio.is_tty(2)
+    let req = gush.add.Request { opts: opts.clone(), group: a.group.clone(), exact: a.exact }
+    if a.command == "install" { req.adds = a.packages.clone() }
+    if a.command == "remove" { req.removes = a.packages.clone() }
+    if a.command == "update" {
+        req.update = true
+        req.targets = a.packages.clone()
+    }
+    let strict = a.command == "ci"
     let t0 = std.sys.Clock.now()
-    let result: Result<gush.install.Summary, str> = try {
+    let result: Result<gush.add.Outcome, str> = try {
         provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), gush.store.Sys } {
-            .Ok(gush.install.run(opts)?)
+            if strict {
+                .Ok(gush.add.Outcome { summary: gush.install.run(opts)? })
+            } else {
+                .Ok(gush.add.run(req)?)
+            }
         }
     } catch {
         gush.install.InstallError { message } => .Err(message),
@@ -115,9 +145,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     match result {
-        .Ok(s) => {
+        .Ok(o) => {
+            let s = o.summary
             for w in s.warnings { std.sys.Stdio.eprintln("warning: $w") }
-            let _ = try std.sys.Stdio.write_out(report(s, ms))
+            let lines = ""
+            for p in o.added { lines.push("+ $p\n") }
+            for p in o.removed { lines.push("- $p\n") }
+            if o.resolved {
+                let what = if o.lock_written { "updated package-lock.json" } else { "package-lock.json unchanged" }
+                lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
+            }
+            lines.push(report(s, ms))
+            let _ = try std.sys.Stdio.write_out(lines)
             if a.verbose {
                 let _ = try std.sys.Stdio.write_out("  placed: ${s.cloned} cloned, ${s.hardlinked} hard-linked, ${s.copied} copied\n  store: ${gush.store.root()}\n")
             }
@@ -241,9 +280,16 @@ test "parses install flags" {
     assert a.install.dir == "app"
 }
 
-test "install is an alias for ci" {
-    assert parse_args(["install"]).command == "ci"
-    assert parse_args(["i"]).command == "ci"
+test "install, add and remove commands" {
+    assert parse_args(["i"]).command == "install"
+    let a = parse_args(["add", "react", "zod@^3", "-D", "-E"])
+    assert a.command == "install"
+    assert a.packages.len() == 2 && a.packages[1] == "zod@^3"
+    assert a.group == "devDependencies" && a.exact
+    assert parse_args(["uninstall", "react"]).command == "remove"
+    assert !parse_args(["remove"]).error.is_empty()
+    assert parse_args(["clean-install"]).command == "ci"
+    assert parse_args(["store", "status"]).sub == "status"
 }
 
 test "rejects unknown flags" {

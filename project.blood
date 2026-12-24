@@ -1,0 +1,246 @@
+namespace gush.project
+
+/// A package.json that can't be used.
+@derive(Show)
+pub struct ProjectError {
+    pub message: str
+}
+
+/// Reads a package.json into a resolver node (dependencies of every kind, bins).
+pub fn read_node(text: [u8], path: str) -> gush.resolve.Node fails { ProjectError } {
+    let n = try {
+        let c = std.json.Cursor.new(text)
+        let m = gush.registry.read_manifest(c, "", c.str_or("version", "")?)?
+        let dev: Vec<(str, str)> = []
+        if c.opt_field("devDependencies")? is .Some(d) {
+            let it = d
+            while it.next_field()? is .Some(f) {
+                let spec = if f.value.kind()? == std.json.Kind.Str { f.value.as_str()? } else { "*" }
+                dev.push((std.text.from_utf8_slice(f.key_raw) ?? "", spec))
+            }
+        }
+        gush.resolve.Node {
+            path: path.clone(),
+            name: m.name.clone(),
+            pkg_name: m.name.clone(),
+            version: m.version.clone(),
+            deps: m.deps.clone(),
+            dev_deps: dev,
+            optional_deps: m.optional_deps.clone(),
+            peer_deps: m.peer_deps.clone(),
+            peer_optional: m.peer_optional.clone(),
+            bins: m.bins.clone(),
+            source: true,
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail ProjectError { message: "${if path.is_empty() { "package.json" } else { "$path/package.json" }} is not valid JSON (at byte $at)" }
+    }
+    // npm drops an optional dependency from `dependencies` when it is listed in both.
+    let opt_names: Set<str> = []
+    for d in n.optional_deps { opt_names.insert(d.0.clone()) }
+    n.deps.retain { d => !opt_names.contains(d.0) }
+    n
+}
+
+/// The `workspaces` globs of a package.json (array form or `{ "packages": [...] }`).
+pub fn workspace_globs(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        let .Some(w) = c.opt_field("workspaces")? else { return out }
+        let list = if w.kind()? == std.json.Kind.Object {
+            let .Some(p) = w.opt_field("packages")? else { return out }
+            p
+        } else { w }
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            if x.kind()? == std.json.Kind.Str { out.push(x.as_str()?) }
+        }
+    }
+    out
+}
+
+/// Expands workspace globs (`packages/*`, `apps/web`) to folders holding a package.json.
+pub fn expand_workspaces(dir: str, globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for g in globs {
+        let pattern = std.path.normalize(g)
+        if pattern.ends_with("/*") || pattern.ends_with("/**") {
+            let cut = if pattern.ends_with("/**") { 3 } else { 2 }
+            let base_view: view str = pattern[..pattern.len() - cut]
+            let base = base_view.to_owned()
+            let entries = std.sys.Fs.list(std.path.join(dir, base)) ?? []
+            let names: Vec<str> = []
+            for e in entries {
+                if e.kind is .Dir && !e.name.starts_with(".") { names.push(e.name.clone()) }
+            }
+            names.sort()
+            for name in names {
+                let rel = std.path.join(base, name)
+                if std.sys.Fs.exists(std.path.join(std.path.join(dir, rel), "package.json")) ?? false {
+                    out.push(rel)
+                }
+            }
+        } else if std.sys.Fs.exists(std.path.join(std.path.join(dir, pattern), "package.json")) ?? false {
+            out.push(pattern)
+        }
+    }
+    out
+}
+
+/// One change to package.json's dependencies.
+pub struct Change {
+    /// `dependencies`, `devDependencies` or `optionalDependencies`; empty to remove.
+    pub group: str
+    pub name: str
+    pub spec: str = ""
+}
+
+const GROUPS: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+
+/// Applies `changes` to package.json text, as npm does: a package moves to its new group,
+/// removals leave every group, groups stay sorted by name, and the file keeps its indentation.
+pub fn edit(text: str, changes: [Change]) -> str fails { ProjectError } {
+    let src = std.bytes.of_str(text)
+    let out = try {
+        let c = std.json.Cursor.new(src)
+        // Current groups.
+        let groups: Map<str, Vec<(str, str)>> = Map.new()
+        for g in GROUPS {
+            let pairs: Vec<(str, str)> = []
+            if c.opt_field(g)? is .Some(obj) {
+                if obj.kind()? == std.json.Kind.Object {
+                    let it = obj
+                    while it.next_field()? is .Some(f) {
+                        pairs.push((std.text.from_utf8_slice(f.key_raw) ?? "", std.text.from_utf8_slice(f.value.raw()?) ?? "\"\""))
+                    }
+                }
+            }
+            groups.insert(g.clone(), pairs)
+        }
+        for ch in changes {
+            for g in GROUPS {
+                if g == "peerDependencies" { continue }
+                let list = groups.lookup(g) ?? []
+                list.retain { p => p.0 != ch.name }
+                groups.insert(g.clone(), list)
+            }
+            if !ch.group.is_empty() {
+                let list = groups.lookup(ch.group) ?? []
+                list.push((ch.name.clone(), gush.lockwrite.q(ch.spec)))
+                list.sort_by { a, b => a.0.cmp(b.0) }
+                groups.insert(ch.group.clone(), list)
+            }
+        }
+        // Rebuild the object: other fields as they were, groups in place (or appended).
+        let compact = "{"
+        let written: Set<str> = []
+        let first = true
+        let it = c
+        while it.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let value = if groups.contains(key) {
+                written.insert(key.clone())
+                let pairs = groups.lookup(key) ?? []
+                if pairs.is_empty() { continue }
+                render_group(pairs)
+            } else {
+                std.text.from_utf8_slice(f.value.raw()?) ?? "null"
+            }
+            if !first { compact.push(",") }
+            first = false
+            compact.push("${gush.lockwrite.q(key)}:$value")
+        }
+        for g in GROUPS {
+            if written.contains(g) { continue }
+            let pairs = groups.lookup(g) ?? []
+            if pairs.is_empty() { continue }
+            if !first { compact.push(",") }
+            first = false
+            compact.push("${gush.lockwrite.q(g)}:${render_group(pairs)}")
+        }
+        compact.push("}")
+        std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: indent_of(text) })?
+    } catch {
+        std.json.Bad { at, .. } => fail ProjectError { message: "package.json is not valid JSON (at byte $at)" }
+    }
+    if out.ends_with("\n") { out } else { "$out\n" }
+}
+
+priv fn render_group(pairs: [(str, str)]) -> str {
+    let s = "{"
+    for i in 0..pairs.len() {
+        if i > 0 { s.push(",") }
+        s.push("${gush.lockwrite.q(pairs[i].0)}:${pairs[i].1}")
+    }
+    s.push("}")
+    s
+}
+
+/// The indentation width of a JSON text (spaces before its first key), default 2.
+pub fn indent_of(text: str) -> u64 {
+    let nl = text.find("\n") ?? std.u64.MAX
+    if nl == std.u64.MAX { return 2 }
+    let n: u64 = 0
+    let i = nl + 1
+    while i < text.len() && text.byte(i) == ' ' {
+        n += 1
+        i += 1
+    }
+    if n == 0 { 2 } else { n }
+}
+
+/// Splits a command-line package spec: `react`, `react@^18`, `@types/node@22`,
+/// `alias@npm:real@1`. Returns (name, spec), spec empty when none was given.
+pub fn split_spec(arg: str) -> (str, str) {
+    let from: u64 = if arg.starts_with("@") { 1 } else { 0 }
+    let at = arg.find_from("@", from) ?? std.u64.MAX
+    if at == std.u64.MAX { return (arg.clone(), "") }
+    let n: view str = arg[..at]
+    let s: view str = arg[at + 1..]
+    (n.to_owned(), s.to_owned())
+}
+
+test "edits dependencies like npm" {
+    let text = """
+        {
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "zod": "^3.0.0",
+                "lodash": "^4.17.21"
+            },
+            "scripts": { "build": "tsc" }
+        }
+        """
+    let out = edit(text, [
+        Change { group: "dependencies", name: "chalk", spec: "^5.3.0" },
+        Change { group: "devDependencies", name: "lodash", spec: "^4.17.21" },
+    ])?
+    assert indent_of(out) == 4
+    let back = std.json.Cursor.new(std.bytes.of_str(out))
+    assert back.field("dependencies")?.str_or("chalk", "")? == "^5.3.0"
+    assert (back.field("dependencies")?.opt_str("lodash")?).is_none()
+    assert back.field("devDependencies")?.str_or("lodash", "")? == "^4.17.21"
+    assert back.field("scripts")?.str_or("build", "")? == "tsc"
+    // Sorted: chalk before zod.
+    assert out.find("\"chalk\"")? < out.find("\"zod\"")?
+    let removed = edit(out, [Change { group: "", name: "lodash" }])?
+    assert !removed.contains("lodash")
+    assert !removed.contains("devDependencies")
+}
+
+test "splits package specs" {
+    assert split_spec("react") == ("react", "")
+    assert split_spec("react@^18.0.0") == ("react", "^18.0.0")
+    assert split_spec("@types/node") == ("@types/node", "")
+    assert split_spec("@types/node@22") == ("@types/node", "22")
+    assert split_spec("cjs@npm:string-width@4") == ("cjs", "npm:string-width@4")
+}
+
+test "reads workspace globs" {
+    let a = workspace_globs(std.bytes.of_str(r#"{ "workspaces": ["packages/*", "apps/web"] }"#))
+    assert a.len() == 2 && a[1] == "apps/web"
+    let b = workspace_globs(std.bytes.of_str(r#"{ "workspaces": { "packages": ["libs/*"] } }"#))
+    assert b.len() == 1 && b[0] == "libs/*"
+}

@@ -1,0 +1,593 @@
+namespace gush.resolve
+
+/// The kinds of dependency edges.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Prod
+    Dev
+    Optional
+    Peer
+    PeerOptional
+}
+
+/// One package folder in the resolved tree.
+pub struct Node {
+    /// "" for the project, `node_modules/a/node_modules/b`, or a workspace folder.
+    pub path: str
+    /// The folder name (differs from `pkg_name` for `npm:` aliases).
+    pub name: str
+    /// The registry name.
+    pub pkg_name: str
+    pub version: str
+    pub resolved: str = ""
+    pub integrity: str = ""
+    /// A workspace symlink in node_modules (`resolved` is the folder).
+    pub link: bool = false
+    /// The project or one of its workspaces.
+    pub source: bool = false
+    pub deps: Vec<(str, str)> = []
+    pub dev_deps: Vec<(str, str)> = []
+    pub optional_deps: Vec<(str, str)> = []
+    pub peer_deps: Vec<(str, str)> = []
+    pub peer_optional: Vec<str> = []
+    pub bins: Vec<(str, str)> = []
+    pub os: Vec<str> = []
+    pub cpu: Vec<str> = []
+    pub has_install_script: bool = false
+    pub dev: bool = false
+    pub optional: bool = false
+    pub dev_optional: bool = false
+}
+
+/// An edge from one node to the node it resolves to.
+@derive(Copy)
+pub struct Edge {
+    pub from: u64
+    pub to: u64
+    pub kind: Kind
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    pub by_path: Map<str, u64> = Map.new()
+    pub edges: Vec<Edge> = []
+    /// Workspace folders, as written in package.json (for the lockfile root).
+    pub workspaces: Vec<str> = []
+    pub warnings: Vec<str> = []
+    /// How many packuments were fetched.
+    pub fetched: u64 = 0
+}
+
+/// A resolution that cannot complete.
+@derive(Show)
+pub struct ResolveError {
+    pub message: str
+}
+
+/// One requested dependency.
+priv struct Req {
+    pub from: u64
+    pub name: str
+    pub spec: str
+    pub kind: Kind
+}
+
+pub fn Tree.add(mut t: Tree, move n: Node) -> u64 {
+    let i = t.nodes.len()
+    t.by_path.insert(n.path.clone(), i)
+    t.nodes.push(n)
+    i
+}
+
+/// The folder whose node_modules a node's parent lookups continue in.
+pub fn parent_loc(loc: str) -> str {
+    let at = std.text.rfind(loc, "/node_modules/") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let head: view str = loc[..at]
+    head.to_owned()
+}
+
+/// Where a package named `name` lives under the folder `loc`.
+pub fn child_path(loc: str, name: str) -> str {
+    if loc.is_empty() { "node_modules/$name" } else { "$loc/node_modules/$name" }
+}
+
+/// The node Node.js would load for `require(name)` from inside `loc`.
+pub fn Tree.find(t: Tree, loc: str, name: str) -> Option<u64> {
+    let here = loc.clone()
+    loop {
+        if t.by_path.lookup(child_path(here, name)) is .Some(i) { return .Some(i) }
+        if here.is_empty() { break }
+        here = parent_loc(here)
+    }
+    .None
+}
+
+/// Splits `npm:real@range` aliases; anything else is `(name, spec)`.
+pub fn unalias(name: str, spec: str) -> (str, str) {
+    if spec.starts_with("npm:") {
+        let rest: view str = spec[4..]
+        let r = rest.to_owned()
+        // The version separator is the last '@' that isn't the scope's leading one.
+        let at = std.text.rfind(r, "@") ?? 0
+        if at > 0 {
+            let n_view: view str = r[..at]
+            let n = n_view.to_owned()
+            let v_view: view str = r[at + 1..]
+            let v = v_view.to_owned()
+            return (n, v)
+        }
+        return (r.clone(), "*")
+    }
+    (name.clone(), spec.clone())
+}
+
+/// True for specs the resolver can satisfy from a registry (ranges, tags, aliases).
+pub fn registry_spec(spec: str) -> bool {
+    let s = spec.trim()
+    if s.starts_with("npm:") { return true }
+    if s.starts_with("file:") || s.starts_with("link:") || s.starts_with("git") || s.starts_with("http:") || s.starts_with("https:") || s.starts_with("github:") || s.starts_with("workspace:") { return false }
+    // `user/repo` is a GitHub shorthand.
+    if s.contains("/") && !s.starts_with("@") { return false }
+    true
+}
+
+/// What the resolver starts from.
+pub struct Input {
+    pub dir: str
+    /// The project's package.json as a manifest, plus devDependencies.
+    pub root: Node
+    /// Workspace folders found on disk, with their manifests.
+    pub workspace_nodes: Vec<Node> = []
+    pub workspace_globs: Vec<str> = []
+    /// The current lockfile's entries, reused where their versions still fit.
+    pub old: Vec<gush.lock.Entry> = []
+}
+
+/// Builds the dependency tree npm would build: each package as high in node_modules as it
+/// can go without clashing, nested under its dependent when an incompatible version already
+/// occupies the spot. Locked versions that still satisfy their ranges are kept.
+pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let t = Tree { workspaces: input.workspace_globs.clone() }
+    let regs = gush.registry.load_registries(input.dir)
+    let auth = gush.npmrc.load(input.dir)
+    let packs: Map<str, gush.registry.Packument> = Map.new()
+    let failed: Map<str, str> = Map.new()
+
+    // Old lock entries by registry name, for reuse.
+    let old_by_name: Map<str, Vec<u64>> = Map.new()
+    let old_by_path: Map<str, u64> = Map.new()
+    for i in 0..input.old.len() {
+        let e = input.old[i].clone()
+        old_by_path.insert(e.path.clone(), i)
+        let list = old_by_name.lookup(e.name) ?? []
+        list.push(i)
+        old_by_name.insert(e.name.clone(), list)
+    }
+
+    let queue: Vec<u64> = []
+    let root = input.root.clone()
+    root.path = ""
+    root.source = true
+    queue.push(t.add(root))
+    for w in input.workspace_nodes {
+        let ws = w.clone()
+        ws.source = true
+        let link = Node {
+            path: child_path("", ws.name),
+            name: ws.name.clone(),
+            pkg_name: ws.name.clone(),
+            version: ws.version.clone(),
+            resolved: ws.path.clone(),
+            link: true,
+            bins: ws.bins.clone(),
+        }
+        queue.push(t.add(ws))
+        let _ = t.add(link)
+    }
+
+    // npm's order: one package at a time, shallowest folder first, then by path. Metadata
+    // for everything queued is fetched ahead, in parallel, so the walk rarely waits.
+    let pending: Vec<str> = []
+    let pending_set: Set<str> = []
+    for i in queue { want_metadata(t, i, input.old, old_by_name, packs, failed, mut pending, mut pending_set) }
+    while !queue.is_empty() {
+        if !pending.is_empty() {
+            let names = std.mem.replace(mut pending, [])
+            pending_set = []
+            let todo: Vec<str> = []
+            for nm in names {
+                if !packs.contains(nm) && !failed.contains(nm) { todo.push(nm.clone()) }
+            }
+            fetch_all(regs, auth, todo, mut packs, mut failed)
+            t.fetched += todo.len()
+        }
+        // Pop the shallowest, then alphabetically first, queued node.
+        let best: u64 = 0
+        for k in 1..queue.len() {
+            if before(t.nodes[queue[k]], t.nodes[queue[best]]) { best = k }
+        }
+        let i = queue.swap_remove(best) ?? 0
+        let n = t.nodes[i].clone()
+        if n.link { continue }
+        for r in requests_of(n, i) {
+            let placed = place(mut t, r, input.old, old_by_name, old_by_path, regs, auth, mut packs, mut failed)?
+            if placed is .Some(j) {
+                queue.push(j)
+                want_metadata(t, j, input.old, old_by_name, packs, failed, mut pending, mut pending_set)
+            }
+        }
+    }
+    compute_flags(mut t)
+    t
+}
+
+/// npm's processing order: shallower folders first, then by path.
+priv fn before(a: Node, b: Node) -> bool {
+    let da = depth_of(a.path)
+    let db = depth_of(b.path)
+    if da != db { return da < db }
+    a.path < b.path
+}
+
+priv fn depth_of(path: str) -> u64 {
+    loop (from: u64 = 0, n: u64 = 0) {
+        let at = path.find_from("node_modules/", from) ?? std.u64.MAX
+        if at == std.u64.MAX { break n }
+        continue(at + 1, n + 1)
+    }
+}
+
+/// Every dependency edge a node asks for, in npm's order.
+priv fn requests_of(n: Node, i: u64) -> Vec<Req> {
+    let reqs: Vec<Req> = []
+    for d in n.deps { reqs.push(Req { from: i, name: d.0.clone(), spec: d.1.clone(), kind: .Prod }) }
+    if n.source {
+        for d in n.dev_deps { reqs.push(Req { from: i, name: d.0.clone(), spec: d.1.clone(), kind: .Dev }) }
+    }
+    for d in n.optional_deps { reqs.push(Req { from: i, name: d.0.clone(), spec: d.1.clone(), kind: .Optional }) }
+    for d in n.peer_deps {
+        let k = if n.peer_optional.contains(d.0) { Kind.PeerOptional } else { Kind.Peer }
+        reqs.push(Req { from: i, name: d.0.clone(), spec: d.1.clone(), kind: k })
+    }
+    reqs.sort_by { a, b => a.name.cmp(b.name) }
+    reqs
+}
+
+/// Queues for prefetching the metadata node `i`'s dependencies will probably need: names
+/// the tree and the lockfile can't already answer.
+priv fn want_metadata(t: Tree, i: u64, old: [gush.lock.Entry], old_by_name: Map<str, Vec<u64>>, packs: Map<str, gush.registry.Packument>, failed: Map<str, str>, mut pending: Vec<str>, mut pending_set: Set<str>) {
+    let n = t.nodes[i].clone()
+    if n.link { return }
+    for r in requests_of(n, i) {
+        if r.kind == Kind.PeerOptional { continue }
+        let (real, range) = unalias(r.name, r.spec)
+        if !registry_spec(range) { continue }
+        if packs.contains(real) || failed.contains(real) || pending_set.contains(real) { continue }
+        if t.find(n.path, r.name) is .Some(j) {
+            if fits(t.nodes[j], range) { continue }
+        }
+        if reusable(old, old_by_name, real, range) is .Some(_) { continue }
+        pending_set.insert(real.clone())
+        pending.push(real)
+    }
+}
+
+/// Fetches packuments in parallel; failures are remembered by name.
+priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, names: [str], mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if names.is_empty() { return }
+    let cache = gush.registry.cache_dir()
+    let now = std.sys.Clock.wall().ns
+    let got = std.tasks.for_n_bounded(names.len(), 24) { i =>
+        let r = try gush.registry.fetch(regs, auth, cache, names[i], now)
+        r
+    }
+    let k: u64 = 0
+    for g in move got {
+        let name = names[k].clone()
+        k += 1
+        match move g {
+            .Ok(p) => packs.insert(name, p)
+            .Err(e) => failed.insert(name, e.message)
+        }
+    }
+}
+
+/// True when node `n` satisfies `range` (workspace links match their own version, and `*`).
+priv fn fits(n: Node, range: str) -> bool {
+    let r = range.trim()
+    if r.is_empty() || r == "*" || r == "latest" { return true }
+    if !registry_spec(r) { return true }
+    if !gush.semver.is_range(r) { return false }
+    gush.semver.satisfies_str(r, n.version)
+}
+
+/// A locked entry for `real` whose version satisfies `range`, preferring the highest.
+priv fn reusable(old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, real: str, range: str) -> Option<u64> {
+    let .Some(list) = by_name.get_view(real) else { return .None }
+    if !gush.semver.is_range(range) { return .None }
+    let best: Option<u64> = .None
+    let ids = list.to_owned()
+    for i in ids {
+        let e = old[i].clone()
+        if e.link || e.resolved.is_empty() { continue }
+        if !gush.semver.satisfies_str(range, e.version) { continue }
+        let better = match best {
+            .Some(b) => gush.semver.compare(gush.semver.parse(e.version) ?? zero(), gush.semver.parse(old[b].version) ?? zero()) == Ordering.Greater
+            .None => true
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+priv fn zero() -> gush.semver.Version {
+    gush.semver.Version { major: 0, minor: 0, patch: 0 }
+}
+
+priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let from = t.nodes[r.from].clone()
+    let (real, range) = unalias(r.name, r.spec)
+    let existing = t.find(from.path, r.name)
+    if existing is .Some(j) {
+        if fits(t.nodes[j], range) {
+            t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+            return .None
+        }
+    }
+    // Optional peers are only linked when something else brings them in.
+    if r.kind == Kind.PeerOptional { return .None }
+    // Hoist to the top when nothing named this is in the way; otherwise nest under the
+    // dependent, which shadows the incompatible copy for it alone.
+    let loc = match existing {
+        .None => ""
+        .Some(j) => conflict_loc(t, j, from.path, r.name)
+    }
+    let path = child_path(loc, r.name)
+    if t.by_path.contains(path) {
+        t.warnings.push("${from.name}: needs ${r.name}@${r.spec}, but $path already holds an incompatible version")
+        return .None
+    }
+
+    // Non-registry specs: keep whatever the lockfile had for them.
+    if !registry_spec(range) {
+        if by_path.lookup(path) is .Some(oi) {
+            let n = node_from_entry(old[oi], path, r.name)
+            let j = t.add(n)
+            t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+            return .Some(j)
+        }
+        if r.kind == Kind.Optional { return .None }
+        fail ResolveError { message: "${from.name} depends on ${r.name}@${r.spec}; gush can't install git, file or URL dependencies yet" }
+    }
+
+    // A locked version that still fits wins: the same spot first, then any spot.
+    let reuse: Option<u64> = .None
+    if by_path.lookup(path) is .Some(oi) {
+        let e = old[oi].clone()
+        if e.name == real && !e.link && !e.resolved.is_empty() && gush.semver.is_range(range) && gush.semver.satisfies_str(range, e.version) {
+            reuse = .Some(oi)
+        }
+    }
+    if reuse.is_none() { reuse = reusable(old, by_name, real, range) }
+    if reuse is .Some(oi) {
+        let n = node_from_entry(old[oi], path, r.name)
+        n.path = settle(t, n.peer_deps, loc, from.path, r.name)
+        let j = t.add(n)
+        t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+        return .Some(j)
+    }
+
+    // Ask the registry.
+    if !packs.contains(real) && !failed.contains(real) {
+        let one: Vec<str> = [real.clone()]
+        fetch_all(regs, auth, one, mut packs, mut failed)
+        t.fetched += 1
+    }
+    let .Some(p) = packs.get_view(real) else {
+        let why = failed.lookup(real) ?? "unknown error"
+        if r.kind == Kind.Optional {
+            t.warnings.push("skipped optional ${r.name}: $why")
+            return .None
+        }
+        fail ResolveError { message: why }
+    }
+    let version = p.pick(range)
+    if version.is_empty() {
+        if r.kind == Kind.Optional {
+            t.warnings.push("skipped optional ${r.name}: no version matches ${r.spec}")
+            return .None
+        }
+        fail ResolveError { message: "no version of $real matches \"$range\" (wanted by ${display(from)})" }
+    }
+    let m = p.manifest(version) catch {
+        gush.registry.RegistryError { message } => fail ResolveError { message }
+    }
+    let n = Node {
+        path: path.clone(),
+        name: r.name.clone(),
+        pkg_name: real.clone(),
+        version: m.version.clone(),
+        resolved: m.tarball.clone(),
+        integrity: m.integrity.clone(),
+        deps: m.deps.clone(),
+        optional_deps: m.optional_deps.clone(),
+        peer_deps: m.peer_deps.clone(),
+        peer_optional: m.peer_optional.clone(),
+        bins: m.bins.clone(),
+        os: m.os.clone(),
+        cpu: m.cpu.clone(),
+        has_install_script: m.has_install_script,
+    }
+    n.path = settle(t, n.peer_deps, loc, from.path, r.name)
+    let j = t.add(n)
+    t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+    .Some(j)
+}
+
+/// Moves a new package deeper when, from its spot, it would see an incompatible version of
+/// one of its peers: the shallowest free folder between `loc` and the dependent's where its
+/// peers fit, else the dependent's own folder.
+priv fn settle(t: Tree, peers: [(str, str)], loc: str, from_loc: str, name: str) -> str {
+    if peers_ok(t, child_path(loc, name), peers) || loc == from_loc { return child_path(loc, name) }
+    let chain: Vec<str> = []
+    let here = from_loc.clone()
+    loop {
+        if here == loc { break }
+        chain.push(here.clone())
+        if here.is_empty() { break }
+        here = parent_loc(here)
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let cand = child_path(chain[k], name)
+        if t.by_path.contains(cand) { continue }
+        if peers_ok(t, cand, peers) { return cand }
+    }
+    child_path(from_loc, name)
+}
+
+priv fn peers_ok(t: Tree, path: str, peers: [(str, str)]) -> bool {
+    for p in peers {
+        if t.find(path, p.0) is .Some(x) {
+            let (_, range) = unalias(p.0, p.1)
+            if !fits(t.nodes[x], range) { return false }
+        }
+    }
+    true
+}
+
+/// Where to put a package whose name is already taken, incompatibly, by node `j` higher up:
+/// the shallowest folder between `j`'s and the dependent's that is free and under which no
+/// already-placed package relies on `j` (so nothing that worked stops working).
+priv fn conflict_loc(t: Tree, j: u64, from_loc: str, name: str) -> str {
+    let blocked_at = parent_loc(t.nodes[j].path)
+    let chain: Vec<str> = []
+    let here = from_loc.clone()
+    loop {
+        if here == blocked_at { break }
+        chain.push(here.clone())
+        if here.is_empty() { break }
+        here = parent_loc(here)
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let cand = chain[k].clone()
+        if t.by_path.contains(child_path(cand, name)) { continue }
+        let relied = false
+        for e in t.edges {
+            if e.to != j { continue }
+            let p = t.nodes[e.from].path.clone()
+            if p == cand || p.starts_with("$cand/node_modules/") { relied = true }
+        }
+        if !relied { return cand }
+    }
+    from_loc.clone()
+}
+
+priv fn display(n: Node) -> str {
+    if n.path.is_empty() { "the project" } else { "${n.name}@${n.version}" }
+}
+
+priv fn node_from_entry(e: gush.lock.Entry, path: str, name: str) -> Node {
+    Node {
+        path: path.clone(),
+        name: name.clone(),
+        pkg_name: e.name.clone(),
+        version: e.version.clone(),
+        resolved: e.resolved.clone(),
+        integrity: e.integrity.clone(),
+        deps: e.dependencies.clone(),
+        optional_deps: e.optional_dependencies.clone(),
+        peer_deps: e.peer_dependencies.clone(),
+        peer_optional: e.peer_optional.clone(),
+        bins: e.bins.clone(),
+        os: e.os.clone(),
+        cpu: e.cpu.clone(),
+        has_install_script: e.has_install_script,
+    }
+}
+
+/// npm's `dev` / `optional` / `devOptional` flags: what a production or optional-less
+/// install may leave out.
+priv fn compute_flags(mut t: Tree) {
+    let n = t.nodes.len()
+    let prod_req = reach(t, false, false)
+    let prod_any = reach(t, false, true)
+    let dev_req = reach(t, true, false)
+    let dev_any = reach(t, true, true)
+    for i in 0..n {
+        if t.nodes[i].source || t.nodes[i].link { continue }
+        let flags = if prod_req.contains(i) {
+            (false, false, false)
+        } else if prod_any.contains(i) {
+            if dev_any.contains(i) { (false, false, true) } else { (false, true, false) }
+        } else if dev_any.contains(i) {
+            (true, !dev_req.contains(i), false)
+        } else {
+            (false, false, false)
+        }
+        t.nodes[i].dev = flags.0
+        t.nodes[i].optional = flags.1
+        t.nodes[i].dev_optional = flags.2
+    }
+}
+
+/// Nodes reachable from the project and workspaces: from their dev edges (`from_dev`) or
+/// their other edges, following optional edges only when `through_optional`.
+priv fn reach(t: Tree, from_dev: bool, through_optional: bool) -> Set<u64> {
+    let seen: Set<u64> = []
+    let stack: Vec<u64> = []
+    for e in t.edges {
+        if !t.nodes[e.from].source { continue }
+        let start = if from_dev { e.kind == Kind.Dev } else { e.kind == Kind.Prod || e.kind == Kind.Peer || (through_optional && e.kind == Kind.Optional) }
+        if start { stack.push(e.to) }
+    }
+    // Adjacency, by source node.
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for e in t.edges {
+        let ok = e.kind == Kind.Prod || e.kind == Kind.Peer || (through_optional && (e.kind == Kind.Optional || e.kind == Kind.PeerOptional))
+        if !ok || t.nodes[e.from].source { continue }
+        let list = out.lookup(e.from) ?? []
+        list.push(e.to)
+        out.insert(e.from, list)
+    }
+    while (try stack.pop()).ok() is .Some(i) {
+        if !seen.insert(i) { continue }
+        // A workspace link leads into the workspace's own dependencies, which are roots already.
+        if out.get_view(i) is .Some(next) {
+            let nx = next.to_owned()
+            for j in nx { stack.push(j) }
+        }
+    }
+    seen
+}
+
+test "lookups walk up like Node" {
+    assert parent_loc("node_modules/a/node_modules/b") == "node_modules/a"
+    assert parent_loc("node_modules/a") == ""
+    assert parent_loc("packages/x") == ""
+    assert child_path("", "a") == "node_modules/a"
+    assert child_path("node_modules/a", "@s/b") == "node_modules/a/node_modules/@s/b"
+    let t = Tree {}
+    let _ = t.add(Node { path: "", name: "root", pkg_name: "root", version: "1.0.0" })
+    let _ = t.add(Node { path: "node_modules/b", name: "b", pkg_name: "b", version: "1.0.0" })
+    let _ = t.add(Node { path: "node_modules/a/node_modules/b", name: "b", pkg_name: "b", version: "2.0.0" })
+    assert t.find("node_modules/a", "b") == .Some(2)
+    assert t.find("node_modules/c", "b") == .Some(1)
+    assert t.find("", "zz").is_none()
+}
+
+test "aliases and spec kinds" {
+    let (n, v) = unalias("string-width-cjs", "npm:string-width@^4.2.0")
+    assert n == "string-width" && v == "^4.2.0"
+    let (n2, v2) = unalias("x", "npm:@s/y@1.0.0")
+    assert n2 == "@s/y" && v2 == "1.0.0"
+    assert registry_spec("^1.0.0")
+    assert registry_spec("latest")
+    assert !registry_spec("github:user/repo")
+    assert !registry_spec("user/repo")
+    assert !registry_spec("file:../x")
+}
