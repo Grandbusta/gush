@@ -1,0 +1,181 @@
+namespace gush.yarn1integrity
+
+/// What Yarn 1 records in `node_modules/.yarn-integrity` after an install, so a later
+/// `yarn install` sees the tree is current and says "Already up-to-date" instead of
+/// relinking everything.
+pub struct Integrity {
+    /// Write the file (a Yarn 1 project).
+    pub on: bool = false
+    /// The project's patterns (and, with workspaces, every workspace's), unsorted.
+    pub patterns: Vec<str> = []
+    /// Every pattern Yarn's resolver reaches -> its `resolved` value in yarn.lock.
+    pub entries: Vec<(str, str)> = []
+    /// node_modules folders Yarn checks (relative), listed when they exist.
+    pub folders: Vec<str> = []
+}
+
+/// Every pattern Yarn's resolver reaches from `asked` (workspaces aside), with its
+/// `resolved` value: the lockfile Yarn would save, as `.yarn-integrity` records it.
+pub fn reached(y: gush.yarnlock.YarnLock, asked: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = []
+    let done: Set<u64> = []
+    let queue: Vec<str> = []
+    for a in asked { queue.push(a.clone()) }
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue[at].clone()
+        at += 1
+        if !seen.insert(p.clone()) { continue }
+        let .Some(pk) = y.patterns.lookup(p) else { continue }
+        if y.pkgs[pk].ws.is_empty() { out.push((p.clone(), y.pkgs[pk].resolved.clone())) }
+        if !done.insert(pk) { continue }
+        for d in y.pkgs[pk].deps { queue.push(d.clone()) }
+    }
+    out
+}
+
+/// The file as Yarn writes it (`JSON.stringify(…, null, 2)`, no final newline).
+pub fn render(i: Integrity, system: str, flags: [str], linked: [str], folders: [str]) -> str {
+    let patterns = i.patterns.clone()
+    patterns.sort()
+    let fl: Vec<str> = []
+    for f in flags { fl.push(f.clone()) }
+    fl.sort()
+    let lm: Vec<str> = []
+    for l in linked { lm.push(l.clone()) }
+    lm.sort()
+    let entries = i.entries.clone()
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let out = "{\n  \"systemParams\": ${quote(system)},\n"
+    out.push("  \"modulesFolders\": ${list(folders)},\n")
+    out.push("  \"flags\": ${list(fl)},\n")
+    out.push("  \"linkedModules\": ${list(lm)},\n")
+    out.push("  \"topLevelPatterns\": ${list(patterns)},\n")
+    if entries.is_empty() {
+        out.push("  \"lockfileEntries\": {},\n")
+    } else {
+        out.push("  \"lockfileEntries\": {\n")
+        for k in 0..entries.len() {
+            let sep = if k + 1 < entries.len() { "," } else { "" }
+            out.push("    ${quote(entries[k].0)}: ${quote(entries[k].1)}$sep\n")
+        }
+        out.push("  },\n")
+    }
+    out.push("  \"files\": [],\n  \"artifacts\": {}\n}")
+    out
+}
+
+priv fn list(xs: [str]) -> str {
+    if xs.is_empty() { return "[]" }
+    let out = "[\n"
+    for k in 0..xs.len() {
+        let sep = if k + 1 < xs.len() { "," } else { "" }
+        out.push("    ${quote(xs[k])}$sep\n")
+    }
+    out.push("  ]")
+    out
+}
+
+/// A JSON string literal.
+pub fn quote(s: str) -> str {
+    let out = "\""
+    for b in std.bytes.of_str(s) {
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b < 32u8 { out.push("\\u00${std.enc.hex_str([b][..])}") }
+        else { out.push_byte(b) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Writes the file after a Yarn 1 install (only when it changed).
+pub fn write(dir: str, i: Integrity, ignore_scripts: bool, production: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if !i.on { return }
+    let folders: Vec<str> = []
+    for f in i.folders {
+        if std.sys.Fs.exists(std.path.join(dir, f)) ?? false { folders.push(f.clone()) }
+    }
+    let flags: Vec<str> = []
+    if ignore_scripts { flags.push("ignoreScripts") }
+    if production { flags.push("production") }
+    let text = render(i, system_params(), flags, linked_modules(), folders)
+    let path = std.path.join(std.path.join(dir, "node_modules"), ".yarn-integrity")
+    if (std.sys.Fs.read_text(path) ?? "") == text { return }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "node_modules"))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Yarn's `getSystemParams`: `<platform>-<arch>-<node ABI>`, for the `node` on PATH (the ABI
+/// is asked once per node binary and remembered under the gush home).
+pub fn system_params() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let id = node_id()
+    let cache = std.path.join(gush.store.root(), "node-abi")
+    let known = std.sys.Fs.read_text(cache) ?? ""
+    let abi = ""
+    for line in known.lines() {
+        let tab = line.find("\t") ?? std.u64.MAX
+        if tab == std.u64.MAX { continue }
+        let k: view str = line[..tab]
+        if k == id {
+            let v: view str = line[tab + 1..]
+            abi = v.to_owned()
+        }
+    }
+    if abi.is_empty() && id != "no-node" {
+        let cmd = std.sys.command("node")
+        cmd.args = ["-p", "process.versions.modules"]
+        let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if r is .Some(o) {
+            abi = o.stdout.trim()
+            let _ok: Option<()> = try {
+                std.sys.Fs.make_dir_all(gush.store.root())?
+                std.sys.Fs.write_atomic(cache, std.bytes.of_str("$known$id\t$abi\n"))?
+            }
+        }
+    }
+    "${gush.install.node_platform()}-${gush.install.node_arch()}-$abi"
+}
+
+priv fn node_id() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for d in path.split(":") {
+        if d.is_empty() { continue }
+        let candidate = std.path.join(d, "node")
+        if !(std.sys.Fs.exists(candidate) ?? false) { continue }
+        let real = std.sys.Fs.resolve(candidate) ?? ""
+        if real.is_empty() { continue }
+        let st = std.sys.Fs.stat(real) catch {
+            std.sys.IoError { .. } => continue
+        }
+        return "$real:${st.len}:${st.modified.ns}"
+    }
+    "no-node"
+}
+
+/// Packages registered with `yarn link` (Yarn lists its link folder into the file).
+pub fn linked_modules() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let base = if xdg.is_empty() { std.path.join(std.sys.Env.var("HOME") ?? ".", ".config") } else { xdg }
+    let folder = std.path.join(base, "yarn/link")
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with("@") {
+            for s in std.sys.Fs.list(std.path.join(folder, e.name)) ?? [] { out.push("${e.name}/${s.name}") }
+        } else {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+test "renders like JSON.stringify" {
+    let i = Integrity { on: true, patterns: ["b@^1", "a@^2"], entries: [("b@^1", "https://x/b.tgz#1"), ("a@^2", "")], folders: ["node_modules"] }
+    let t = render(i, "darwin-arm64-147", ["ignoreScripts"], [], ["node_modules"])
+    assert t.starts_with("{\n  \"systemParams\": \"darwin-arm64-147\",\n  \"modulesFolders\": [\n    \"node_modules\"\n  ],\n  \"flags\": [\n    \"ignoreScripts\"\n  ],\n  \"linkedModules\": [],\n  \"topLevelPatterns\": [\n    \"a@^2\",\n    \"b@^1\"\n  ],\n  \"lockfileEntries\": {\n    \"a@^2\": \"\",\n")
+    assert t.ends_with("  },\n  \"files\": [],\n  \"artifacts\": {}\n}")
+}

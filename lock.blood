@@ -49,6 +49,8 @@ pub struct Lock {
     pub entries: Vec<Entry> = []
     /// Yarn 1: command links as Yarn makes them, (bin folder, command, target file).
     pub bin_links: Vec<(str, str, str)> = []
+    /// Yarn 1: what goes into node_modules/.yarn-integrity.
+    pub yarn_integrity: gush.yarn1integrity.Integrity = gush.yarn1integrity.Integrity {}
 }
 
 /// Why a lockfile could not be used.

@@ -268,6 +268,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     if to_add.is_empty() && sum.removed == 0 {
         sum.up_to_date = true
+        gush.yarn1integrity.write(o.dir, lock.yarn_integrity, o.ignore_scripts, o.omit_dev)?
         return sum
     }
 
@@ -581,6 +582,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     // 7. Remember what is installed, for the next run.
     std.sys.Fs.make_dir_all(modules)?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
+    gush.yarn1integrity.write(o.dir, lock.yarn_integrity, o.ignore_scripts, o.omit_dev)?
     sum
 }
 
@@ -667,6 +669,12 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         gush.lock.read_spec_pairs(c, "peerDependencies", mut _peers)?
         for p in _peers { specs.insert("peerDependencies ${p.0}", p.1.clone()) }
     }
+    // Yarn's patterns come from the cleaned groups (a name in two groups counts once).
+    top = []
+    let rg = gush.yarn1ws.read_groups(pj)
+    for g in [rg.deps.clone(), rg.dev.clone(), rg.optional.clone()] { for d in g { top.push("${d.0}@${d.1}") } }
+    let integrity_patterns = top.clone()
+    let ws_folders: Vec<str> = []
     // Workspaces join as packages of their own (after the locked ones).
     let n_locked = y.pkgs.len()
     if has_ws {
@@ -676,6 +684,8 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         }
         let ws = gush.yarn1ws.setup(mut y, pj, wss)
         top = ws.top.clone()
+        integrity_patterns = ws.integrity.clone()
+        for i in ws.ws_pkgs { ws_folders.push(y.pkgs[i].ws.clone()) }
         if !ws.missing.is_empty() {
             fail InstallError { message: "package.json and yarn.lock are out of sync: ${ws.missing[0]} is in a package.json but not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
         }
@@ -812,9 +822,12 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let asked: Vec<str> = []
     for r in res { asked.push(r.1.clone()) }
     for t in top { asked.push(t.clone()) }
+    let integrity = gush.yarn1integrity.Integrity { on: true, patterns: integrity_patterns, entries: gush.yarn1integrity.reached(y, asked), folders: ["node_modules"] }
+    for f in ws_folders { integrity.folders.push(if f == "." { "node_modules" } else { "$f/node_modules" }) }
+    integrity.folders.sort()
     gush.yarnlock.resolve_peers(mut y, asked, res)
     let placed = gush.yarnlock.hoist(y, top)
-    let lock = gush.lock.Lock { version: 3, root_specs: specs }
+    let lock = gush.lock.Lock { version: 3, root_specs: specs, yarn_integrity: integrity }
     lock.bin_links = gush.yarnlock.bin_links(y, placed)
     let _ = bins
     for pl in placed {

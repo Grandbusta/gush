@@ -12,6 +12,9 @@ pub struct Setup {
     pub missing: Vec<str> = []
     /// Package indices of the workspaces (the aggregator first).
     pub ws_pkgs: Vec<u64> = []
+    /// `.yarn-integrity`'s topLevelPatterns: the project's patterns that aren't workspaces,
+    /// then every dependency group of every workspace (the aggregator too).
+    pub integrity: Vec<str> = []
 }
 
 /// The aggregator's name (Yarn appends a random UUID; nothing depends on its value).
@@ -163,6 +166,18 @@ pub fn setup(mut y: gush.yarnlock.YarnLock, root: [u8], wss: [(str, Vec<u8>)]) -
     out.top.push("$agg@1.0.0")
     for k in 0..names.len() {
         if !named.contains(names[k]) { out.top.push("${names[k]}@${versions[k]}") }
+    }
+    for t in out.top {
+        let pk = y.patterns.lookup(t) ?? std.u64.MAX
+        if pk == std.u64.MAX || y.pkgs[pk].ws.is_empty() { out.integrity.push(t.clone()) }
+    }
+    let all_groups: Vec<Groups> = []
+    for k in 0..names.len() { all_groups.push(groups[k].clone()) }
+    all_groups.push(ag.clone())
+    for g in all_groups {
+        for list in [g.dev.clone(), g.deps.clone(), g.optional.clone(), g.peers.clone()] {
+            for d in list { out.integrity.push("${d.0}@${d.1}") }
+        }
     }
     out
 }
