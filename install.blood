@@ -826,9 +826,10 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
             linker = v.to_owned().trim().replace("\"", "").replace("'", "")
         }
     }
-    if linker != "node-modules" && linker != "pnp" {
-        fail InstallError { message: "this Yarn project uses nodeLinker: $linker, which gush doesn't support yet (it supports node-modules and pnp)." }
+    if linker != "node-modules" && linker != "pnp" && linker != "pnpm" {
+        fail InstallError { message: "this Yarn project uses nodeLinker: $linker, which gush doesn't support (it supports node-modules, pnp and pnpm)." }
     }
+    if linker != "pnp" { remove_pnp_files(o.dir, rc)? }
     let lock = gush.berrylock.parse(std.bytes.of_str(text)) catch {
         gush.berrylock.BerryError { message } => fail InstallError { message }
     }
@@ -872,6 +873,7 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     }
     gush.berrylock.resolve_virtuals(mut lock, ws_locs)
     if linker == "pnp" { return berry_pnp(o, rc, lock, ws_locs, folders, pj)? }
+    if linker == "pnpm" { return berry_pnpm(o, rc, lock, folders, root_loc, pj)? }
     ws = gush.berrylock.workspace_order(lock, root_loc, ws)
     let tree = gush.berrylock.build_tree(lock, root_loc, ws, (node_platform(), node_arch(), node_libc()))
     let dbg = std.sys.Env.var("GUSH_DEBUG_HOIST") ?? ""

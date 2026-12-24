@@ -373,3 +373,200 @@ priv fn berry_pnp(o: Options, rc: str, lock: gush.berrylock.BLock, roots: Vec<st
 priv fn quote_opt(s: str) -> str {
     if s.contains(" ") { "\"${s.replace("\"", "\\\"")}\"" } else { s.clone() }
 }
+
+// Yarn 2+ with `nodeLinker: pnpm` (plugin-pnpm's PnpmLinker): each package copied to
+// node_modules/.store/<slug>/package, its dependencies symlinked beside it in
+// node_modules/.store/<slug>/node_modules, workspaces' dependencies in their own node_modules,
+// and node_modules/.package-map.json.
+
+priv fn berry_pnpm(o: Options, rc: str, lock: gush.berrylock.BLock, folders: Map<str, str>, root_loc: str, pj: Vec<u8>) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+    let project = std.sys.Fs.resolve(o.dir) ?? o.dir.clone()
+    let store_dir = yarnrc_value(rc, "pnpmStoreFolder")
+    if store_dir.is_empty() { store_dir = "node_modules/.store" }
+    let virtual_folder = yarnrc_value(rc, "virtualFolder")
+    if virtual_folder.is_empty() { virtual_folder = ".yarn/__virtual__" }
+    let loose = yarnrc_value(rc, "nodePackageMapType") == "loose"
+    let order = gush.berrylock.accessible_order(lock)
+    let platform = node_platform()
+    let arch = node_arch()
+    let libc = node_libc()
+    let scripts_on = yarn_scripts_default(rc, pj)
+    let meta = read_dependencies_meta(pj)
+    // Sources of the hard packages this machine installs.
+    let regs = gush.registry.load_registries(o.dir)
+    let auth = gush.npmrc.load(o.dir)
+    let cache = gush.registry.cache_dir()
+    let sources: Map<str, (str, str, str)> = Map.new()
+    let wanted: Vec<(str, str)> = []
+    let seen: Set<str> = []
+    let disabled: Set<str> = []
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        if p.soft { continue }
+        let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if !gush.berrylock.conditions_ok(p.conditions, platform, arch, libc) {
+            disabled.insert(real_loc)
+            continue
+        }
+        if sources.contains(real_loc) { continue }
+        let (base_name, base_version, patch) = berry_source(p) catch {
+            InstallError { message } => fail InstallError { message }
+        }
+        sources.insert(real_loc.clone(), (base_name.clone(), base_version.clone(), patch))
+        if seen.insert("$base_name@$base_version") { wanted.push((base_name, base_version)) }
+    }
+    let dists = std.tasks.for_n_bounded(wanted.len(), 24) { i =>
+        gush.registry.version_dist(regs, auth, cache, wanted[i].0, wanted[i].1)
+    }
+    let dist: Map<str, (str, str)> = Map.new()
+    for i in 0..wanted.len() {
+        if dists[i].0.is_empty() {
+            fail InstallError { message: "could not read ${wanted[i].0}@${wanted[i].1} from the registry" }
+        }
+        dist.insert("${wanted[i].0}@${wanted[i].1}", dists[i].clone())
+    }
+    let out = gush.lock.Lock { version: 3 }
+    let _r: Option<()> = try {
+        gush.lock.read_specs(std.json.Cursor.new(pj), mut out.root_specs)?
+    }
+    // Where each installed locator lives (relative to the project), and where its
+    // dependencies go ("" for none).
+    let location: Map<str, str> = Map.new()
+    let deps_at: Map<str, str> = Map.new()
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        let real_loc = "${p.name}@${gush.berrylock.devirtualize(p.reference)}"
+        if p.soft {
+            let .Some(folder) = folders.lookup(real_loc) else {
+                fail InstallError { message: "${p.locator} comes from a source gush can't install from yarn.lock yet" }
+            }
+            if p.reference.starts_with("virtual:") {
+                let vp = gush.berrypnp.virtual_path(project, virtual_folder, gush.berrypnp.slug(loc), std.path.join(project, folder))
+                location.insert(loc.clone(), std.path.relative(project, vp))
+                deps_at.insert(loc.clone(), "")
+            } else {
+                location.insert(loc.clone(), folder.clone())
+                deps_at.insert(loc.clone(), if folder.is_empty() { "node_modules" } else { "$folder/node_modules" })
+            }
+            continue
+        }
+        let base = "$store_dir/${gush.berrypnp.slug(loc)}"
+        location.insert(loc.clone(), "$base/package")
+        deps_at.insert(loc.clone(), "$base/node_modules")
+        if disabled.contains(real_loc) {
+            // Yarn installs a stand-in for packages other platforms need.
+            out.after_files.push(("$base/package/package.json", "{\n  \"name\": \"${p.name}\",\n  \"mocked\": true\n}\n"))
+            continue
+        }
+        let src = sources.lookup(real_loc) ?? ("", "", "")
+        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        let (built, _) = dependency_meta(meta, p.name, p.version)
+        out.entries.push(gush.lock.Entry {
+            path: "$base/package", name: src.0.clone(), version: src.1.clone(), resolved: d.0.clone(), integrity: d.1.clone(),
+            has_install_script: built != "false" && (scripts_on || built == "true"), patch_file: src.2.clone(),
+        })
+    }
+    // The links, and the package map's dependencies.
+    let map_deps: Map<str, Vec<(str, str)>> = Map.new()
+    let ws_links: Map<str, Set<str>> = Map.new()
+    for loc in order {
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        let p = lock.pkgs[pk].clone()
+        let at = deps_at.lookup(loc) ?? ""
+        if at.is_empty() { continue }
+        let is_ws = p.soft
+        let links: Vec<(str, str)> = []
+        let has_self = false
+        for d in p.deps {
+            let r = lock.res.lookup(d.1) ?? ""
+            if r.is_empty() || !location.contains(r) { continue }
+            let target = r.clone()
+            let (tn, tr) = gush.berrylock.split_locator(r)
+            if tr.starts_with("virtual:") && folders.contains("$tn@${gush.berrylock.devirtualize(tr)}") {
+                target = "$tn@${gush.berrylock.devirtualize(tr)}"
+            }
+            if d.0 == p.name { has_self = true }
+            links.push((d.0.clone(), target))
+        }
+        if !has_self && !is_ws { links.push((p.name.clone(), loc.clone())) }
+        let names: Set<str> = []
+        for l in links {
+            let _ = names.insert(l.0.clone())
+            out.entries.push(gush.lock.Entry { path: "$at/${l.0}", name: l.0.clone(), link: true, resolved: location.lookup(l.1) ?? "" })
+        }
+        if is_ws { ws_links.insert(at.clone(), names) }
+        map_deps.insert(loc.clone(), links)
+    }
+    // Workspaces' node_modules hold only their links (and dot-folders), as Yarn leaves them.
+    let ws_dirs: Vec<str> = []
+    for k in ws_links.keys_view() { ws_dirs.push(k.clone()) }
+    for wd in ws_dirs {
+        if wd == "node_modules" { continue }
+        let keep = ws_links.lookup(wd) ?? []
+        let full = std.path.join(project, wd)
+        let .Ok(entries) = try std.sys.Fs.list(full) else { continue }
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            if e.name.starts_with("@") {
+                let .Ok(sub) = try std.sys.Fs.list(std.path.join(full, e.name)) else { continue }
+                for s2 in sub {
+                    if !keep.contains("${e.name}/${s2.name}") { remove_path(std.path.join(std.path.join(full, e.name), s2.name))? }
+                }
+                continue
+            }
+            if !keep.contains(e.name) { remove_path(std.path.join(full, e.name))? }
+        }
+    }
+    // node_modules/.package-map.json (buildPackageMap).
+    let ids: Vec<(str, str)> = []
+    let id_of: Map<str, str> = Map.new()
+    for loc in order {
+        let l = location.lookup(loc) ?? ""
+        let rel = std.path.relative(std.path.join(project, "node_modules"), std.path.join(project, l))
+        let id = if rel.is_empty() || rel == "." || rel == ".." { "." } else { rel.clone() }
+        let url = if rel.is_empty() { "." } else if rel.starts_with(".") { rel.clone() } else { "./$rel" }
+        id_of.insert(loc.clone(), id.clone())
+        ids.push((id, loc.clone()))
+        let _ = url
+    }
+    ids.sort_by { a, b => a.0.cmp(b.0) }
+    let top_deps = map_deps.lookup(root_loc) ?? []
+    let pkgs: Vec<(str, gush.berrypnp.J)> = []
+    let done: Set<str> = []
+    for e in ids {
+        if !done.insert(e.0.clone()) { continue }
+        // A later node with the same id replaces the earlier one's data.
+        let last = e.1.clone()
+        for f in ids { if f.0 == e.0 { last = f.1.clone() } }
+        let deps: Vec<(str, str)> = []
+        if loose { for t in top_deps { deps.push(t.clone()) } }
+        for t in map_deps.lookup(last) ?? [] {
+            deps.retain { x => x.0 != t.0 }
+            deps.push(t.clone())
+        }
+        deps.sort_by { a, b => a.0.cmp(b.0) }
+        let dj: Vec<(str, gush.berrypnp.J)> = []
+        for t in deps { dj.push((t.0.clone(), gush.berrypnp.J.Str(id_of.lookup(t.1) ?? "."))) }
+        let l = location.lookup(last) ?? ""
+        let rel = std.path.relative(std.path.join(project, "node_modules"), std.path.join(project, l))
+        let url = if rel.is_empty() { "." } else if rel.starts_with(".") { rel.clone() } else { "./$rel" }
+        pkgs.push((e.0.clone(), gush.berrypnp.J.Obj([("url", gush.berrypnp.J.Str(url)), ("dependencies", gush.berrypnp.J.Obj(dj))])))
+    }
+    let text = ""
+    gush.berrypnp.stringify_into(gush.berrypnp.J.Obj([("packages", gush.berrypnp.J.Obj(pkgs))]), "", mut text)
+    out.after_files.push(("node_modules/.package-map.json", text))
+    out
+}
+
+/// Yarn's PnP linker removes its files when another linker is in use.
+priv fn remove_pnp_files(dir: str, rc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in [".pnp.cjs", ".pnp.data.json", ".pnp.loader.mjs", ".yarn/.gush-state"] {
+        let p = std.path.join(dir, f)
+        if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? }
+    }
+    let up = yarnrc_value(rc, "pnpUnpluggedFolder")
+    let unplugged = std.path.join(dir, if up.is_empty() { ".yarn/unplugged" } else { up })
+    if std.sys.Fs.exists(unplugged)? { std.sys.Fs.remove_tree(unplugged)? }
+}

@@ -448,7 +448,7 @@ priv fn pretty_into(j: J, st: u64, indent: str, mut out: str) {
 }
 
 /// JSON.stringify(data, null, 2).
-priv fn stringify_into(j: J, indent: str, mut out: str) {
+pub fn stringify_into(j: J, indent: str, mut out: str) {
     match j {
         .Null => out.push("null")
         .Bool(b) => out.push(if b { "true" } else { "false" })
