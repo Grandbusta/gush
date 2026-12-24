@@ -1,0 +1,97 @@
+name: Release
+
+# Push a tag like v0.1.0 (matching VERSION in main.blood) to build and publish binaries.
+# Run it by hand for a dry run that builds and tests everything without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  BLOOD_VERSION: 0.0.22
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-15 }
+          # Ubuntu 22.04 keeps the glibc requirement at 2.35.
+          - { target: linux-x64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clang 18 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 18
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Version
+        id: version
+        run: |
+          version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' main.blood)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "Tag ${GITHUB_REF_NAME} doesn't match VERSION $version in main.blood" >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: |
+          blood pkg fetch
+          blood build gush.main -o gush
+
+      - name: Smoke test
+        run: sh ci/smoke.sh ./gush
+
+      - name: Package
+        run: |
+          mkdir dist
+          tar -czf "dist/gush-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz" gush README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gush-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Gush ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --verify-tag
