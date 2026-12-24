@@ -18,9 +18,23 @@ const HELP: str = """
       gush exec <cmd> [args]   Run a command from node_modules/.bin, or install it once into
                                a cache and run it, like npx (also: gush x; -p <pkg> to name
                                the package)
+      gush rebuild [<pkg>...]  Run install scripts again (of the named packages, or of every
+                               package that has them), refreshing their built copies in the store
+      gush install -g <pkg>... Install packages globally (also add -g, remove -g, update -g);
+                               their commands go in ~/.gush/bin
+      gush ls -g               List global packages and links
+      gush bin [-g]            Print the folder commands are linked into
+      gush link                In a package folder: make it available to `gush link <name>`
+                               and put its commands in ~/.gush/bin
+      gush link <name|path>    In a project: point node_modules/<name> at a linked package or
+                               a folder (the next `gush install` puts the locked one back)
+      gush unlink [<name>]     Undo `gush link` (here, or `-g <name>` for the global link)
       gush store path          Print where the shared store lives
-      gush store status        Show how many packages the store holds
-      gush store prune         Delete the whole store (it refills on the next install)
+      gush store status        Show what the store holds: used by live projects, or unused
+      gush store prune         Delete store entries no installed project uses (--dry-run to
+                               only report, --all to delete the whole store)
+      gush store verify        Check stored packages against their file lists; delete broken
+                               ones so the next install fetches them again (--quick: sizes only)
       gush --version
 
     Options:
@@ -32,6 +46,9 @@ const HELP: str = """
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
+      --os=<os> --cpu=<cpu>    Install packages for another platform (e.g. --os=linux
+      --libc=<glibc|musl>      --cpu=x64 for a Linux container); install scripts are then
+                               skipped. Also read from supportedArchitectures (pnpm, Yarn)
 
     Gush reads package-lock.json v2/v3, checks every download against its integrity hash,
     keeps one copy of each package in ~/.gush/store (or $$GUSH_HOME), and clones it into
@@ -58,11 +75,19 @@ pub struct Args {
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
     pub error: str = ""
+    /// `-g`: the global project.
+    pub global: bool = false
+    /// `--os`, `--cpu`, `--libc`.
+    pub platform: gush.target.Target = gush.target.Target {}
+    /// `store prune --all`, `--dry-run`; `store verify --quick`.
+    pub all: bool = false
+    pub dry_run: bool = false
+    pub quick: bool = false
 }
 
 /// Gush's own command names (anything else is taken as a script name).
 pub fn is_command(t: str) -> bool {
-    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version"] {
+    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version", "rebuild", "link", "ln", "unlink", "bin", "ls", "list"] {
         if c == t { return true }
     }
     false
@@ -118,6 +143,23 @@ pub fn parse_args(argv: [str]) -> Args {
             a.install.lockfile_only = true
         } else if t == "--ignore-scripts" {
             a.install.ignore_scripts = true
+        } else if t == "-g" || t == "--global" || t == "--location=global" {
+            a.global = true
+        } else if t.starts_with("--os=") || t.starts_with("--cpu=") || t.starts_with("--libc=") {
+            let eq = t.find("=") ?? 0
+            let v_view: view str = t[eq + 1..]
+            let v = v_view.to_owned()
+            if t.starts_with("--os=") { a.platform.os = v } else if t.starts_with("--cpu=") { a.platform.cpu = v } else { a.platform.libc = v }
+        } else if t == "--os" || t == "--cpu" || t == "--libc" {
+            if i >= argv.len() { a.error = "$t needs a value"; return a }
+            if t == "--os" { a.platform.os = argv[i].clone() } else if t == "--cpu" { a.platform.cpu = argv[i].clone() } else { a.platform.libc = argv[i].clone() }
+            i += 1
+        } else if t == "--all" {
+            a.all = true
+        } else if t == "--dry-run" {
+            a.dry_run = true
+        } else if t == "--quick" {
+            a.quick = true
         } else if t == "-C" || t == "--dir" {
             if i >= argv.len() { a.error = "$t needs a folder"; return a }
             a.install.dir = argv[i].clone()
@@ -154,6 +196,8 @@ pub fn parse_args(argv: [str]) -> Args {
     if a.command == "rm" || a.command == "uninstall" || a.command == "un" || a.command == "r" { a.command = "remove" }
     if a.command == "up" || a.command == "upgrade" { a.command = "update" }
     if a.command == "x" || a.command == "dlx" { a.command = "exec" }
+    if a.command == "ln" { a.command = "link" }
+    if a.command == "list" { a.command = "ls" }
     if a.command == "exec" && a.target.is_empty() && a.error.is_empty() { a.error = "exec needs a command to run" }
     if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
     if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
@@ -174,7 +218,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let _ = try std.sys.Stdio.write_out("gush $VERSION\n")
         return 0
     }
-    if a.command == "store" { return store_command(a.sub) }
+    if a.command == "store" { return store_command(a) }
+    if a.command == "link" || a.command == "unlink" || a.command == "bin" || (a.command == "ls" && a.global) {
+        return provide { gush.store.Sys } { link_command(a) }
+    }
     if a.command == "run" || a.command == "run-script" { return run_command(a) }
     // Network setup shared by everything that downloads: proxy, extra CA certificates.
     let net = net_setup(a.install.dir) catch {
@@ -199,12 +246,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return code
     }
-    if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" {
+    if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" && a.command != "rebuild" {
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
     }
+    if a.global {
+        let gd = gush.global.prepare() catch {
+            gush.global.GlobalError { message } => {
+                std.sys.Stdio.eprintln("gush: $message")
+                return 1
+            }
+        }
+        a.install.dir = gd
+    }
     let opts = a.install.clone()
     opts.progress = std.sys.Stdio.is_tty(2)
+    if a.command == "rebuild" {
+        opts.rebuild = true
+        opts.rebuild_names = a.packages.clone()
+        opts.ignore_scripts = false
+    }
+    let target_env = gush.target.env_patch(gush.target.choose(opts.dir, a.platform))
     let req = gush.add.Request { opts: opts.clone(), group: a.group.clone(), exact: a.exact }
     if a.command == "install" { req.adds = a.packages.clone() }
     if a.command == "remove" { req.removes = a.packages.clone() }
@@ -212,12 +274,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         req.update = true
         req.targets = a.packages.clone()
     }
-    let strict = a.command == "ci"
+    let strict = a.command == "ci" || a.command == "rebuild"
     let t0 = std.sys.Clock.now()
     let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
     let hosts2 = hosts.share()
     let result: Result<gush.add.Outcome, str> = try {
-        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys, std.sys.Env.Overlay(move target_env) } {
             if strict {
                 .Ok(gush.add.Outcome { summary: gush.install.run(opts)? })
             } else {
@@ -240,7 +302,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
                 let what = if o.lock_written { "updated package-lock.json" } else { "package-lock.json unchanged" }
                 lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
             }
-            if !a.install.lockfile_only { lines.push(report(s, ms)) }
+            if a.command == "rebuild" {
+                lines.push(if s.scripts == 0 { "Nothing to rebuild\n" } else { "Rebuilt: ${s.scripts} install scripts run in ${format_ms(ms)}\n" })
+            } else if !a.install.lockfile_only { lines.push(report(s, ms)) }
+            if a.global {
+                let cmds = provide { gush.store.Sys } { gush.global.sync_bins() }
+                if !cmds.is_empty() { lines.push("Global commands in ${gush.global.bin_dir()}: ${std.text.join(cmds, ", ")}\n") }
+                lines.push(gush.global.path_hint())
+            }
             let _ = try std.sys.Stdio.write_out(lines)
             if a.verbose {
                 let _ = try std.sys.Stdio.write_out("  placed: ${s.cloned} cloned, ${s.hardlinked} hard-linked, ${s.copied} copied\n  store: ${gush.store.root()}\n")
@@ -375,47 +444,84 @@ priv fn show_kind(k: std.sys.IoKind) -> str {
     }
 }
 
-priv fn store_command(sub: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+priv fn store_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let sub = a.sub.clone()
     let root = gush.store.root()
     if sub == "path" || sub.is_empty() {
         let _ = try std.sys.Stdio.write_out("$root\n")
         return 0
     }
     if sub == "status" {
-        let n = count_packages(root)
-        let _ = try std.sys.Stdio.write_out("$root\n$n packages\n")
+        let _ = try std.sys.Stdio.write_out("$root\n${gush.gc.status_text(gush.gc.status())}")
         return 0
     }
-    if sub == "prune" {
-        let ok = try {
-            if std.sys.Fs.exists(root)? { std.sys.Fs.remove_tree(root)? }
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !ok {
+    if sub == "prune" && a.all {
+        if !gush.gc.wipe() {
             std.sys.Stdio.eprintln("gush: could not delete $root")
             return 1
         }
         let _ = try std.sys.Stdio.write_out("Deleted $root\n")
         return 0
     }
-    std.sys.Stdio.eprintln("gush: unknown store command `$sub` (use path, status or prune)")
+    if sub == "prune" {
+        let r = gush.gc.prune(a.dry_run, 7) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("gush: prune failed (${show_kind(kind)}) at $path")
+                return 1
+            }
+        }
+        let _ = try std.sys.Stdio.write_out(gush.gc.prune_text(r, a.dry_run))
+        return 0
+    }
+    if sub == "verify" {
+        let r = gush.gc.verify(!a.quick, a.dry_run) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("gush: verify failed (${show_kind(kind)}) at $path")
+                return 1
+            }
+        }
+        let _ = try std.sys.Stdio.write_out(gush.gc.verify_text(r, a.dry_run))
+        return if r.broken.is_empty() { 0 } else { 1 }
+    }
+    std.sys.Stdio.eprintln("gush: unknown store command `$sub` (use path, status, prune or verify)")
     2
 }
 
-priv fn count_packages(root: str) -> u64 needs { std.sys.Fs } {
-    let n = try {
-        let total: u64 = 0
-        for shard in std.sys.Fs.list(root)? {
-            if shard.name == "tmp" || !(shard.kind is .Dir) { continue }
-            total += std.sys.Fs.list(std.path.join(root, shard.name))?.len()
+/// `gush link`, `gush unlink`, `gush bin`, `gush ls -g`.
+priv fn link_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, gush.store.Sys } {
+    let dir = a.install.dir.clone()
+    let out = try {
+        {
+            if a.command == "bin" {
+                if a.global { "${gush.global.bin_dir()}\n" } else { "${std.path.join(std.sys.Fs.resolve(dir) ?? dir.clone(), "node_modules/.bin")}\n" }
+            } else if a.command == "ls" {
+                gush.global.list_text()
+            } else if a.command == "link" {
+                if a.packages.is_empty() {
+                    gush.global.register(dir)?
+                } else {
+                    let text = ""
+                    for p in a.packages { text.push(gush.global.link_into(dir, p)?) }
+                    text
+                }
+            } else if a.packages.is_empty() {
+                gush.global.unregister(dir, false)?
+            } else {
+                let text = ""
+                for p in a.packages {
+                    text.push(if a.global { gush.global.unregister(p, true)? } else { gush.global.unlink_from(dir, p)? })
+                }
+                text
+            }
         }
-        total
     } catch {
-        std.sys.IoError { .. } => 0
+        gush.global.GlobalError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
     }
-    n
+    let _ = try std.sys.Stdio.write_out(out)
+    0
 }
 
 test "parses install flags" {

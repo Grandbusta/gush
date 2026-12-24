@@ -91,6 +91,7 @@ pub fn put(store: str, key: str, files: [gush.unpack.File], salt: u64) needs { s
     let tmp = std.path.join(tmp_root, "$key-$salt")
     if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
     gush.unpack.write_files(files, tmp)?
+    gush.gc.write_manifest(store, key, files)
     let parent = std.path.parent(final_dir) ?? store.clone()
     std.sys.Fs.make_dir_all(parent)?
     std.sys.Fs.rename(tmp, final_dir) catch {

@@ -1165,9 +1165,9 @@ pub fn conditions_ok(cond: str, os: str, cpu: str, libc: str) -> bool {
         let v: view str = p2[eq + 1..]
         let key = k.to_owned().trim()
         let val = v.to_owned().trim()
-        if key == "os" && val != os { return false }
-        if key == "cpu" && val != cpu { return false }
-        if key == "libc" && os == "linux" && val != libc { return false }
+        if key == "os" && !gush.install.one_of(val, os) { return false }
+        if key == "cpu" && !gush.install.one_of(val, cpu) { return false }
+        if key == "libc" && gush.install.one_of("linux", os) && !libc.is_empty() && !gush.install.one_of(val, libc) { return false }
     }
     true
 }

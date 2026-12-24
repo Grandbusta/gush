@@ -13,6 +13,11 @@ pub struct Options {
     pub progress: bool = false
     /// Resolve and write package-lock.json without installing anything.
     pub lockfile_only: bool = false
+    /// `gush rebuild`: place packages with install scripts afresh and run their scripts
+    /// again (only those named in `rebuild_names`, when any), refreshing their built
+    /// snapshots in the store.
+    pub rebuild: bool = false
+    pub rebuild_names: Vec<str> = []
 }
 
 /// What an install did.
@@ -62,7 +67,15 @@ priv struct Want {
 /// incrementally: packages already in place stay, and packages already in the store are
 /// cloned instead of downloaded.
 pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+    // Held for the whole install, so `gush store prune` never deletes what this run uses.
+    let store_lock = gush.gc.lock_shared(gush.store.root())?
+    defer std.sys.Fs.close_quiet(move store_lock)
     let sum = Summary {}
+    // Installing for another platform (--os/--cpu): its install scripts can't run here.
+    let cross = cross_target()
+    let scripts_asked = !o.ignore_scripts
+    let o = o.clone()
+    if !cross.is_empty() { o.ignore_scripts = true }
     let lock_path = std.path.join(o.dir, "package-lock.json")
     let bun_path = std.path.join(o.dir, "bun.lock")
     let from_bun = false
@@ -240,8 +253,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let modules = std.path.join(o.dir, "node_modules")
     let state_path = std.path.join(modules, STATE_FILE)
     let old: Map<str, str> = Map.new()
+    let old_node = ""
     if std.sys.Fs.exists(state_path)? {
-        old = read_state(std.sys.Fs.read_text(state_path) ?? "")
+        let state_text = std.sys.Fs.read_text(state_path) ?? ""
+        old = read_state(state_text)
+        old_node = state_node(state_text)
     } else if std.sys.Fs.exists(modules)? {
         // Installed by something else: start clean, as npm ci does.
         std.sys.Fs.remove_tree(modules)?
@@ -258,16 +274,23 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     sum.removed = removed_paths.len()
 
+    // Packages built under another Node (or named by `gush rebuild`) are placed afresh and
+    // built again.
+    let node_id = node_identity()
+    let node_changed = !o.ignore_scripts && !old_node.is_empty() && old_node != node_id
+    let redo = rebuild_paths(o, wants, node_changed)
+    if node_changed && !redo.is_empty() { sum.warnings.push("Node.js changed since the last install: building ${redo.len()} packages again") }
     let to_add: Vec<Want> = []
     for w in wants {
         let same = (old.lookup(w.entry.path) ?? "") == w.key
-        if same && !under_any(w.entry.path, removed_paths) && std.sys.Fs.exists(std.path.join(o.dir, w.entry.path))? {
+        if same && !redo.contains(w.entry.path) && !under_any(w.entry.path, removed_paths) && !under_any(w.entry.path, redo) && std.sys.Fs.exists(std.path.join(o.dir, w.entry.path))? {
             continue
         }
         to_add.push(w.clone())
     }
     if to_add.is_empty() && sum.removed == 0 {
         sum.up_to_date = true
+        if !gush.gc.has_record(o.dir) { remember(o.dir, wants, desired, node_id) }
         return sum
     }
 
@@ -279,11 +302,13 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let side_keys: Map<str, str> = Map.new()
     let prebuilt: Set<str> = []
     if !o.ignore_scripts {
-        let node_id = node_identity()
         for w in to_add {
             if !w.entry.has_install_script || w.entry.link { continue }
             let sk = side_key(w, desired, node_id)
-            if std.sys.Fs.exists(gush.store.built_dir(store, sk)) ?? false {
+            if o.rebuild && redo.contains(w.entry.path) {
+                // `gush rebuild`: the scripts run again and replace the snapshot.
+                let _ = try std.sys.Fs.remove_tree(gush.store.built_dir(store, sk))
+            } else if std.sys.Fs.exists(gush.store.built_dir(store, sk)) ?? false {
                 prebuilt.insert(w.entry.path.clone())
             }
             side_keys.insert(w.entry.path.clone(), sk)
@@ -526,6 +551,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 
     // 6. Install scripts: deepest packages first, packages at one depth side by side,
     //    then the project's own.
+    if scripts_asked && !cross.is_empty() { sum.warnings.push("install scripts were not run: $cross") }
     if !o.ignore_scripts {
         let extra_path = npm_gyp_dir()
         let scripted: Vec<Want> = []
@@ -568,7 +594,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 }
             }
         }
-        let root_plan = lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false)
+        let root_plan = if o.rebuild { [] } else { lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false) }
         if !root_plan.is_empty() {
             let out = std.sys.Process.run_status(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: o.dir.clone(), name: lock.root_name.clone(), extra_path: extra_path.clone() }, root_plan))?
             sum.scripts += root_plan.len()
@@ -580,8 +606,43 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
 
     // 7. Remember what is installed, for the next run.
     std.sys.Fs.make_dir_all(modules)?
-    std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
+    let state_node_id = if o.ignore_scripts { old_node } else { node_id.clone() }
+    std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state_node(desired, state_node_id)))?
+    remember(o.dir, wants, desired, node_id)
     sum
+}
+
+/// Records which store entries and built snapshots the project uses, for `gush store prune`.
+priv fn remember(dir: str, wants: [Want], desired: Map<str, str>, node_id: str) needs { std.sys.Env, std.sys.Fs } {
+    let keys: Vec<str> = []
+    let built: Vec<str> = []
+    for w in wants {
+        if w.entry.link || !desired.contains(w.entry.path) { continue }
+        keys.push(w.key.clone())
+        if w.fetch_key != w.key && !w.fetch_key.is_empty() { keys.push(w.fetch_key.clone()) }
+        if w.entry.has_install_script { built.push(side_key(w, desired, node_id)) }
+    }
+    gush.gc.record(dir, keys, built)
+}
+
+/// The installed packages whose install scripts must run again: for `gush rebuild`, those
+/// named (every one when none is named); after a Node change, every package with scripts.
+priv fn rebuild_paths(o: Options, wants: [Want], node_changed: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if o.ignore_scripts || (!o.rebuild && !node_changed) { return out }
+    for w in wants {
+        if w.entry.link { continue }
+        if o.rebuild {
+            if !o.rebuild_names.is_empty() && !o.rebuild_names.contains(w.entry.name) { continue }
+        } else if !w.entry.has_install_script {
+            continue
+        }
+        let dir = std.path.join(o.dir, w.entry.path)
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        if lifecycle_plan(dir, ["preinstall", "install", "postinstall"], true).is_empty() { continue }
+        out.push(w.entry.path.clone())
+    }
+    out
 }
 
 priv fn bin_dir_of(root: str, e: gush.lock.Entry) -> str {
@@ -1128,7 +1189,7 @@ pub fn resolve_dep(path: str, name: str, desired: Map<str, str>) -> str {
 /// What a package's install scripts depend on: the package itself, the platform, the Node
 /// binary, and the exact packages it resolves as dependencies.
 priv fn side_key(w: Want, desired: Map<str, str>, node_id: str) -> str {
-    let text = "gush-side-1|${w.key}|${node_platform()}|${node_arch()}|$node_id"
+    let text = "gush-side-1|${w.key}|${host_platform()}|${host_arch()}|$node_id"
     for d in w.entry.deps {
         text.push("|$d=${resolve_dep(w.entry.path, d, desired)}")
     }
@@ -1215,8 +1276,42 @@ pub fn is_git_resolved(resolved: str) -> bool {
     resolved.starts_with("git+") || resolved.starts_with("git://") || resolved.starts_with("github:")
 }
 
+/// The OS packages are installed for: `GUSH_TARGET_OS` when set (by `--os`, or from
+/// supportedArchitectures; may be a comma-separated list), else this machine's.
+pub fn node_platform() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var("GUSH_TARGET_OS") ?? ""
+    if !t.is_empty() { return t }
+    host_platform()
+}
+
+/// The CPU packages are installed for: `GUSH_TARGET_CPU` when set, else this machine's.
+pub fn node_arch() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var("GUSH_TARGET_CPU") ?? ""
+    if !t.is_empty() { return t }
+    host_arch()
+}
+
+/// Why install scripts can't run here: the target platform (see [[node_platform]]) leaves
+/// out this machine. Empty when they can.
+pub fn cross_target() -> str needs { std.sys.Env, std.sys.Fs } {
+    let os = node_platform()
+    let cpu = node_arch()
+    if one_of(host_platform(), os) && one_of(host_arch(), cpu) { return "" }
+    let libc = node_libc()
+    let what = if libc.is_empty() { "$os/$cpu" } else { "$os/$cpu/$libc" }
+    "installing for $what on ${host_platform()}/${host_arch()}"
+}
+
+/// `x` is `list` or one of its comma-separated items.
+pub fn one_of(x: str, list: str) -> bool {
+    if x == list { return true }
+    if !list.contains(",") { return false }
+    for item in list.split(",") { if item.trim() == x { return true } }
+    false
+}
+
 /// Node's name for this OS (`process.platform`).
-pub fn node_platform() -> str {
+pub fn host_platform() -> str {
     match std.os.target() {
         .MacOs => "darwin"
         .Linux => "linux"
@@ -1227,8 +1322,12 @@ pub fn node_platform() -> str {
 
 /// The C library on Linux, as npm names it: `musl` when its loader is present, else `glibc`
 /// (empty elsewhere; npm checks `libc` only on Linux).
-pub fn node_libc() -> str needs { std.sys.Fs } {
-    if node_platform() != "linux" { return "" }
+pub fn node_libc() -> str needs { std.sys.Fs, std.sys.Env } {
+    let t = std.sys.Env.var("GUSH_TARGET_LIBC") ?? ""
+    if !t.is_empty() { return t }
+    if !one_of("linux", node_platform()) { return "" }
+    // Installing for Linux from elsewhere: most Linux machines and images use glibc.
+    if host_platform() != "linux" { return "glibc" }
     for dir in ["/lib", "/usr/lib", "/lib64"] {
         let names = std.sys.Fs.list(dir) ?? []
         for e in names {
@@ -1239,7 +1338,7 @@ pub fn node_libc() -> str needs { std.sys.Fs } {
 }
 
 /// Node's name for this CPU (`process.arch`).
-pub fn node_arch() -> str {
+pub fn host_arch() -> str {
     match std.os.host_cpu() {
         .Aarch64 => "arm64"
         .X86_64 => "x64"
@@ -1250,6 +1349,11 @@ pub fn node_arch() -> str {
 /// plain names allows only those.
 pub fn allowed(list: [str], current: str) -> bool {
     if list.is_empty() { return true }
+    // Several targets (supportedArchitectures): allowed when any of them allows it.
+    if current.contains(",") {
+        for c in current.split(",") { if allowed(list, c.trim()) { return true } }
+        return false
+    }
     let has_positive = false
     for item in list {
         if item.starts_with("!") {
@@ -1523,9 +1627,25 @@ priv fn read_state(text: str) -> Map<str, str> {
 }
 
 priv fn write_state(m: Map<str, str>) -> str {
-    let out = "gush-state 1\n"
+    write_state_node(m, "")
+}
+
+/// The state file, with the Node the packages were built for in its first line (so the
+/// next install sees a Node change and builds them again).
+priv fn write_state_node(m: Map<str, str>, node: str) -> str {
+    let out = if node.is_empty() { "gush-state 1\n" } else { "gush-state 1 node:$node\n" }
     m.for_each { k, v => out.push("$k\t$v\n") }
     out
+}
+
+/// The Node recorded in a state file's first line, or empty.
+priv fn state_node(text: str) -> str {
+    let nl = text.find("\n") ?? text.len()
+    let first: view str = text[..nl]
+    let at = first.find(" node:") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let v: view str = first[at + 6..]
+    v.to_owned()
 }
 
 test "dependencies resolve like Node" {
@@ -1551,6 +1671,22 @@ test "os and cpu rules follow npm" {
     assert !allowed(["linux"], "darwin")
     assert !allowed(["!darwin"], "darwin")
     assert allowed(["!win32"], "darwin")
+}
+
+test "state remembers the Node" {
+    let m: Map<str, str> = Map.new()
+    m.insert("node_modules/a", "sha512-aa")
+    let t = write_state_node(m, "/n/bin/node:123:456")
+    assert state_node(t) == "/n/bin/node:123:456"
+    assert read_state(t).len() == 1
+    assert state_node(write_state(m)) == ""
+}
+
+test "targets can be lists" {
+    assert allowed(["linux"], "darwin,linux")
+    assert !allowed(["win32"], "darwin,linux")
+    assert allowed(["!darwin"], "darwin,linux")
+    assert one_of("x64", "arm64, x64") && !one_of("x6", "x64") && one_of("x64", "x64")
 }
 
 test "state round-trips" {

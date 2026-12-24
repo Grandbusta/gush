@@ -1,0 +1,314 @@
+namespace gush.global
+
+// Global packages and `gush link`.
+//
+// Global packages live in one ordinary project, `$GUSH_HOME/global` (package.json,
+// package-lock.json, node_modules), installed with the normal machinery; the commands of
+// its direct dependencies are linked into `$GUSH_HOME/bin`. `gush link` in a package folder
+// registers it in `$GUSH_HOME/links/<name>` (and links its commands into the same bin
+// folder); `gush link <name>` in a project points node_modules/<name> at it.
+//
+// Like npm, a later `gush install` undoes links: a linked path is recorded in
+// node_modules/.gush-state as `userlink:<target>`, so the next install removes it, and puts
+// back the locked package when the lockfile has one.
+
+/// A global or link command that cannot go ahead.
+@derive(Show)
+pub struct GlobalError {
+    pub message: str
+}
+
+/// The global project folder.
+pub fn global_dir() -> str needs { std.sys.Env } {
+    std.path.join(gush.gc.home(), "global")
+}
+
+/// Where global commands are linked.
+pub fn bin_dir() -> str needs { std.sys.Env } {
+    std.path.join(gush.gc.home(), "bin")
+}
+
+/// Where `gush link` registers package folders.
+pub fn links_dir() -> str needs { std.sys.Env } {
+    std.path.join(gush.gc.home(), "links")
+}
+
+/// Makes sure the global project exists and answers its folder.
+pub fn prepare() -> str needs { std.sys.Env, std.sys.Fs } fails { GlobalError } {
+    let dir = global_dir()
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let pj = std.path.join(dir, "package.json")
+        if !std.sys.Fs.exists(pj)? {
+            std.sys.Fs.write_atomic(pj, std.bytes.of_str("{\n  \"name\": \"gush-global\",\n  \"private\": true,\n  \"dependencies\": {}\n}\n"))?
+        }
+    }
+    if made is .Err(_) { fail GlobalError { message: "can't create the global folder $dir" } }
+    dir
+}
+
+/// Commands a package declares: (command, file relative to the package).
+pub fn package_bins(pkg_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let text = std.sys.Fs.read(std.path.join(pkg_dir, "package.json")) ?? []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        let name = c.str_or("name", "")?
+        if c.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, name, mut out)? }
+    }
+    out.retain { b => !b.0.is_empty() && !b.0.contains("/") && b.0 != ".." && b.0 != "." }
+    out
+}
+
+/// A package folder's name and version from its package.json.
+pub fn name_version(pkg_dir: str) -> (str, str) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read(std.path.join(pkg_dir, "package.json")) ?? []
+    let got = try {
+        let c = std.json.Cursor.new(text)
+        (c.str_or("name", "")?, c.str_or("version", "")?)
+    } catch {
+        std.json.Bad { .. } => ("", "")
+    }
+    got
+}
+
+/// Names of the global project's direct dependencies.
+pub fn global_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read(std.path.join(global_dir(), "package.json")) ?? []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        for g in ["dependencies", "optionalDependencies", "devDependencies"] {
+            let pairs: Vec<(str, str)> = []
+            gush.lock.read_spec_pairs(c, g, mut pairs)?
+            for p in pairs { if !out.contains(p.0) { out.push(p.0.clone()) } }
+        }
+    }
+    out
+}
+
+/// Names registered with `gush link`, and the folders they point at.
+pub fn links() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let root = links_dir()
+    for e in std.sys.Fs.list(root) ?? [] {
+        if e.name.starts_with("@") && e.kind is .Dir {
+            for s in std.sys.Fs.list(std.path.join(root, e.name)) ?? [] {
+                let n = "${e.name}/${s.name}"
+                out.push((n.clone(), std.sys.Fs.read_link(std.path.join(root, n)) ?? ""))
+            }
+        } else if !e.name.starts_with(".") {
+            out.push((e.name.clone(), std.sys.Fs.read_link(std.path.join(root, e.name)) ?? ""))
+        }
+    }
+    out
+}
+
+/// Brings `$GUSH_HOME/bin` in line with the global packages and registered links: a link for
+/// every command of a global package (or, failing that, of a registered link), and none
+/// left pointing at packages that are gone. Answers the commands linked.
+pub fn sync_bins() -> Vec<str> needs { std.sys.Env, std.sys.Fs, gush.store.Sys } {
+    let bins = bin_dir()
+    let home = gush.gc.home()
+    let want: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    // Registered links first, so a global install of the same command wins.
+    for l in links() {
+        let pkg = std.path.join(links_dir(), l.0)
+        for b in package_bins(pkg) {
+            if !want.contains(b.0) { order.push(b.0.clone()) }
+            want.insert(b.0.clone(), std.path.join(pkg, gush.install.clean_rel(b.1)))
+        }
+    }
+    let modules = std.path.join(global_dir(), "node_modules")
+    for n in global_names() {
+        let pkg = std.path.join(modules, n)
+        for b in package_bins(pkg) {
+            if !want.contains(b.0) { order.push(b.0.clone()) }
+            want.insert(b.0.clone(), std.path.join(pkg, gush.install.clean_rel(b.1)))
+        }
+    }
+    let _mk = try std.sys.Fs.make_dir_all(bins)
+    // Remove our links that are no longer wanted (anything else in the folder stays).
+    for e in std.sys.Fs.list(bins) ?? [] {
+        let p = std.path.join(bins, e.name)
+        let target = std.sys.Fs.read_link(p) ?? ""
+        if target.is_empty() || !target.starts_with(home) { continue }
+        if (want.lookup(e.name) ?? "") == target { continue }
+        let _ = try std.sys.Fs.remove(p)
+    }
+    let linked: Vec<str> = []
+    for cmd in order {
+        let target = want.lookup(cmd) ?? ""
+        if !(std.sys.Fs.exists(target) ?? false) { continue }
+        let p = std.path.join(bins, cmd)
+        if (std.sys.Fs.read_link(p) ?? "") != target {
+            let _ = try std.sys.Fs.remove(p)
+            let _ = try std.sys.Fs.symlink(target, p)
+        }
+        gush.store.make_executable(target)
+        linked.push(cmd.clone())
+    }
+    linked
+}
+
+/// A hint to put the global bin folder on PATH, or "" when it is there.
+pub fn path_hint() -> str needs { std.sys.Env } {
+    let bins = bin_dir()
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if d == bins || d == "$bins/" { return "" }
+    }
+    "Add gush's global commands to your PATH:\n  export PATH=\"$bins:$$PATH\"\n"
+}
+
+/// `gush ls -g`.
+pub fn list_text() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = global_dir()
+    let rows: Vec<str> = []
+    for n in global_names() {
+        let (_name, v) = name_version(std.path.join(std.path.join(dir, "node_modules"), n))
+        rows.push(if v.is_empty() { "$n (not installed)" } else { "$n@$v" })
+    }
+    for l in links() {
+        let (_name, v) = name_version(std.path.join(links_dir(), l.0))
+        rows.push("${l.0}@$v -> ${l.1} (linked)")
+    }
+    let out = "$dir\n"
+    if rows.is_empty() { out.push("(no global packages)\n") }
+    for i in 0..rows.len() {
+        let branch = if i + 1 == rows.len() { "└── " } else { "├── " }
+        out.push("$branch${rows[i]}\n")
+    }
+    out
+}
+
+/// `gush link` in a package folder: registers it as a global link and links its commands.
+pub fn register(dir: str) -> str needs { std.sys.Env, std.sys.Fs, gush.store.Sys } fails { GlobalError } {
+    let abs = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let (name, version) = name_version(abs)
+    if name.is_empty() { fail GlobalError { message: "no package.json with a name in $abs" } }
+    let link = std.path.join(links_dir(), name)
+    let made = try {
+        std.sys.Fs.make_dir_all(std.path.parent(link) ?? links_dir())?
+        if (std.sys.Fs.read_link(link) ?? "") != "" { std.sys.Fs.remove(link)? }
+        std.sys.Fs.symlink(abs, link)?
+    }
+    if made is .Err(_) { fail GlobalError { message: "can't create $link" } }
+    let cmds = sync_bins()
+    let out = "Linked $name@$version globally: $link -> $abs\n"
+    let mine: Vec<str> = []
+    for b in package_bins(abs) { if cmds.contains(b.0) { mine.push(b.0.clone()) } }
+    if !mine.is_empty() { out.push("Commands in ${bin_dir()}: ${std.text.join(mine, ", ")}\n") }
+    out.push(path_hint())
+    out
+}
+
+/// `gush unlink` in a package folder (or `gush unlink -g <name>`): removes the global link.
+pub fn unregister(name_or_dir: str, by_name: bool) -> str needs { std.sys.Env, std.sys.Fs, gush.store.Sys } fails { GlobalError } {
+    let name = if by_name { name_or_dir.clone() } else { name_version(std.sys.Fs.resolve(name_or_dir) ?? name_or_dir.clone()).0 }
+    if name.is_empty() { fail GlobalError { message: "no package.json with a name in $name_or_dir" } }
+    let link = std.path.join(links_dir(), name)
+    let is_link = (std.sys.Fs.read_link(link) ?? "") != ""
+    if !is_link { fail GlobalError { message: "$name is not linked globally" } }
+    let gone = try std.sys.Fs.remove(link)
+    if gone is .Err(_) { fail GlobalError { message: "can't remove $link" } }
+    let _ = sync_bins()
+    "Removed the global link for $name\n"
+}
+
+/// `gush link <name>` / `gush link <folder>` in a project: points node_modules/<name> at the
+/// registered (or given) folder, and links its commands into node_modules/.bin.
+pub fn link_into(project: str, what: str) -> str needs { std.sys.Env, std.sys.Fs, gush.store.Sys } fails { GlobalError } {
+    let is_path = what.starts_with(".") || what.starts_with("/") || what.starts_with("~") || (what.contains("/") && !what.starts_with("@"))
+    let target = if is_path {
+        let p = if what.starts_with("~/") { let rest: view str = what[2..]
+            std.path.join(std.sys.Env.var("HOME") ?? ".", rest.to_owned()) } else { std.path.join(project, what) }
+        std.sys.Fs.resolve(p) ?? p
+    } else {
+        let reg = std.path.join(links_dir(), what)
+        let t = std.sys.Fs.read_link(reg) ?? ""
+        if t.is_empty() { fail GlobalError { message: "$what is not linked globally: run `gush link` in its folder first (or `gush link <path>`)" } }
+        t
+    }
+    let (name, version) = name_version(target)
+    if name.is_empty() { fail GlobalError { message: "no package.json with a name in $target" } }
+    let rel_path = "node_modules/$name"
+    let dst = std.path.join(project, rel_path)
+    let proj_abs = std.sys.Fs.resolve(project) ?? project.clone()
+    if target == proj_abs { fail GlobalError { message: "can't link a package into itself" } }
+    let made = try {
+        let parent = std.path.parent(dst) ?? project.clone()
+        std.sys.Fs.make_dir_all(parent)?
+        remove_any(dst)?
+        std.sys.Fs.symlink(target, dst)?
+        let bins = std.path.join(project, "node_modules/.bin")
+        for b in package_bins(target) {
+            std.sys.Fs.make_dir_all(bins)?
+            let l = std.path.join(bins, b.0)
+            remove_any(l)?
+            std.sys.Fs.symlink("../$name/${gush.install.clean_rel(b.1)}", l)?
+            gush.store.make_executable(std.path.join(target, gush.install.clean_rel(b.1)))
+        }
+    }
+    if made is .Err(_) { fail GlobalError { message: "can't link $dst" } }
+    set_state(project, rel_path, "userlink:$target")
+    "Linked $name@$version: $dst -> $target\n"
+}
+
+/// `gush unlink <name>` in a project: removes the link and its commands. The next
+/// `gush install` puts back the locked package, if the lockfile has one.
+pub fn unlink_from(project: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { GlobalError } {
+    let rel_path = "node_modules/$name"
+    let dst = std.path.join(project, rel_path)
+    let target = std.sys.Fs.read_link(dst) ?? ""
+    if target.is_empty() { fail GlobalError { message: "$name is not linked in this project" } }
+    let done = try {
+        std.sys.Fs.remove(dst)?
+        let bins = std.path.join(project, "node_modules/.bin")
+        for e in std.sys.Fs.list(bins) ?? [] {
+            let p = std.path.join(bins, e.name)
+            if (std.sys.Fs.read_link(p) ?? "").starts_with("../$name/") { std.sys.Fs.remove(p)? }
+        }
+    }
+    if done is .Err(_) { fail GlobalError { message: "can't remove $dst" } }
+    set_state(project, rel_path, "")
+    "Unlinked $name. Run `gush install` to put back the version in the lockfile, if any.\n"
+}
+
+priv fn remove_any(p: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(p) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if st.kind is .Dir { std.sys.Fs.remove_tree(p)? } else { std.sys.Fs.remove(p)? }
+}
+
+/// Sets (or, with an empty value, drops) one path in node_modules/.gush-state, when the
+/// project has one (without it, the next install starts node_modules afresh anyway).
+priv fn set_state(project: str, rel_path: str, value: str) needs { std.sys.Fs } {
+    let state = std.path.join(project, "node_modules/.gush-state")
+    let text = std.sys.Fs.read_text(state) ?? ""
+    if text.is_empty() { return }
+    let _w = try std.sys.Fs.write_atomic(state, std.bytes.of_str(state_with(text, rel_path, value)))
+}
+
+/// A state file's text with `rel_path` set to `value` (dropped when empty).
+pub fn state_with(text: str, rel_path: str, value: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.starts_with("$rel_path\t") { continue }
+        out.push(line.clone())
+        out.push("\n")
+    }
+    if !value.is_empty() { out.push("$rel_path\t$value\n") }
+    out
+}
+
+test "state edits for links" {
+    let t = "gush-state 1\nnode_modules/a\tsha512-a\nnode_modules/b\tsha512-b\n"
+    let linked = state_with(t, "node_modules/a", "userlink:/x/a")
+    assert linked == "gush-state 1\nnode_modules/b\tsha512-b\nnode_modules/a\tuserlink:/x/a\n"
+    assert state_with(linked, "node_modules/a", "") == "gush-state 1\nnode_modules/b\tsha512-b\n"
+}
