@@ -24,6 +24,10 @@ pub struct Pkg {
     pub nohoist: Vec<str> = []
     /// The entry's lines as written in yarn.lock (without the key line), to write it back as is.
     pub raw: str = ""
+    /// The entry's first pattern.
+    pub pattern: str = ""
+    /// A `link:` dependency: the folder it links to (relative to the project).
+    pub link_to: str = ""
 }
 
 pub struct YarnLock {
@@ -62,7 +66,7 @@ pub fn parse(text: str) -> YarnLock fails { YarnLockError } {
                 if first.is_empty() { first = pat.clone() }
                 out.patterns.insert(pat, idx)
             }
-            out.pkgs.push(Pkg { name: pattern_name(first) })
+            out.pkgs.push(Pkg { name: pattern_name(first), pattern: first.clone() })
             cur = idx
             section = ""
             continue
@@ -224,8 +228,9 @@ pub fn hoist(lock: YarnLock, top: [str]) -> Vec<Placed> {
                 "node_modules/${std.text.join(parts, "/node_modules/")}"
             }
             let pk = h.hms[i].pkg
-            let link = !h.lock.pkgs[pk].ws.is_empty()
-            out.push(Placed { path: path.clone(), key: key.clone(), pkg: pk, direct: h.hms[i].direct, dest: path.clone(), real: if link { h.lock.pkgs[pk].ws.clone() } else { path.clone() }, link, nohoist: h.hms[i].nohoist })
+            let link = !h.lock.pkgs[pk].ws.is_empty() || !h.lock.pkgs[pk].link_to.is_empty()
+            let target = if !h.lock.pkgs[pk].ws.is_empty() { h.lock.pkgs[pk].ws.clone() } else { h.lock.pkgs[pk].link_to.clone() }
+            out.push(Placed { path: path.clone(), key: key.clone(), pkg: pk, direct: h.hms[i].direct, dest: path.clone(), real: if link { target } else { path.clone() }, link, nohoist: h.hms[i].nohoist })
         }
     }
     // Yarn copies in localeCompare order, and what lands inside a workspace's symlink goes to
