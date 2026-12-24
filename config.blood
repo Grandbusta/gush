@@ -1,0 +1,1445 @@
+namespace gush.config
+
+// Configuration readers for every package manager whose projects Gush installs.
+//
+// Which tool's files apply follows the lockfile Gush installs from ([[project_kind]]):
+// - every project: npm config. `npm_config_*` environment variables, then the project's
+//   `.npmrc`, the user's (`$NPM_CONFIG_USERCONFIG` or `~/.npmrc`), the global one
+//   (`$NPM_CONFIG_GLOBALCONFIG` or `$PREFIX/etc/npmrc`) and npm's builtin `npmrc`, the first
+//   that sets a key wins. pnpm projects also read `pnpm_config_*` and pnpm's global `rc`.
+// - Yarn 1: `.yarnrc` (the project's folder and its parents, then `~/.yarnrc`) and `YARN_*`
+//   environment variables, over npm config (Yarn 1 reads `.npmrc` too).
+// - Yarn 2+: `.yarnrc.yml` (the project's folder and its parents, then `~/.yarnrc.yml`) and
+//   `YARN_*` environment variables, over npm config.
+// - Bun: `BUN_CONFIG_REGISTRY` / `NPM_CONFIG_REGISTRY`, then the project's `bunfig.toml`, then
+//   `$XDG_CONFIG_HOME/.bunfig.toml` or `~/.bunfig.toml`, over `.npmrc`.
+
+/// Settings for one project, from the configuration of the tool that locked it.
+pub struct Config {
+    /// Whose configuration applies: "npm", "pnpm", "yarn1" (Yarn 1), "berry" (Yarn 2+), "bun".
+    pub kind: str = "npm"
+    /// npm-style settings after layering (key -> value; `key[]=` lists joined by newlines).
+    pub npm: Map<str, str> = Map.new()
+    /// The default registry, ending in `/`.
+    pub registry: str = "https://registry.npmjs.org/"
+    /// `@scope` -> registry base URL (ending in `/`).
+    pub scoped: Vec<(str, str)> = []
+    /// `Authorization` headers by URL prefix (`//host/path`), sent with every request there.
+    pub auth: Vec<(str, str)> = []
+    /// Headers sent only for scoped packages (Yarn without `npmAlwaysAuth` / `always-auth`).
+    pub auth_scoped: Vec<(str, str)> = []
+    pub https_proxy: str = ""
+    pub http_proxy: str = ""
+    /// Comma-separated hosts reached without the proxy.
+    pub no_proxy: str = ""
+    /// Extra trusted CA certificates (a PEM file).
+    pub cafile: str = ""
+    /// `strict-ssl` / `enableStrictSsl` (Gush always verifies certificates).
+    pub strict_ssl: bool = true
+    pub save_exact: bool = false
+    /// What `gush add` puts before a resolved version (`save-prefix`, default `^`).
+    pub save_prefix: str = "^"
+    pub ignore_scripts: bool = false
+    pub omit_dev: bool = false
+    pub omit_optional: bool = false
+    pub omit_peer: bool = false
+    pub engine_strict: bool = false
+    pub legacy_peer_deps: bool = false
+    pub strict_peer_deps: bool = false
+    /// `before`: only versions published before this date (empty when unset).
+    pub before: str = ""
+    pub fetch_retries: u64 = 2
+    pub fetch_timeout_ms: u64 = 300_000
+    /// Downloads at once from `maxsockets` / Yarn `networkConcurrency` / `network-concurrency`
+    /// (0 when unset).
+    pub max_sockets: u64 = 0
+    /// pnpm's `.npmrc` keys (empty / false when unset).
+    pub node_linker: str = ""
+    pub shamefully_hoist: bool = false
+    pub hoist: str = ""
+    pub hoist_pattern: Vec<str> = []
+    pub public_hoist_pattern: Vec<str> = []
+    /// Things worth telling the user (unsupported settings).
+    pub warnings: Vec<str> = []
+}
+
+/// Reads every configuration source that applies to the project at `dir`.
+pub fn load(dir: str) -> Config needs { std.sys.Fs, std.sys.Env } {
+    let kind = project_kind(dir)
+    let m = npm_settings(dir, kind)
+    if kind == "yarn1" {
+        for kv in yarn1_settings(dir) { m.insert(kv.0.clone(), kv.1.clone()) }
+    }
+    let c = from_npm(m, kind)
+    if kind == "berry" { apply_berry(mut c, read_berry(dir)) }
+    if kind == "bun" { apply_bun(mut c, dir) }
+    mirror_yarn_registry(mut c)
+    if !c.strict_ssl {
+        c.warnings.push("strict-ssl is off in your configuration, but gush always checks TLS certificates (point cafile at your registry's CA instead)")
+    }
+    c
+}
+
+/// Which tool's configuration applies to the project at `dir`: the tool whose lockfile Gush
+/// installs from (package-lock.json, bun.lock, yarn.lock, pnpm-lock.yaml, in that order),
+/// else the one `packageManager` names, else the one whose settings file is present.
+pub fn project_kind(dir: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(dir, "package-lock.json")) ?? false { return "npm" }
+    if std.sys.Fs.exists(std.path.join(dir, "bun.lock")) ?? false { return "bun" }
+    let ylock = std.path.join(dir, "yarn.lock")
+    if std.sys.Fs.exists(ylock) ?? false {
+        let text = std.sys.Fs.read_text(ylock) ?? ""
+        return if text.contains("__metadata:") { "berry" } else { "yarn1" }
+    }
+    if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml")) ?? false { return "pnpm" }
+    if std.sys.Fs.exists(std.path.join(dir, "bun.lockb")) ?? false { return "bun" }
+    let pm = package_manager(std.sys.Fs.read(std.path.join(dir, "package.json")) ?? [])
+    let tool = pm_tool(pm)
+    if tool == "yarn" { return if pm.starts_with("yarn@1.") || pm == "yarn@1" { "yarn1" } else { "berry" } }
+    if tool == "pnpm" || tool == "bun" || tool == "npm" { return tool }
+    if std.sys.Fs.exists(std.path.join(dir, ".yarnrc.yml")) ?? false { return "berry" }
+    if std.sys.Fs.exists(std.path.join(dir, "bunfig.toml")) ?? false { return "bun" }
+    if std.sys.Fs.exists(std.path.join(dir, "pnpm-workspace.yaml")) ?? false { return "pnpm" }
+    "npm"
+}
+
+// ---------------------------------------------------------------------------------------
+// npm
+
+/// npm's configuration as it applies to `dir`, highest priority first: `npm_config_*`
+/// environment variables, the project's `.npmrc`, the user's, the global one, npm's builtin.
+pub fn npm_settings(dir: str, kind: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let env = env_settings("npm_config_")
+    if kind == "pnpm" {
+        for kv in env_settings("pnpm_config_") { env.push(kv.clone()) }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let userconfig = first_set(pair_value(env, "userconfig"), if home.is_empty() { "" } else { std.path.join(home, ".npmrc") })
+    let user = read_npmrc(userconfig)
+    let node_prefix = node_install_prefix()
+    let builtin = if node_prefix.is_empty() { [] } else { read_npmrc(std.path.join(node_prefix, "lib/node_modules/npm/npmrc")) }
+    let prefix = first_set(pair_value(env, "prefix"), first_set(pair_value(user, "prefix"), first_set(pair_value(builtin, "prefix"), node_prefix)))
+    let globalconfig = first_set(pair_value(env, "globalconfig"), first_set(pair_value(builtin, "globalconfig"), if prefix.is_empty() { "" } else { std.path.join(prefix, "etc/npmrc") }))
+    let m: Map<str, str> = Map.new()
+    for kv in builtin { m.insert(kv.0.clone(), kv.1.clone()) }
+    for kv in read_npmrc(globalconfig) { m.insert(kv.0.clone(), kv.1.clone()) }
+    if kind == "pnpm" {
+        for kv in read_npmrc(pnpm_global_rc()) { m.insert(kv.0.clone(), kv.1.clone()) }
+    }
+    for kv in user { m.insert(kv.0.clone(), kv.1.clone()) }
+    for kv in read_npmrc(std.path.join(dir, ".npmrc")) { m.insert(kv.0.clone(), kv.1.clone()) }
+    for kv in env { m.insert(kv.0.clone(), kv.1.clone()) }
+    m
+}
+
+priv fn read_npmrc(path: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() { return [] }
+    parse_npmrc(std.sys.Fs.read_text(path) ?? "")
+}
+
+/// The `key=value` lines of an `.npmrc` (ini) text, in order, with `${VAR}` expanded in keys
+/// and values. A key alone means `true`; `key[]=v` lines collect into one value joined by
+/// newlines; a later line for the same key replaces an earlier one.
+pub fn parse_npmrc(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    let section = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let s: view str = line[1..line.len() - 1]
+            section = s.to_owned().trim()
+            continue
+        }
+        let eq = line.find("=") ?? std.u64.MAX
+        let key = ""
+        let value = "true"
+        if eq == std.u64.MAX {
+            key = line.clone()
+        } else {
+            let k: view str = line[..eq]
+            key = k.to_owned().trim()
+            let v: view str = line[eq + 1..]
+            value = unquote(v.to_owned().trim())
+        }
+        key = expand(key)
+        value = expand(value)
+        if !section.is_empty() { key = "$section.$key" }
+        if key.ends_with("[]") {
+            let base_view: view str = key[..key.len() - 2]
+            let base = base_view.to_owned()
+            let old = pair_value(out, base)
+            set_pair(mut out, base, if old.is_empty() { value } else { "$old\n$value" })
+        } else {
+            set_pair(mut out, key, value)
+        }
+    }
+    out
+}
+
+/// Settings from environment variables named `<prefix><key>` (any case), npm-style: the
+/// rest of the name lower-cased with `_` read as `-` (but not a leading one, and not in
+/// `//host/:key` names). Empty values are skipped.
+pub fn env_settings(prefix: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = e.key.to_str() ?? ""
+        if name.len() <= prefix.len() { continue }
+        let head_view: view str = name[..prefix.len()]
+        if std.text.ascii_lower_str(head_view.to_owned()) != prefix { continue }
+        let value = e.value.to_str() ?? ""
+        if value.is_empty() { continue }
+        let rest_view: view str = name[prefix.len()..]
+        out.push((env_key(rest_view.to_owned()), value))
+    }
+    out
+}
+
+/// `SAVE_EXACT` -> `save-exact`, `_auth` stays `_auth`, `//host/:_authToken` is kept.
+pub fn env_key(rest: str) -> str {
+    if rest.starts_with("//") { return rest.clone() }
+    let lower = std.text.ascii_lower_str(rest)
+    let out = ""
+    let start: u64 = 0
+    for i in 0..lower.len() {
+        if lower.byte(i) == '_' && i > 0 {
+            let piece: view str = lower[start..i]
+            out.push(piece.to_owned())
+            out.push("-")
+            start = i + 1
+        }
+    }
+    let tail: view str = lower[start..]
+    out.push(tail.to_owned())
+    out
+}
+
+/// The folder Node is installed in (above `bin/node`, symlinks resolved), or empty.
+pub fn node_install_prefix() -> str needs { std.sys.Fs, std.sys.Env } {
+    let node = node_binary()
+    if node.is_empty() { return "" }
+    let bin = std.path.parent(node) ?? ""
+    if bin.is_empty() { return "" }
+    std.path.parent(bin) ?? ""
+}
+
+/// The `node` on PATH, symlinks resolved, or empty.
+pub fn node_binary() -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for d in path.split(":") {
+        if d.is_empty() { continue }
+        let candidate = std.path.join(d, "node")
+        if !(std.sys.Fs.exists(candidate) ?? false) { continue }
+        let real = std.sys.Fs.resolve(candidate) ?? ""
+        if !real.is_empty() { return real }
+    }
+    ""
+}
+
+priv fn pnpm_global_rc() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() { return std.path.join(xdg, "pnpm/rc") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    match std.os.target() {
+        .MacOs => std.path.join(home, "Library/Preferences/pnpm/rc")
+        _ => std.path.join(home, ".config/pnpm/rc")
+    }
+}
+
+/// Typed settings from npm-style keys (`.npmrc`, `.yarnrc`, environment).
+pub fn from_npm(m: Map<str, str>, kind: str) -> Config needs { std.sys.Env } {
+    let c = Config { kind: kind.clone(), npm: m.clone() }
+    let reg = m.lookup("registry") ?? ""
+    if !reg.trim().is_empty() { c.registry = with_slash(reg.trim()) }
+    m.for_each { k, v =>
+        if k.starts_with("@") && k.ends_with(":registry") && !v.trim().is_empty() {
+            let scope_view: view str = k[..k.len() - 9]
+            set_pair(mut c.scoped, scope_view.to_owned(), with_slash(v.trim()))
+        }
+    }
+    // Credentials: `//host/path/:_authToken`, `:_auth`, `:username` + `:_password`.
+    let always_all = flag(m, "always-auth", false)
+    let prefixes: Vec<str> = []
+    m.for_each { k, _ =>
+        if k.starts_with("//") {
+            let colon = std.text.rfind(k, ":") ?? 0
+            if colon > 0 {
+                let p: view str = k[..colon]
+                let ps = p.to_owned()
+                if !prefixes.contains(ps) { prefixes.push(ps) }
+            }
+        }
+    }
+    for p in prefixes {
+        let token = m.lookup("$p:_authToken") ?? ""
+        let basic = m.lookup("$p:_auth") ?? ""
+        let user = m.lookup("$p:username") ?? ""
+        let pass = m.lookup("$p:_password") ?? ""
+        let header = if !token.is_empty() { "Bearer $token" }
+            else if !basic.is_empty() { "Basic $basic" }
+            else if !user.is_empty() && !pass.is_empty() { basic_auth(user, base64_text(pass)) }
+            else { "" }
+        if header.is_empty() { continue }
+        let key = trim_slash(p)
+        // Yarn 1 sends credentials for scoped packages only, unless always-auth is set.
+        if kind == "yarn1" && !always_all && !flag(m, "$p:always-auth", false) {
+            set_pair(mut c.auth_scoped, key, header)
+        } else {
+            set_pair(mut c.auth, key, header)
+        }
+    }
+    // Yarn 1 also reads registry-less `_authToken` / `_auth` for the default registry.
+    if kind == "yarn1" {
+        let token = m.lookup("_authToken") ?? ""
+        let basic = m.lookup("_auth") ?? ""
+        let header = if !token.is_empty() { "Bearer $token" } else if !basic.is_empty() { "Basic $basic" } else { "" }
+        if !header.is_empty() {
+            let key = nerf(c.registry)
+            if always_all { add_pair(mut c.auth, key, header) } else { add_pair(mut c.auth_scoped, key, header) }
+        }
+    }
+    // Proxies: the config over the environment, as npm does.
+    c.https_proxy = first_of([m.lookup("https-proxy") ?? "", m.lookup("proxy") ?? "", std.sys.Env.var("HTTPS_PROXY") ?? "", std.sys.Env.var("https_proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
+    c.http_proxy = first_of([m.lookup("proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
+    c.no_proxy = first_of([m.lookup("noproxy") ?? "", m.lookup("no-proxy") ?? "", std.sys.Env.var("NO_PROXY") ?? "", std.sys.Env.var("no_proxy") ?? ""])
+    c.cafile = first_of([m.lookup("cafile") ?? "", std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""])
+    c.strict_ssl = flag(m, "strict-ssl", true)
+    c.save_exact = flag(m, "save-exact", false)
+    if m.contains("save-prefix") { c.save_prefix = m.lookup("save-prefix") ?? "^" }
+    c.ignore_scripts = flag(m, "ignore-scripts", false)
+    // omit / include / production (npm), and NODE_ENV=production (npm, Yarn 1, pnpm).
+    let omit = list(m.lookup("omit") ?? "")
+    let include = list(m.lookup("include") ?? "")
+    let production = if m.contains("production") { flag(m, "production", false) } else {
+        kind != "berry" && kind != "bun" && (std.sys.Env.var("NODE_ENV") ?? "") == "production" && !m.contains("omit")
+    }
+    if production || flag(m, "dev", true) == false { omit.push("dev") }
+    if flag(m, "optional", true) == false { omit.push("optional") }
+    c.omit_dev = omit.contains("dev") && !include.contains("dev")
+    c.omit_optional = omit.contains("optional") && !include.contains("optional")
+    c.omit_peer = omit.contains("peer") && !include.contains("peer")
+    c.engine_strict = flag(m, "engine-strict", false)
+    c.legacy_peer_deps = flag(m, "legacy-peer-deps", false)
+    c.strict_peer_deps = flag(m, "strict-peer-deps", false)
+    c.before = (m.lookup("before") ?? "").trim()
+    if c.before == "null" { c.before = "" }
+    c.fetch_retries = number(m, "fetch-retries", 2)
+    c.fetch_timeout_ms = number(m, "fetch-timeout", 300_000)
+    if kind == "yarn1" { c.fetch_timeout_ms = number(m, "network-timeout", c.fetch_timeout_ms) }
+    c.max_sockets = number(m, "maxsockets", 0)
+    if kind == "yarn1" { c.max_sockets = number(m, "network-concurrency", c.max_sockets) }
+    c.node_linker = (m.lookup("node-linker") ?? "").trim()
+    c.shamefully_hoist = flag(m, "shamefully-hoist", false)
+    c.hoist = (m.lookup("hoist") ?? "").trim()
+    c.hoist_pattern = list(m.lookup("hoist-pattern") ?? "")
+    c.public_hoist_pattern = list(m.lookup("public-hoist-pattern") ?? "")
+    c
+}
+
+// ---------------------------------------------------------------------------------------
+// Yarn 1
+
+/// Yarn 1's `.yarnrc` settings for `dir`, lowest priority first: `~/.yarnrc`, then `.yarnrc`
+/// in each folder from the filesystem root down to `dir`, then `YARN_*` variables.
+pub fn yarn1_settings(dir: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    let files: Vec<str> = []
+    if !home.is_empty() { files.push(std.path.join(home, ".yarnrc")) }
+    for d in up_from(dir) {
+        let f = std.path.join(d, ".yarnrc")
+        if !files.contains(f) { files.push(f) }
+    }
+    for f in files {
+        for kv in parse_yarnrc(std.sys.Fs.read_text(f) ?? "") { set_pair(mut out, kv.0.clone(), kv.1.clone()) }
+    }
+    for kv in env_settings("yarn_") { set_pair(mut out, kv.0.clone(), kv.1.clone()) }
+    out
+}
+
+/// The settings of a Yarn 1 `.yarnrc`: `key value` lines, either side optionally in double
+/// quotes, `${VAR}` expanded. `--flag value` and `--install.flag value` lines set `flag`.
+pub fn parse_yarnrc(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let (key, rest) = token(line)
+        let value_text = rest.trim()
+        let (v, _) = if value_text.is_empty() { ("true", "") } else { token(value_text) }
+        let k = key.clone()
+        if k.starts_with("--") {
+            let tail: view str = k[2..]
+            k = tail.to_owned()
+            let dot = k.find(".") ?? std.u64.MAX
+            if dot != std.u64.MAX {
+                let after: view str = k[dot + 1..]
+                k = after.to_owned()
+            }
+        }
+        if k.is_empty() { continue }
+        set_pair(mut out, expand(k), expand(v))
+    }
+    out
+}
+
+/// One word or double-quoted string at the start of `s`, and what follows it.
+priv fn token(s: str) -> (str, str) {
+    if s.starts_with("\"") {
+        let i: u64 = 1
+        let word = ""
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == '\\' && i + 1 < s.len() {
+                let esc: view str = s[i + 1..i + 2]
+                word.push(esc.to_owned())
+                i += 2
+                continue
+            }
+            if c == '"' { break }
+            let next = s.floor_char_boundary(i + 1)
+            let step = if next > i { next } else { i + 1 }
+            let piece: view str = s[i..std.num.min(step, s.len())]
+            word.push(piece.to_owned())
+            i = step
+        }
+        let after: view str = s[std.num.min(i + 1, s.len())..]
+        return (word, after.to_owned())
+    }
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1 }
+    let w: view str = s[..i]
+    let r: view str = s[i..]
+    (w.to_owned(), r.to_owned())
+}
+
+// ---------------------------------------------------------------------------------------
+// Yarn 2+
+
+/// Credentials and registry of one `npmScopes` / `npmRegistries` entry, or the top level.
+pub struct YarnAuth {
+    pub server: str = ""
+    pub token: str = ""
+    pub ident: str = ""
+    /// "", "true" or "false".
+    pub always: str = ""
+}
+
+/// The `.yarnrc.yml` settings that matter to installing.
+pub struct BerryRc {
+    pub top: YarnAuth = YarnAuth {}
+    /// Scope name (without `@`) -> its settings.
+    pub scopes: Map<str, YarnAuth> = Map.new()
+    /// Registry (as `//host/path`) -> its credentials.
+    pub registries: Map<str, YarnAuth> = Map.new()
+    /// Other top-level scalar settings (`httpProxy`, `caFilePath`, `networkConcurrency`, ...).
+    pub settings: Map<str, str> = Map.new()
+}
+
+/// Yarn 2+'s settings for `dir`: `~/.yarnrc.yml`, then `.yarnrc.yml` in each folder from the
+/// filesystem root down to `dir` (nearer files win), then `YARN_*` variables.
+/// `$YARN_RC_FILENAME` renames the file.
+pub fn read_berry(dir: str) -> BerryRc needs { std.sys.Fs, std.sys.Env } {
+    let rc = BerryRc {}
+    let name = std.sys.Env.var("YARN_RC_FILENAME") ?? ""
+    if name.is_empty() { name = ".yarnrc.yml" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let files: Vec<str> = []
+    if !home.is_empty() { files.push(std.path.join(home, name)) }
+    for d in up_from(dir) {
+        let f = std.path.join(d, name)
+        if !files.contains(f) { files.push(f) }
+    }
+    for f in files {
+        let text = std.sys.Fs.read_text(f) ?? ""
+        if !text.is_empty() { parse_yarnrc_yml(text, std.path.parent(f) ?? ".", mut rc) }
+    }
+    for e in std.sys.Env.vars_bytes() {
+        let n = e.key.to_str() ?? ""
+        if n.len() <= 5 { continue }
+        let head: view str = n[..5]
+        if std.text.ascii_lower_str(head.to_owned()) != "yarn_" { continue }
+        let rest: view str = n[5..]
+        set_berry(mut rc, camel(rest.to_owned()), e.value.to_str() ?? "", ".")
+    }
+    rc
+}
+
+/// Merges one `.yarnrc.yml` text into `rc` (its settings win). `folder` is the file's
+/// folder, which relative paths are read from.
+pub fn parse_yarnrc_yml(text: str, folder: str, mut rc: BerryRc) needs { std.sys.Env } {
+    let parsed = try yaml.parse_bytes(std.bytes.of_str(text))
+    let .Ok(doc) = parsed else { return }
+    let .Some(root) = doc.root_id() else { return }
+    for kv in pairs(doc, root) {
+        let key = kv.0.clone()
+        if key == "npmScopes" || key == "npmRegistries" {
+            for entry in pairs(doc, kv.1) {
+                let name = if key == "npmScopes" { trim_at(entry.0) } else { nerf(entry.0) }
+                let base = if key == "npmScopes" { rc.scopes.lookup(name) ?? YarnAuth {} } else { rc.registries.lookup(name) ?? YarnAuth {} }
+                for f in pairs(doc, entry.1) {
+                    base = with_auth_field(base, f.0, expand(scalar(doc, f.1)))
+                }
+                if key == "npmScopes" { rc.scopes.insert(name, base) } else { rc.registries.insert(name, base) }
+            }
+            continue
+        }
+        if doc.kind(kv.1) != yaml.NodeKind.Scalar { continue }
+        set_berry(mut rc, key, expand(scalar(doc, kv.1)), folder)
+    }
+}
+
+priv fn set_berry(mut rc: BerryRc, key: str, value: str, folder: str) {
+    if key == "npmRegistryServer" || key == "npmAuthToken" || key == "npmAuthIdent" || key == "npmAlwaysAuth" {
+        rc.top = with_auth_field(rc.top, key, value)
+        return
+    }
+    if key == "caFilePath" && !value.is_empty() && !value.starts_with("/") {
+        rc.settings.insert(key.clone(), std.path.normalize(std.path.join(folder, value)))
+        return
+    }
+    rc.settings.insert(key.clone(), value.clone())
+}
+
+priv fn with_auth_field(a: YarnAuth, key: str, value: str) -> YarnAuth {
+    let out = a.clone()
+    if key == "npmRegistryServer" { out.server = value.clone() }
+    if key == "npmAuthToken" { out.token = value.clone() }
+    if key == "npmAuthIdent" { out.ident = value.clone() }
+    if key == "npmAlwaysAuth" { out.always = value.clone() }
+    out
+}
+
+/// `NPM_REGISTRY_SERVER` -> `npmRegistryServer`.
+pub fn camel(snake: str) -> str {
+    let lower = std.text.ascii_lower_str(snake)
+    let out = ""
+    let up = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if c == '_' {
+            up = true
+            continue
+        }
+        let piece: view str = lower[i..i + 1]
+        out.push(if up { std.text.ascii_upper_str(piece.to_owned()) } else { piece.to_owned() })
+        up = false
+    }
+    out
+}
+
+/// The `Authorization` header of Yarn credentials (`npmAuthIdent` is `user:password`, or
+/// already base64), or empty.
+pub fn yarn_header(a: YarnAuth) -> str {
+    if !a.token.is_empty() { return "Bearer ${a.token}" }
+    if !a.ident.is_empty() {
+        if a.ident.contains(":") { return "Basic ${std.enc.base64_str(std.bytes.of_str(a.ident), std.enc.Base64.Standard)}" }
+        return "Basic ${a.ident}"
+    }
+    ""
+}
+
+/// Applies Yarn 2+ settings over npm's: the registries, credentials (a scope's own, else its
+/// registry's in `npmRegistries`, else the top level's; sent for every scoped package, and for
+/// other packages only with `npmAlwaysAuth`), proxies, CA file and network settings.
+pub fn apply_berry(mut c: Config, rc: BerryRc) {
+    if !rc.top.server.trim().is_empty() { c.registry = with_slash(rc.top.server.trim()) }
+    let front: Vec<(str, str)> = []
+    let front_scoped: Vec<(str, str)> = []
+    rc.scopes.for_each { scope, a =>
+        let reg = if a.server.trim().is_empty() { c.registry.clone() } else { with_slash(a.server.trim()) }
+        if !a.server.trim().is_empty() { set_pair(mut c.scoped, "@$scope", reg.clone()) }
+        let key = nerf(reg)
+        let by_reg = rc.registries.lookup(key) ?? YarnAuth {}
+        let h = yarn_header(a)
+        if h.is_empty() { h = yarn_header(by_reg) }
+        if h.is_empty() { h = yarn_header(rc.top) }
+        if !h.is_empty() { add_pair(mut front, key, h) }
+    }
+    // The default registry, then any other registry with credentials of its own.
+    let def_key = nerf(c.registry)
+    let regs: Vec<str> = [def_key.clone()]
+    rc.registries.for_each { k, _ => if !regs.contains(k) { regs.push(k.clone()) } }
+    for key in regs {
+        let by_reg = rc.registries.lookup(key) ?? YarnAuth {}
+        let h = yarn_header(by_reg)
+        if h.is_empty() { h = yarn_header(rc.top) }
+        if h.is_empty() { continue }
+        let always = if !by_reg.always.is_empty() { by_reg.always == "true" } else { rc.top.always == "true" }
+        if always { add_pair(mut front, key, h) } else { add_pair(mut front_scoped, key, h) }
+    }
+    for e in c.auth { add_pair(mut front, e.0, e.1) }
+    for e in c.auth_scoped { add_pair(mut front_scoped, e.0, e.1) }
+    c.auth = front
+    c.auth_scoped = front_scoped
+    let s = rc.settings
+    let hp = (s.lookup("httpProxy") ?? "").trim()
+    let hsp = (s.lookup("httpsProxy") ?? "").trim()
+    if !hp.is_empty() { c.http_proxy = hp.clone() }
+    if !hsp.is_empty() { c.https_proxy = hsp } else if !hp.is_empty() && c.https_proxy.is_empty() { c.https_proxy = hp }
+    let ca = (s.lookup("caFilePath") ?? "").trim()
+    if !ca.is_empty() { c.cafile = ca }
+    if s.contains("enableStrictSsl") { c.strict_ssl = (s.lookup("enableStrictSsl") ?? "") != "false" }
+    if (s.lookup("enableScripts") ?? "") == "false" { c.ignore_scripts = true }
+    let conc = std.text.parse_u64((s.lookup("networkConcurrency") ?? "").trim()) ?? 0
+    if conc > 0 { c.max_sockets = conc }
+    let timeout = std.text.parse_u64((s.lookup("httpTimeout") ?? "").trim()) ?? 0
+    if timeout > 0 { c.fetch_timeout_ms = timeout }
+    if s.contains("httpRetry") { c.fetch_retries = std.text.parse_u64((s.lookup("httpRetry") ?? "").trim()) ?? c.fetch_retries }
+    let linker = (s.lookup("nodeLinker") ?? "").trim()
+    if !linker.is_empty() { c.node_linker = linker }
+}
+
+// ---------------------------------------------------------------------------------------
+// Bun
+
+/// Applies Bun's settings over npm's: `bunfig.toml` `[install]` `registry`, `scopes`,
+/// `cafile`, `exact`, `production`, `dev`, `optional`, `peer`, then `BUN_CONFIG_REGISTRY` /
+/// `NPM_CONFIG_REGISTRY`.
+pub fn apply_bun(mut c: Config, dir: str) needs { std.sys.Fs, std.sys.Env } {
+    let files: Vec<str> = []
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let global_xdg = if xdg.is_empty() { "" } else { std.path.join(xdg, ".bunfig.toml") }
+    if !global_xdg.is_empty() && (std.sys.Fs.exists(global_xdg) ?? false) {
+        files.push(global_xdg)
+    } else if !home.is_empty() {
+        files.push(std.path.join(home, ".bunfig.toml"))
+    }
+    files.push(std.path.join(dir, "bunfig.toml"))
+    for f in files {
+        let text = std.sys.Fs.read_text(f) ?? ""
+        if !text.is_empty() { apply_bunfig(mut c, text, std.path.parent(f) ?? ".") }
+    }
+    let env_reg = first_of([std.sys.Env.var("BUN_CONFIG_REGISTRY") ?? "", std.sys.Env.var("NPM_CONFIG_REGISTRY") ?? "", std.sys.Env.var("npm_config_registry") ?? ""])
+    if !env_reg.is_empty() { set_bun_registry(mut c, "", env_reg, "", "", "") }
+}
+
+/// Applies one `bunfig.toml` text. `folder` is the file's folder (for a relative `cafile`).
+pub fn apply_bunfig(mut c: Config, text: str, folder: str) needs { std.sys.Env } {
+    let parsed = try toml.parse(text)
+    let .Ok(doc) = parsed else {
+        c.warnings.push("can't read bunfig.toml in $folder (not valid TOML); ignoring it")
+        return
+    }
+    let .Some(install) = doc.get_table("install") else { return }
+    if install.get("registry") is .Some(r) { read_bun_registry(mut c, "", r) }
+    if install.get_table("scopes") is .Some(scopes) {
+        if scopes is toml.Value.Table { entries } {
+            for e in entries {
+                let scope = if e.key.starts_with("@") { e.key.clone() } else { "@${e.key}" }
+                read_bun_registry(mut c, scope, e.value)
+            }
+        }
+    }
+    if install.get_str("cafile") is .Some(f) {
+        let path = bun_expand(f)
+        if !path.is_empty() { c.cafile = if path.starts_with("/") { path } else { std.path.normalize(std.path.join(folder, path)) } }
+    }
+    if install.get_bool("exact") is .Some(b) { c.save_exact = b }
+    if install.get_bool("production") is .Some(b) { c.omit_dev = b }
+    if install.get_bool("dev") is .Some(b) { if !b { c.omit_dev = true } }
+    if install.get_bool("optional") is .Some(b) { c.omit_optional = !b }
+    if install.get_bool("peer") is .Some(b) { c.omit_peer = !b }
+}
+
+/// A registry setting: a URL (credentials may sit in it) or a table with `url` and `token`
+/// or `username` + `password`.
+priv fn read_bun_registry(mut c: Config, scope: str, v: toml.Value) needs { std.sys.Env } {
+    if v is toml.Value.Str { v: s } {
+        set_bun_registry(mut c, scope, bun_expand(s), "", "", "")
+        return
+    }
+    let url = bun_expand(v.get_str("url") ?? "")
+    let token = bun_expand(v.get_str("token") ?? "")
+    let user = bun_expand(v.get_str("username") ?? "")
+    let pass = bun_expand(v.get_str("password") ?? "")
+    set_bun_registry(mut c, scope, url, token, user, pass)
+}
+
+priv fn set_bun_registry(mut c: Config, scope: str, url_in: str, token: str, user: str, pass: str) {
+    let (url, url_user, url_pass) = split_credentials(url_in.trim())
+    let base = if url.is_empty() { if scope.is_empty() { c.registry.clone() } else { "" } } else { with_slash(url) }
+    if base.is_empty() { return }
+    if scope.is_empty() { c.registry = base.clone() } else { set_pair(mut c.scoped, scope, base.clone()) }
+    let u = if user.is_empty() { url_user } else { user.clone() }
+    let p = if pass.is_empty() { url_pass } else { pass.clone() }
+    let header = if !token.is_empty() { "Bearer $token" }
+        else if !u.is_empty() && !p.is_empty() { basic_auth(u, p) }
+        else if u.is_empty() && !p.is_empty() { "Bearer $p" }
+        else { "" }
+    if header.is_empty() { return }
+    let key = nerf(base)
+    let rest: Vec<(str, str)> = [(key.clone(), header)]
+    for e in c.auth { if e.0 != key { rest.push(e.clone()) } }
+    c.auth = rest
+}
+
+/// `https://user:pass@host/x` -> (`https://host/x`, user, pass), percent-decoded.
+pub fn split_credentials(url: str) -> (str, str, str) {
+    let scheme = url.find("://") ?? std.u64.MAX
+    if scheme == std.u64.MAX { return (url.clone(), "", "") }
+    let after: view str = url[scheme + 3..]
+    let rest = after.to_owned()
+    let slash = rest.find("/") ?? rest.len()
+    let authority_view: view str = rest[..slash]
+    let authority = authority_view.to_owned()
+    let at = std.text.rfind(authority, "@") ?? std.u64.MAX
+    if at == std.u64.MAX { return (url.clone(), "", "") }
+    let creds_view: view str = authority[..at]
+    let creds = creds_view.to_owned()
+    let host_view: view str = rest[at + 1..]
+    let head: view str = url[..scheme + 3]
+    let clean = "${head.to_owned()}${host_view.to_owned()}"
+    let colon = creds.find(":") ?? std.u64.MAX
+    if colon == std.u64.MAX { return (clean, percent_decode(creds), "") }
+    let creds2 = creds.clone()
+    let u: view str = creds[..colon]
+    let p: view str = creds2[colon + 1..]
+    (clean, percent_decode(u.to_owned()), percent_decode(p.to_owned()))
+}
+
+// ---------------------------------------------------------------------------------------
+// Wiring helpers
+
+/// The header for a scoped package's URL from Yarn's scoped-only credentials (see
+/// [[Config.auth_scoped]]), or empty: `url`'s path after the matching prefix must start with
+/// `@` (`/@scope/name/-/name-1.0.0.tgz`, `/@scope%2fname`).
+pub fn scoped_header(entries: [(str, str)], url: str) -> str {
+    let colon = url.find("://") ?? std.u64.MAX
+    if colon == std.u64.MAX { return "" }
+    let tail_view: view str = url[colon + 1..]
+    let tail = tail_view.to_owned()
+    let best = ""
+    let best_len: u64 = 0
+    for e in entries {
+        let p = if e.0.ends_with("/") { e.0.clone() } else { "${e.0}/" }
+        if tail.starts_with(p) && p.len() > best_len && tail.len() > p.len() && tail.byte(p.len()) == '@' {
+            best = e.1.clone()
+            best_len = p.len()
+        }
+    }
+    best
+}
+
+/// The spec `gush add` saves, with the configured `save-prefix` in place of `^` when Gush
+/// chose the range itself (the user's own range is kept as typed).
+pub fn with_save_prefix(saved: str, typed_range: str, version: str, prefix: str) -> str {
+    if prefix == "^" || saved != "^$version" || typed_range.trim() == saved { return saved.clone() }
+    "$prefix$version"
+}
+
+/// True when argv sets the option itself (so configuration doesn't override it).
+pub fn given(argv: [str], names: [str]) -> bool {
+    for a in argv {
+        for n in names {
+            if a == n || a.starts_with("$n=") { return true }
+        }
+    }
+    false
+}
+
+/// Registry credentials for `registry.npmjs.org` also go to `registry.yarnpkg.com` (the same
+/// registry behind Yarn's domain) in Yarn projects, and the other way round.
+priv fn mirror_yarn_registry(mut c: Config) {
+    if c.kind != "yarn1" && c.kind != "berry" { return }
+    for which in [0u8, 1u8] {
+        let list = if which == 0 { c.auth.clone() } else { c.auth_scoped.clone() }
+        let more: Vec<(str, str)> = []
+        for e in list {
+            let other = if e.0 == "//registry.npmjs.org" { "//registry.yarnpkg.com" } else if e.0 == "//registry.yarnpkg.com" { "//registry.npmjs.org" } else { "" }
+            if !other.is_empty() && pair_value(list, other).is_empty() { more.push((other, e.1.clone())) }
+        }
+        for m in more {
+            if which == 0 { c.auth.push(m.clone()) } else { c.auth_scoped.push(m.clone()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// devEngines, engines.node and packageManager
+
+/// What `devEngines`, `engines.node` and `packageManager` in package.json say about this run.
+pub struct EngineCheck {
+    pub warnings: Vec<str> = []
+    /// Informational lines (a `packageManager` naming another tool).
+    pub notes: Vec<str> = []
+    /// Set when an `onFail: "error"` requirement (or `engines.node` under `engine-strict`)
+    /// isn't met; the install should stop.
+    pub error: str = ""
+}
+
+/// One `devEngines` requirement.
+pub struct Wanted {
+    pub name: str = ""
+    pub version: str = ""
+    pub on_fail: str = "error"
+}
+
+/// Checks the project at `dir` (npm 10.9+ semantics for `devEngines`: each of `runtime`,
+/// `packageManager`, `os`, `cpu`, `libc` may be one requirement or a list of alternatives;
+/// when none matches, the last one's `onFail` decides: error (default), warn or ignore).
+/// `devEngines.packageManager` and `packageManager` are compared with the tool whose
+/// lockfile Gush installs from, as notes only: Gush stands in for that tool.
+pub fn check_engines(dir: str, kind: str, engine_strict: bool) -> EngineCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = EngineCheck {}
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    if pj.is_empty() { return out }
+    let dev: Vec<(str, Vec<Wanted>)> = []
+    let engines_node = ""
+    let pm = ""
+    let _r: Option<()> = try {
+        let root = std.json.Cursor.new(pj)
+        if root.opt_field("devEngines")? is .Some(d) {
+            if d.kind()? == std.json.Kind.Object {
+                let it = d
+                while it.next_field()? is .Some(f) {
+                    let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+                    let list: Vec<Wanted> = []
+                    if f.value.kind()? == std.json.Kind.Array {
+                        let items = f.value
+                        while items.next_elem()? is .Some(x) { list.push(read_wanted(x)) }
+                    } else if f.value.kind()? == std.json.Kind.Object {
+                        list.push(read_wanted(f.value))
+                    }
+                    dev.push((key, list))
+                }
+            }
+        }
+        if root.opt_field("engines")? is .Some(e) {
+            if e.kind()? == std.json.Kind.Object {
+                if e.opt_field("node")? is .Some(n) {
+                    if n.kind()? == std.json.Kind.Str { engines_node = n.as_str()? }
+                }
+            }
+        }
+    }
+    pm = package_manager(pj)
+    let tool = lock_tool(kind)
+    let lockname = lock_file(kind)
+    let node_version = ""
+    let needs_node = !engines_node.is_empty()
+    for d in dev { if d.0 == "runtime" && !d.1.is_empty() { needs_node = true } }
+    if needs_node { node_version = node_version_of(node_binary()) }
+    for d in dev {
+        if d.1.is_empty() { continue }
+        let engine = d.0.clone()
+        let current = if engine == "runtime" { ("node", node_version.clone()) }
+            else if engine == "os" { (gush.install.node_platform(), "") }
+            else if engine == "cpu" { (gush.install.node_arch(), "") }
+            else if engine == "libc" { (gush.install.node_libc(), "") }
+            else if engine == "packageManager" { (tool.clone(), "") }
+            else { ("", "") }
+        if engine == "packageManager" {
+            let names: Vec<str> = []
+            for w in d.1 { names.push(w.name.clone()) }
+            if !names.contains(tool) {
+                out.notes.push("devEngines.packageManager asks for ${std.text.join(names, " or ")}; gush is installing from $lockname ($tool's lockfile)")
+            }
+            continue
+        }
+        if current.0.is_empty() { continue }
+        let reasons: Vec<str> = []
+        for w in d.1 {
+            let why = dev_mismatch(w, current.0, current.1)
+            if !why.is_empty() { reasons.push(why) }
+        }
+        if reasons.len() < d.1.len() { continue }
+        let last = d.1[d.1.len() - 1].on_fail.clone()
+        let msg = "devEngines.$engine isn't met: ${std.text.join(reasons, "; ")}"
+        if last == "warn" {
+            out.warnings.push(msg)
+        } else if last != "ignore" && out.error.is_empty() {
+            out.error = msg
+        }
+    }
+    if !engines_node.is_empty() && !node_version.is_empty() && !gush.semver.satisfies_str(engines_node, node_version) {
+        let msg = "this project wants node \"$engines_node\" (engines.node) but node is v$node_version"
+        if engine_strict && out.error.is_empty() { out.error = "$msg (engine-strict is on)" } else { out.warnings.push(msg) }
+    }
+    if !pm.is_empty() && out.notes.is_empty() {
+        let pm_name = pm_tool(pm)
+        if !pm_name.is_empty() && pm_name != tool {
+            out.notes.push("package.json says packageManager is $pm, but gush is installing from $lockname ($tool's lockfile)")
+        }
+    }
+    out
+}
+
+priv fn read_wanted(c: std.json.Cursor) -> Wanted {
+    let w = Wanted {}
+    let _r: Option<()> = try {
+        if c.opt_field("name")? is .Some(n) { if n.kind()? == std.json.Kind.Str { w.name = n.as_str()? } }
+        if c.opt_field("version")? is .Some(n) { if n.kind()? == std.json.Kind.Str { w.version = n.as_str()? } }
+        if c.opt_field("onFail")? is .Some(n) { if n.kind()? == std.json.Kind.Str { w.on_fail = n.as_str()? } }
+    }
+    if w.on_fail == "download" { w.on_fail = "error" }
+    w
+}
+
+/// Why a `devEngines` requirement doesn't match (empty when it does).
+pub fn dev_mismatch(w: Wanted, name: str, version: str) -> str {
+    if w.name != name { return "wants ${w.name}, this is $name" }
+    if w.version.is_empty() || version.is_empty() { return "" }
+    if gush.semver.is_range(w.version) {
+        if !gush.semver.satisfies_str(w.version, version) { return "wants $name ${w.version}, this is $name $version" }
+    } else if w.version != version {
+        return "wants $name ${w.version}, this is $name $version"
+    }
+    ""
+}
+
+/// The version of the Node binary at `node` (`26.15.1`): from the `node_version.h` installed
+/// beside it, else from running `node --version`; empty when unknown.
+pub fn node_version_of(node: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if node.is_empty() { return "" }
+    let bin = std.path.parent(node) ?? ""
+    let prefix = std.path.parent(bin) ?? ""
+    if !prefix.is_empty() {
+        let header = std.sys.Fs.read_text(std.path.join(prefix, "include/node/node_version.h")) ?? ""
+        let v = version_from_header(header)
+        if !v.is_empty() { return v }
+    }
+    let cmd = std.sys.command(node)
+    std.sys.arg(mut cmd, "--version")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let t = out.stdout.trim()
+    if t.starts_with("v") {
+        let v: view str = t[1..]
+        return v.to_owned()
+    }
+    t
+}
+
+/// `NODE_MAJOR_VERSION` / `MINOR` / `PATCH` from node_version.h, as `26.15.1`.
+pub fn version_from_header(text: str) -> str {
+    let parts: Vec<str> = []
+    for name in ["NODE_MAJOR_VERSION", "NODE_MINOR_VERSION", "NODE_PATCH_VERSION"] {
+        let found = ""
+        for raw in text.lines() {
+            let l = raw.trim()
+            if l.starts_with("#define $name ") {
+                let v: view str = l[9 + name.len()..]
+                found = v.to_owned().trim()
+                break
+            }
+        }
+        if found.is_empty() { return "" }
+        parts.push(found)
+    }
+    std.text.join(parts, ".")
+}
+
+/// package.json's `packageManager` (`pnpm@10.1.0+sha512...`), or empty.
+pub fn package_manager(pj: [u8]) -> str {
+    if pj.is_empty() { return "" }
+    let found = ""
+    let _r: Option<()> = try {
+        let root = std.json.Cursor.new(pj)
+        if root.opt_field("packageManager")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Str { found = p.as_str()? }
+        }
+    }
+    found.trim()
+}
+
+/// `pnpm@10.1.0+sha...` -> `pnpm`.
+pub fn pm_tool(pm: str) -> str {
+    let at = pm.find("@") ?? pm.len()
+    let n: view str = pm[..at]
+    n.to_owned().trim()
+}
+
+priv fn lock_tool(kind: str) -> str {
+    if kind == "yarn1" || kind == "berry" { return "yarn" }
+    kind.clone()
+}
+
+priv fn lock_file(kind: str) -> str {
+    if kind == "bun" { return "bun.lock" }
+    if kind == "pnpm" { return "pnpm-lock.yaml" }
+    if kind == "yarn1" || kind == "berry" { return "yarn.lock" }
+    "package-lock.json"
+}
+
+// ---------------------------------------------------------------------------------------
+// Small helpers
+
+/// `${NAME}` from the environment, with npm's `${NAME?}` and Yarn's `${NAME:-fallback}`
+/// (fallback when unset or empty) and `${NAME-fallback}` (when unset). Unset reads as empty.
+pub fn expand(s: str) -> str needs { std.sys.Env } {
+    interpolate(s, false)
+}
+
+/// Bun's `$NAME` and `${NAME}`.
+pub fn bun_expand(s: str) -> str needs { std.sys.Env } {
+    interpolate(s, true)
+}
+
+priv fn interpolate(s: str, bare: bool) -> str needs { std.sys.Env } {
+    if !s.contains("$") { return s.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            let close = s.find_from("}", i + 2) ?? std.u64.MAX
+            if close != std.u64.MAX {
+                let run: view str = s[start..i]
+                out.push(run.to_owned())
+                let inner: view str = s[i + 2..close]
+                out.push(env_ref(inner.to_owned()))
+                i = close + 1
+                start = i
+                continue
+            }
+        }
+        if bare && s.byte(i) == '$' && i + 1 < s.len() && name_start(s.byte(i + 1)) {
+            let j = i + 1
+            while j < s.len() && (name_start(s.byte(j)) || (s.byte(j) >= '0' && s.byte(j) <= '9')) { j += 1 }
+            let run: view str = s[start..i]
+            out.push(run.to_owned())
+            let name: view str = s[i + 1..j]
+            out.push(std.sys.Env.var(name.to_owned()) ?? "")
+            i = j
+            start = j
+            continue
+        }
+        i += 1
+    }
+    let tail: view str = s[start..]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn env_ref(inner: str) -> str needs { std.sys.Env } {
+    let dash = inner.find("-") ?? std.u64.MAX
+    if dash != std.u64.MAX {
+        let colon = dash > 0 && inner.byte(dash - 1) == ':'
+        let name_view: view str = inner[..if colon { dash - 1 } else { dash }]
+        let fallback: view str = inner[dash + 1..]
+        let v = std.sys.Env.var(name_view.to_owned())
+        return match v {
+            .Some(x) => if colon && x.is_empty() { fallback.to_owned() } else { x }
+            .None => fallback.to_owned()
+        }
+    }
+    let name = if inner.ends_with("?") { let n: view str = inner[..inner.len() - 1]
+        n.to_owned() } else { inner.clone() }
+    std.sys.Env.var(name) ?? ""
+}
+
+/// `dir` and every folder above it, from the filesystem root down to `dir`.
+priv fn up_from(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let start = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let chain: Vec<str> = []
+    let d = start
+    loop {
+        chain.push(d.clone())
+        let p = std.path.parent(d) ?? ""
+        if p.is_empty() || p == d { break }
+        d = p
+    }
+    chain.reverse()
+    chain
+}
+
+/// "https://host/path/" -> "//host/path" (the form `.npmrc` credentials are keyed by).
+pub fn nerf(url: str) -> str {
+    let u = url.trim()
+    let scheme = u.find("://") ?? std.u64.MAX
+    let tail = if scheme != std.u64.MAX { let t: view str = u[scheme + 1..]
+        t.to_owned() } else if u.starts_with("//") { u.clone() } else { "//$u" }
+    trim_slash(tail)
+}
+
+priv fn trim_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") && out.len() > 2 {
+        let v: view str = out[..out.len() - 1]
+        out = v.to_owned()
+    }
+    out
+}
+
+priv fn trim_at(s: str) -> str {
+    if s.starts_with("@") { let v: view str = s[1..]
+        return v.to_owned() }
+    s.clone()
+}
+
+priv fn with_slash(s: str) -> str {
+    if s.ends_with("/") { s.clone() } else { "$s/" }
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        let inner: view str = s[1..s.len() - 1]
+        return inner.to_owned()
+    }
+    s.clone()
+}
+
+priv fn basic_auth(user: str, pass: str) -> str {
+    "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$pass"), std.enc.Base64.Standard)}"
+}
+
+/// npm keeps `_password` base64-encoded.
+priv fn base64_text(s: str) -> str {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard) ?? []
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1)) ?? 255
+            let lo = std.enc.hex_nibble(s.byte(i + 2)) ?? 255
+            if hi != 255 && lo != 255 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn flag(m: Map<str, str>, key: str, default: bool) -> bool {
+    let .Some(v) = m.lookup(key) else { return default }
+    let t = std.text.ascii_lower_str(v.trim())
+    if t == "true" || t == "1" || t == "yes" { return true }
+    if t == "false" || t == "0" || t == "no" || t.is_empty() { return false }
+    default
+}
+
+priv fn number(m: Map<str, str>, key: str, default: u64) -> u64 {
+    let .Some(v) = m.lookup(key) else { return default }
+    std.text.parse_u64(v.trim()) ?? default
+}
+
+/// A list setting: newline-, comma- or space-separated words.
+priv fn list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in v.replace(",", "\n").replace(" ", "\n").lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn first_of(xs: [str]) -> str {
+    for x in xs {
+        let t = x.trim()
+        if !t.is_empty() && t != "null" && t != "false" { return t.clone() }
+    }
+    ""
+}
+
+priv fn first_set(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else { a.clone() }
+}
+
+priv fn pair_value(pairs: [(str, str)], key: str) -> str {
+    for p in pairs {
+        if p.0 == key { return p.1.clone() }
+    }
+    ""
+}
+
+/// Sets `key`, replacing an earlier value.
+priv fn set_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            let _ = try std.Vec.replace(mut pairs, i, (key.clone(), value.clone()))
+            return
+        }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+/// Adds `key` unless it is already there (earlier entries win).
+priv fn add_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for p in pairs {
+        if p.0 == key { return }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    doc.as_str(id) ?? ""
+}
+
+priv fn pairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        out.push((scalar(doc, key), val))
+        k = doc.next_child(id, val)
+    }
+    out
+}
+
+/// Applies install settings from configuration to options the command line left alone:
+/// `ignore-scripts`, `omit`/`production`, and the download width (`maxsockets`,
+/// `networkConcurrency`) unless `-j` was given.
+pub fn apply_options(mut o: gush.install.Options, argv: [str], c: Config) {
+    if c.ignore_scripts { o.ignore_scripts = true }
+    if c.omit_dev { o.omit_dev = true }
+    if c.omit_optional { o.omit_optional = true }
+    if c.max_sockets > 0 && !given(argv, ["-j", "--jobs"]) { o.jobs = c.max_sockets }
+}
+
+test "reads .npmrc lines like npm" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TOKEN", "t0k")
+        let p = parse_npmrc("""
+            ; comment
+            # comment
+            registry = "https://r.example.com"
+            //r.example.com/:_authToken=$${TOKEN}
+            omit[]=dev
+            omit[]=optional
+            save-exact
+            save-prefix='~'
+            """)
+        assert pair_value(p, "registry") == "https://r.example.com"
+        assert pair_value(p, "//r.example.com/:_authToken") == "t0k"
+        assert pair_value(p, "omit") == "dev\noptional"
+        assert pair_value(p, "save-exact") == "true"
+        assert pair_value(p, "save-prefix") == "~"
+    }
+}
+
+test "npm environment variable names" {
+    assert env_key("SAVE_EXACT") == "save-exact"
+    assert env_key("registry") == "registry"
+    assert env_key("_auth") == "_auth"
+    assert env_key("//r.example.com/:_authToken") == "//r.example.com/:_authToken"
+}
+
+test "typed settings from npm keys" {
+    provide { std.sys.Env.Test } {
+        let m: Map<str, str> = Map.new()
+        m.insert("registry", "https://r.example.com")
+        m.insert("@corp:registry", "https://corp.example.com/npm/")
+        m.insert("//corp.example.com/npm/:_authToken", "abc")
+        m.insert("//basic.example.com/:username", "me")
+        m.insert("//basic.example.com/:_password", std.enc.base64_str(std.bytes.of_str("pw"), std.enc.Base64.Standard))
+        m.insert("omit", "dev\noptional")
+        m.insert("include", "optional")
+        m.insert("save-prefix", "~")
+        m.insert("maxsockets", "12")
+        m.insert("ignore-scripts", "true")
+        m.insert("engine-strict", "true")
+        m.insert("hoist-pattern", "*eslint*\n*babel*")
+        let c = from_npm(m, "npm")
+        assert c.registry == "https://r.example.com/"
+        assert pair_value(c.scoped, "@corp") == "https://corp.example.com/npm/"
+        assert pair_value(c.auth, "//corp.example.com/npm") == "Bearer abc"
+        assert pair_value(c.auth, "//basic.example.com") == "Basic ${std.enc.base64_str(std.bytes.of_str("me:pw"), std.enc.Base64.Standard)}"
+        assert c.omit_dev
+        assert !c.omit_optional
+        assert c.save_prefix == "~"
+        assert c.max_sockets == 12
+        assert c.ignore_scripts
+        assert c.engine_strict
+        assert c.hoist_pattern.len() == 2
+    }
+}
+
+test "NODE_ENV=production omits dev dependencies for npm but not Yarn 2" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        let m: Map<str, str> = Map.new()
+        assert from_npm(m, "npm").omit_dev
+        assert !from_npm(m, "berry").omit_dev
+        m.insert("include", "dev")
+        assert !from_npm(m, "npm").omit_dev
+    }
+}
+
+test "Yarn 1 sends credentials for scoped packages unless always-auth" {
+    provide { std.sys.Env.Test } {
+        let m: Map<str, str> = Map.new()
+        m.insert("//registry.npmjs.org/:_authToken", "npm-token")
+        let c = from_npm(m, "yarn1")
+        assert c.auth.is_empty()
+        assert pair_value(c.auth_scoped, "//registry.npmjs.org") == "Bearer npm-token"
+        mirror_yarn_registry(mut c)
+        assert scoped_header(c.auth_scoped, "https://registry.yarnpkg.com/@s/a/-/a-1.0.0.tgz") == "Bearer npm-token"
+        assert scoped_header(c.auth_scoped, "https://registry.yarnpkg.com/a/-/a-1.0.0.tgz") == ""
+        m.insert("always-auth", "true")
+        assert pair_value(from_npm(m, "yarn1").auth, "//registry.npmjs.org") == "Bearer npm-token"
+    }
+}
+
+test "reads Yarn 1 .yarnrc" {
+    provide { std.sys.Env.Test } {
+        let p = parse_yarnrc("""
+            # yarn lockfile v1
+            registry "https://mirror.example.com/"
+            "@corp:registry" "https://corp.example.com/"
+            lastUpdateCheck 1783692876890
+            --install.ignore-scripts true
+            network-concurrency 8
+            """)
+        assert pair_value(p, "registry") == "https://mirror.example.com/"
+        assert pair_value(p, "@corp:registry") == "https://corp.example.com/"
+        assert pair_value(p, "ignore-scripts") == "true"
+        let m: Map<str, str> = Map.new()
+        for kv in p { m.insert(kv.0.clone(), kv.1.clone()) }
+        let c = from_npm(m, "yarn1")
+        assert c.registry == "https://mirror.example.com/"
+        assert c.ignore_scripts
+        assert c.max_sockets == 8
+    }
+}
+
+test "reads .yarnrc.yml with scopes, credentials and environment variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CORP_TOKEN", "corp-secret")
+        let rc = BerryRc {}
+        parse_yarnrc_yml("""
+            nodeLinker: node-modules
+            npmRegistryServer: "https://mirror.example.com"
+            npmAuthToken: "$${TOP_TOKEN:-top-default}"
+            npmScopes:
+              corp:
+                npmRegistryServer: "https://corp.example.com/npm"
+                npmAuthToken: "$${CORP_TOKEN}"
+              open:
+                npmRegistryServer: "https://open.example.com"
+            npmRegistries:
+              "https://other.example.com":
+                npmAuthIdent: "me:pw"
+                npmAlwaysAuth: true
+            httpsProxy: "http://proxy.example.com:3128"
+            caFilePath: ./certs/ca.pem
+            networkConcurrency: 16
+            httpTimeout: 30000
+            enableScripts: false
+            """, "/work/app", mut rc)
+        assert rc.top.server == "https://mirror.example.com"
+        assert rc.top.token == "top-default"
+        let c = from_npm(Map.new(), "berry")
+        apply_berry(mut c, rc)
+        assert c.registry == "https://mirror.example.com/"
+        assert pair_value(c.scoped, "@corp") == "https://corp.example.com/npm/"
+        assert pair_value(c.auth, "//corp.example.com/npm") == "Bearer corp-secret"
+        // A scope without credentials of its own uses the top-level token.
+        assert pair_value(c.auth, "//open.example.com") == "Bearer top-default"
+        // The default registry gets the top-level token for scoped packages only.
+        assert pair_value(c.auth, "//mirror.example.com") == ""
+        assert pair_value(c.auth_scoped, "//mirror.example.com") == "Bearer top-default"
+        assert pair_value(c.auth, "//other.example.com") == "Basic ${std.enc.base64_str(std.bytes.of_str("me:pw"), std.enc.Base64.Standard)}"
+        assert c.https_proxy == "http://proxy.example.com:3128"
+        assert c.cafile == "/work/app/certs/ca.pem"
+        assert c.max_sockets == 16
+        assert c.fetch_timeout_ms == 30000
+        assert c.ignore_scripts
+        assert c.node_linker == "node-modules"
+    }
+}
+
+test "Yarn environment variable names" {
+    assert camel("NPM_REGISTRY_SERVER") == "npmRegistryServer"
+    assert camel("https_proxy") == "httpsProxy"
+}
+
+test "reads bunfig.toml registries" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BUN_TOKEN", "bun-secret")
+        let c = from_npm(Map.new(), "bun")
+        apply_bunfig(mut c, """
+            [install]
+            registry = "https://user:p%40ss@mirror.example.com/npm"
+            exact = true
+            optional = false
+            cafile = "certs/ca.pem"
+
+            [install.scopes]
+            corp = { url = "https://corp.example.com/", token = "$$BUN_TOKEN" }
+            "@other" = "https://other.example.com/"
+            """, "/work/app")
+        assert c.registry == "https://mirror.example.com/npm/"
+        assert pair_value(c.auth, "//mirror.example.com/npm") == "Basic ${std.enc.base64_str(std.bytes.of_str("user:p@ss"), std.enc.Base64.Standard)}"
+        assert pair_value(c.scoped, "@corp") == "https://corp.example.com/"
+        assert pair_value(c.auth, "//corp.example.com") == "Bearer bun-secret"
+        assert pair_value(c.scoped, "@other") == "https://other.example.com/"
+        assert c.save_exact
+        assert c.omit_optional
+        assert c.cafile == "/work/app/certs/ca.pem"
+        apply_bunfig(mut c, "[install.registry]\nurl = \"https://r2.example.com\"\ntoken = \"tk\"\n", "/x")
+        assert c.registry == "https://r2.example.com/"
+        assert pair_value(c.auth, "//r2.example.com") == "Bearer tk"
+    }
+}
+
+test "credentials in registry URLs" {
+    assert split_credentials("https://a:b@h.example.com/x/") == ("https://h.example.com/x/", "a", "b")
+    assert split_credentials("https://:tok@h.example.com") == ("https://h.example.com", "", "tok")
+    assert split_credentials("https://h.example.com/") == ("https://h.example.com/", "", "")
+    assert nerf("https://h.example.com/x/") == "//h.example.com/x"
+    assert nerf("//h.example.com") == "//h.example.com"
+}
+
+test "expands environment variables in every tool's syntax" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("A", "1")
+        std.sys.Env.Test.set("EMPTY", "")
+        assert expand("x$${A}y") == "x1y"
+        assert expand("$${MISSING?}") == ""
+        assert expand("$${MISSING:-dflt}") == "dflt"
+        assert expand("$${EMPTY:-dflt}") == "dflt"
+        assert expand("$${EMPTY-dflt}") == ""
+        assert expand("$${MISSING-dflt}") == "dflt"
+        assert expand("plain $$A") == "plain $$A"
+        assert bun_expand("$$A-$${A}") == "1-1"
+    }
+}
+
+test "save-prefix replaces the ^ gush picks" {
+    assert with_save_prefix("^1.2.3", "", "1.2.3", "~") == "~1.2.3"
+    assert with_save_prefix("^1.2.3", "^1.2.3", "1.2.3", "~") == "^1.2.3"
+    assert with_save_prefix("^1.2.3", "", "1.2.3", "") == "1.2.3"
+    assert with_save_prefix(">=1 <3", ">=1 <3", "2.0.0", "~") == ">=1 <3"
+    assert with_save_prefix("^1.2.3", "", "1.2.3", "^") == "^1.2.3"
+}
+
+test "devEngines and packageManager" {
+    assert dev_mismatch(Wanted { name: "node", version: ">=20" }, "node", "26.15.1") == ""
+    assert dev_mismatch(Wanted { name: "node", version: ">=30" }, "node", "26.15.1") != ""
+    assert dev_mismatch(Wanted { name: "bun" }, "node", "26.15.1") != ""
+    assert dev_mismatch(Wanted { name: "node", version: "26.15.1" }, "node", "26.15.1") == ""
+    assert pm_tool("pnpm@10.1.0+sha512.abc") == "pnpm"
+    assert package_manager(std.bytes.of_str("{\"packageManager\": \"yarn@4.5.0\"}")) == "yarn@4.5.0"
+    assert version_from_header("#define NODE_MAJOR_VERSION 26\n#define NODE_MINOR_VERSION 15\n#define NODE_PATCH_VERSION 1\n") == "26.15.1"
+}
+
+test "argv overrides configuration" {
+    let o = gush.install.Options {}
+    let c = Config { max_sockets: 8, ignore_scripts: true }
+    apply_options(mut o, ["ci", "-j", "4"], c)
+    assert o.jobs == 48
+    assert o.ignore_scripts
+    apply_options(mut o, ["ci"], c)
+    assert o.jobs == 8
+}

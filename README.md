@@ -169,8 +169,9 @@ in npm projects.
 
 ## Proxies, registries and certificates
 
-Gush reads the same settings as npm, from the project's `.npmrc`, then `~/.npmrc`, then the
-environment:
+Gush reads the same settings as npm: `npm_config_*` environment variables, then the project's
+`.npmrc`, the user's (`$NPM_CONFIG_USERCONFIG` or `~/.npmrc`) and the global one
+(`$NPM_CONFIG_GLOBALCONFIG` or `$PREFIX/etc/npmrc`), the first that sets a key winning:
 
 | Setting | `.npmrc` | Environment |
 |---|---|---|
@@ -179,7 +180,7 @@ environment:
 | Hosts to reach directly | `noproxy` | `NO_PROXY` |
 | Extra trusted CA certificates | `cafile` | `NODE_EXTRA_CA_CERTS` |
 | Registry | `registry`, `@scope:registry` | |
-| Registry tokens | `//host/:_authToken`, `//host/:_auth` | `${VAR}` expansion |
+| Registry tokens | `//host/:_authToken`, `//host/:_auth`, `//host/:username` + `:_password` | `${VAR}` expansion |
 
 Proxies are used through HTTP `CONNECT` tunnels, so TLS still runs end to end and
 certificates are checked against the real registry. The proxy resolves host names, so
@@ -188,6 +189,31 @@ installs work on networks that block outside DNS. Credentials go in the proxy UR
 (`.corp.example` also matches its subdomains) or `*`. A `cafile` is added to the system's
 trusted roots, for proxies that re-sign TLS with a company certificate. Git dependencies use
 the same proxy settings.
+
+`.npmrc` also sets `save-exact`, `save-prefix` (for `gush add`), `ignore-scripts`,
+`omit`/`include`/`production` (and `NODE_ENV=production` omits devDependencies, as in npm) and
+`maxsockets` (downloads at once, unless `-j` is given). `engine-strict` turns an unmet
+`engines.node` into an error.
+
+Each tool's own settings apply in its projects, over `.npmrc`:
+
+- **Yarn 2–4:** `.yarnrc.yml` in the project and its parent folders and `~/.yarnrc.yml`, and
+  `YARN_*` variables: `npmRegistryServer`, `npmScopes` (registry and credentials per scope),
+  `npmRegistries`, `npmAuthToken`, `npmAuthIdent`, `npmAlwaysAuth`, `httpProxy`, `httpsProxy`,
+  `caFilePath`, `networkConcurrency`, `enableScripts`, with `${VAR}` / `${VAR:-default}`. As
+  in Yarn, credentials go with scoped packages, and with the rest only under `npmAlwaysAuth`.
+- **Yarn 1:** `.yarnrc` (`registry "..."`, `"@scope:registry" "..."`, any `.npmrc` key) in the
+  project, its parents and `~`, and `YARN_*` variables. Credentials go with scoped packages
+  unless `always-auth` is set; `registry.npmjs.org` credentials also cover `registry.yarnpkg.com`.
+- **Bun:** `bunfig.toml` and `~/.bunfig.toml` (or `$XDG_CONFIG_HOME/.bunfig.toml`), `[install]`
+  `registry` (a URL, which may carry `user:password@`, or `{ url, token }` /
+  `{ url, username, password }`), `[install.scopes]`, `cafile`, `exact`, `production`, `dev`,
+  `optional`; `BUN_CONFIG_REGISTRY` / `NPM_CONFIG_REGISTRY` over those.
+
+Before installing, Gush checks package.json's `devEngines` (`runtime`, `os`, `cpu`, `libc`,
+with `onFail: error | warn | ignore`, as npm 10.9+ does) and `engines.node` (a warning) against
+the running Node. A `packageManager` (or `devEngines.packageManager`) naming a different tool
+than the lockfile's gets a one-line note and never blocks the install.
 
 ## Development
 

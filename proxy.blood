@@ -31,35 +31,17 @@ pub fn Settings.active(s: Settings) -> bool {
     !s.https_proxy.is_empty() || !s.http_proxy.is_empty()
 }
 
-/// npm's sources, in npm's order: `.npmrc` (`https-proxy`, `proxy`, `noproxy`, `cafile`;
-/// the project's over the user's), then `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and
-/// `NODE_EXTRA_CA_CERTS` from the environment.
+/// npm's sources, in npm's order: npm config (`https-proxy`, `proxy`, `noproxy`, `cafile`),
+/// then `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and `NODE_EXTRA_CA_CERTS` from the
+/// environment; Yarn 2+'s `httpProxy`, `httpsProxy` and `caFilePath` over those in Yarn
+/// projects, Bun's `cafile` in Bun projects (see [[gush.config.load]]).
 pub fn load(project_dir: str) -> Settings needs { std.sys.Fs, std.sys.Env } {
-    let rc: Map<str, str> = Map.new()
-    let home = std.sys.Env.var("HOME") ?? ""
-    for f in [std.path.join(home, ".npmrc"), std.path.join(project_dir, ".npmrc")] {
-        let text = std.sys.Fs.read_text(f) ?? ""
-        for raw in text.lines() {
-            let line = raw.trim()
-            if line.starts_with("#") || line.starts_with(";") { continue }
-            let eq = line.find("=") ?? std.u64.MAX
-            if eq == std.u64.MAX { continue }
-            let k: view str = line[..eq]
-            let key = k.trim()
-            let v: view str = line[eq + 1..]
-            let value = gush.npmrc.expand(v.trim())
-            rc.insert(key, value)
-        }
-    }
-    let s = Settings {}
-    s.https_proxy = first([rc.lookup("https-proxy") ?? "", rc.lookup("proxy") ?? "", std.sys.Env.var("HTTPS_PROXY") ?? "", std.sys.Env.var("https_proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
-    s.http_proxy = first([rc.lookup("proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
-    let np = first([rc.lookup("noproxy") ?? "", rc.lookup("no-proxy") ?? "", std.sys.Env.var("NO_PROXY") ?? "", std.sys.Env.var("no_proxy") ?? ""])
-    for part in np.split(",") {
+    let c = gush.config.load(project_dir)
+    let s = Settings { https_proxy: c.https_proxy, http_proxy: c.http_proxy, cafile: c.cafile }
+    for part in c.no_proxy.split(",") {
         let p = part.trim()
         if !p.is_empty() { s.no_proxy.push(p) }
     }
-    s.cafile = first([rc.lookup("cafile") ?? "", std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""])
     s
 }
 

@@ -3,18 +3,15 @@ namespace gush.npmrc
 /// Registry credentials from `.npmrc` files: URL prefix (`//host/path/`) -> header value.
 pub struct Auth {
     pub entries: Vec<(str, str)> = []
+    /// Sent only for scoped packages (Yarn without always-auth); see gush.config.
+    pub scoped: Vec<(str, str)> = []
 }
 
-/// Reads the project's `.npmrc`, then the user's `~/.npmrc` (project settings win).
+/// Registry credentials for the project: every `.npmrc` (and, in Yarn and Bun projects,
+/// their own settings files), via [[gush.config.load]].
 pub fn load(project_dir: str) -> Auth needs { std.sys.Fs, std.sys.Env } {
-    let auth = Auth {}
-    let project = std.path.join(project_dir, ".npmrc")
-    parse_into(std.sys.Fs.read_text(project) ?? "", mut auth)
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
-        parse_into(std.sys.Fs.read_text(std.path.join(home, ".npmrc")) ?? "", mut auth)
-    }
-    auth
+    let c = gush.config.load(project_dir)
+    Auth { entries: c.auth, scoped: c.auth_scoped }
 }
 
 /// Adds the `//host/:_authToken=` and `//host/:_auth=` lines of one `.npmrc` text, expanding
@@ -69,6 +66,7 @@ pub fn header_for(auth: Auth, url: str) -> str {
             best_len = with_slash.len()
         }
     }
+    if best.is_empty() && !auth.scoped.is_empty() { best = gush.config.scoped_header(auth.scoped, url) }
     best
 }
 

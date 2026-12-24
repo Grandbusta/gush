@@ -203,9 +203,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
     }
+    // Settings files (.npmrc, .yarnrc(.yml), bunfig.toml) and package.json's engine rules.
+    let cfg = gush.config.load(a.install.dir)
+    gush.config.apply_options(mut a.install, std.os.args(), cfg)
+    for w in cfg.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    let engines = gush.config.check_engines(a.install.dir, cfg.kind, cfg.engine_strict)
+    for w in engines.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    for n in engines.notes { std.sys.Stdio.eprintln("note: $n") }
+    if !engines.error.is_empty() {
+        std.sys.Stdio.eprintln("gush: ${engines.error}")
+        return 1
+    }
     let opts = a.install.clone()
     opts.progress = std.sys.Stdio.is_tty(2)
-    let req = gush.add.Request { opts: opts.clone(), group: a.group.clone(), exact: a.exact }
+    let req = gush.add.Request { opts: opts.clone(), group: a.group.clone(), exact: a.exact || cfg.save_exact, save_prefix: cfg.save_prefix.clone() }
     if a.command == "install" { req.adds = a.packages.clone() }
     if a.command == "remove" { req.removes = a.packages.clone() }
     if a.command == "update" {

@@ -38,31 +38,11 @@ pub struct Registries {
     pub scoped: Vec<(str, str)> = []
 }
 
-/// Reads `registry=` and `@scope:registry=` from the project's and the user's `.npmrc`.
+/// The default and per-scope registries for the project, from every `.npmrc` (and, in Yarn
+/// and Bun projects, their own settings files), via [[gush.config.load]].
 pub fn load_registries(project_dir: str) -> Registries needs { std.sys.Fs, std.sys.Env } {
-    let r = Registries {}
-    let home = std.sys.Env.var("HOME") ?? ""
-    // User first, then project, so the project wins.
-    let files = [std.path.join(home, ".npmrc"), std.path.join(project_dir, ".npmrc")]
-    for f in files {
-        let text = std.sys.Fs.read_text(f) ?? ""
-        for raw in text.lines() {
-            let line = raw.trim()
-            let eq = line.find("=") ?? std.u64.MAX
-            if eq == std.u64.MAX { continue }
-            let k: view str = line[..eq]
-            let key = k.trim()
-            let v: view str = line[eq + 1..]
-            let value = with_slash(gush.npmrc.expand(v.trim()))
-            if key == "registry" {
-                r.default = value
-            } else if key.starts_with("@") && key.ends_with(":registry") {
-                let scope_view: view str = key[..key.len() - 9]
-                r.scoped.push((scope_view.to_owned(), value))
-            }
-        }
-    }
-    r
+    let c = gush.config.load(project_dir)
+    Registries { default: c.registry, scoped: c.scoped }
 }
 
 priv fn with_slash(s: str) -> str {
