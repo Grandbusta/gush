@@ -1,8 +1,11 @@
-# Run by hand (Actions → Benchmark → Run workflow): npm, pnpm, Yarn, Bun and Gush installing
-# the same project on Linux (and optionally macOS). Results land in the run's summary.
+# npm, pnpm, Yarn, Bun and Gush installing the same projects (benchmarks/projects.txt) on Linux.
+# Runs on any push that changes benchmarks/, on any branch, or by hand (Actions → Benchmark →
+# Run workflow) for another project or macOS. Results land in the run's summary.
 name: Benchmark
 
 on:
+  push:
+    paths: ["benchmarks/**", ".github/workflows/bench.yml"]
   workflow_dispatch:
     inputs:
       package_json:
@@ -16,6 +19,11 @@ on:
 
 env:
   BLOOD_VERSION: 0.0.22
+
+# A newer push to the same branch cancels the benchmark it supersedes.
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   bench:
@@ -48,4 +56,4 @@ jobs:
         run: npm install -g pnpm@10 yarn@1
       - name: Benchmark
         if: ${{ !matrix.optional || inputs.macos }}
-        run: bash ci/bench.sh ./gush "${{ inputs.package_json }}"
+        run: bash benchmarks/bench.sh ./gush "${{ inputs.package_json }}"

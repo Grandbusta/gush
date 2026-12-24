@@ -3,14 +3,22 @@
 # lockfile: cold (empty cache, no node_modules), warm (cache kept, node_modules removed; best
 # of 3) and no-op (nothing changed; best of 3). Install scripts are skipped for every tool.
 #
-#   sh ci/bench.sh ./gush [project-package.json-url]
+#   bash benchmarks/bench.sh ./gush [project-package.json-url]
 #
-# Prints a Markdown table (also appended to $GITHUB_STEP_SUMMARY when set).
+# With no URL it benchmarks every project in benchmarks/projects.txt. Prints a Markdown table
+# per project (also appended to $GITHUB_STEP_SUMMARY when set).
 set -euo pipefail
 
+# No URL: one run per project in projects.txt.
+if [ -z "${2:-}" ]; then
+  for url in $(grep -v '^[[:space:]]*#' "$(dirname "$0")/projects.txt" | grep -v '^[[:space:]]*$'); do
+    bash "$0" "$1" "$url"
+  done
+  exit 0
+fi
+
 GUSH="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-# three.js at a fixed commit, so runs stay comparable.
-PKG_URL="${2:-https://raw.githubusercontent.com/mrdoob/three.js/0fe7e6bb91025073059da5e532e569a2e0f377a0/package.json}"
+PKG_URL="$2"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 curl -fsSL "$PKG_URL" -o "$W/package.json"
