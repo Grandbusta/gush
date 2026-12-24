@@ -9,6 +9,12 @@ pub struct PnpmLock {
     pub lock: gush.lock.Lock
     /// Each project folder ("" for the root) with its dependencies as recorded.
     pub workspace_specs: Vec<(str, Map<str, str>)> = []
+    /// What was hoisted: (snapshot id, alias, public), for node_modules/.modules.yaml.
+    pub hoisted: Vec<(str, str, bool)> = []
+    /// Snapshots skipped for another platform.
+    pub skipped: Vec<str> = []
+    /// nodeLinker: hoisted: (dep path, folder) of every placed package.
+    pub locations: Vec<(str, str)> = []
 }
 
 @derive(Show)
@@ -138,9 +144,6 @@ priv struct Node {
 }
 
 pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings, m: Machine) -> PnpmLock needs { std.sys.Fs } fails { PnpmLockError } {
-    if set.hoisted_linker {
-        fail PnpmLockError { message: "this project uses pnpm's nodeLinker: hoisted, which gush doesn't install from pnpm-lock.yaml yet" }
-    }
     let doc = yaml.parse_all_bytes(text) catch {
         yaml.Error { line, msg, .. } => fail PnpmLockError { message: "pnpm-lock.yaml is not valid YAML (line $line: $msg)" }
     }
@@ -162,6 +165,8 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
     // Snapshots: one installed package each, with its resolved dependencies.
     let nodes: Vec<Node> = []
     let index: Map<str, u64> = Map.new()
+    // Each snapshot's entry, for nodeLinker: hoisted (placed by the hoister instead).
+    let tpl: Map<str, gush.lock.Entry> = Map.new()
     if doc.get(root, "snapshots") is .Some(sn) {
         for kv in pairs(doc, sn) {
             let id = kv.0.clone()
@@ -197,7 +202,14 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
             for c in node.children { e.deps.push(c.0.clone()) }
             index.insert(id.clone(), nodes.len())
             nodes.push(node)
-            if !skipped { out.lock.entries.push(move e) }
+            if skipped { out.skipped.push(id.clone()) }
+            if set.hoisted_linker {
+                let te = e.clone()
+                te.has_bin = has_bin
+                tpl.insert(id.clone(), te)
+            } else if !skipped {
+                out.lock.entries.push(move e)
+            }
         }
     }
 
@@ -206,6 +218,8 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
     let root_aliases: Set<str> = []
     // Workspace packages (pnpm's hoist-workspace-packages): name -> link:<folder>.
     let ws_links: Vec<(str, str)> = []
+    // (folder, importer id, [(alias, version as written, target, dev, optional)]).
+    let imp_deps: Vec<(str, str, Vec<(str, str, str, bool, bool)>)> = []
     if doc.get(root, "importers") is .Some(im) {
         for kv in pairs(doc, im) {
             let folder = if kv.0 == "." { "" } else { kv.0.clone() }
@@ -219,6 +233,7 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
                 if !name.is_empty() { ws_links.push((name, "link:$folder")) }
             }
             let specs: Map<str, str> = Map.new()
+            let my_deps: Vec<(str, str, str, bool, bool)> = []
             for g in ["dependencies", "devDependencies", "optionalDependencies"] {
                 let .Some(deps) = doc.get(kv.1, g) else { continue }
                 for d in pairs(doc, deps) {
@@ -228,12 +243,20 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
                     direct.push((alias.clone(), target.clone()))
                     if folder.is_empty() { let _ = root_aliases.insert(lower(alias)) }
                     let p = if folder.is_empty() { "node_modules/$alias" } else { "$folder/node_modules/$alias" }
+                    my_deps.push((alias.clone(), field(doc, d.1, "version"), target.clone(), g == "devDependencies", g == "optionalDependencies"))
+                    if set.hoisted_linker && !target.starts_with("link:") { continue }
                     push_link(mut out.lock.entries, p, alias, target, nodes, index, g == "devDependencies", g == "optionalDependencies", "")
                 }
             }
+            imp_deps.push((folder.clone(), kv.0.clone(), my_deps))
             if folder.is_empty() { out.lock.root_specs = specs.clone() }
             out.workspace_specs.push((folder, specs))
         }
+    }
+
+    if set.hoisted_linker {
+        hoisted_layout(mut out, nodes, index, tpl, imp_deps)
+        return out
     }
 
     // Each package's own dependencies, linked beside it.
@@ -248,24 +271,33 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
 
     // Hoisting, as pnpm does: the shallowest dependency first, ties by id.
     if !set.hoist_pattern.is_empty() || !set.public_hoist_pattern.is_empty() {
-        hoist(mut out.lock.entries, nodes, index, ws_links, direct, root_aliases, set)
+        hoist(mut out.lock.entries, mut out.hoisted, nodes, index, ws_links, direct, root_aliases, set)
     }
     out
 }
 
 /// Workspace folders hoisted under their package names, found from the link targets.
-priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
-    let hoisted: Set<str> = root_aliases.clone()
-    // Depth -1: workspace packages, then the projects' direct dependencies (first alias wins).
+priv fn hoist(mut entries: Vec<gush.lock.Entry>, mut rec: Vec<(str, str, bool)>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
+    // Depth -1: workspace packages (hoisted privately even when the project depends on
+    // them), then the projects' direct dependencies (first alias wins).
+    let hoisted: Set<str> = []
     let first: Vec<(str, str)> = []
     let seen_alias: Set<str> = []
     for w in ws_links {
-        if seen_alias.insert(w.0.clone()) { first.push(w.clone()) }
+        if !seen_alias.insert(w.0.clone()) { continue }
+        let public = matches(set.public_hoist_pattern, w.0)
+        if !public && !matches(set.hoist_pattern, w.0) { continue }
+        let low = lower(w.0)
+        if public && root_aliases.contains(low) { continue }
+        if !hoisted.insert(low) { continue }
+        let p = if public { "node_modules/${w.0}" } else { "node_modules/.pnpm/node_modules/${w.0}" }
+        push_link(mut entries, p, w.0, w.1, nodes, index, false, false, "")
     }
+    for a in root_aliases.items_view() { let _ = hoisted.insert(a.clone()) }
     for d in direct {
         if seen_alias.insert(d.0.clone()) { first.push(d.clone()) }
     }
-    hoist_children(mut entries, mut hoisted, first, nodes, index, set)
+    hoist_children(mut entries, mut rec, mut hoisted, first, nodes, index, set)
     // Breadth-first walk from the direct dependencies.
     let level: Vec<u64> = []
     let visited: Set<str> = []
@@ -281,7 +313,7 @@ priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, 
         let next: Vec<u64> = []
         for id in ids {
             let i = index.lookup(id) ?? 0
-            hoist_children(mut entries, mut hoisted, nodes[i].children, nodes, index, set)
+            hoist_children(mut entries, mut rec, mut hoisted, nodes[i].children, nodes, index, set)
             for c in nodes[i].children {
                 if index.lookup(c.1) is .Some(j) {
                     if !nodes[j].skipped && visited.insert(c.1.clone()) { next.push(j) }
@@ -292,7 +324,7 @@ priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, 
     }
 }
 
-priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut hoisted: Set<str>, children: [(str, str)], nodes: [Node], index: Map<str, u64>, set: Settings) {
+priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut rec: Vec<(str, str, bool)>, mut hoisted: Set<str>, children: [(str, str)], nodes: [Node], index: Map<str, u64>, set: Settings) {
     for c in children {
         let public = matches(set.public_hoist_pattern, c.0)
         if !public && !matches(set.hoist_pattern, c.0) { continue }
@@ -301,6 +333,7 @@ priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut hoisted: Set<str>,
         if index.lookup(c.1) is .Some(j) { if nodes[j].skipped { continue } }
         let _ = hoisted.insert(low)
         let p = if public { "node_modules/${c.0}" } else { "node_modules/.pnpm/node_modules/${c.0}" }
+        if !c.1.starts_with("link:") { rec.push((c.1.clone(), c.0.clone(), public)) }
         push_link(mut entries, p, c.0, c.1, nodes, index, false, false, "")
     }
 }
@@ -366,9 +399,8 @@ priv fn read_resolution(doc: yaml.Doc, p: yaml.NodeId, regs: gush.registry.Regis
         let commit = field(doc, r, "commit")
         e.resolved = if repo.starts_with("git+") || repo.starts_with("git:") { "$repo#$commit" } else { "git+$repo#$commit" }
     } else if kind == "directory" {
-        fail PnpmLockError { message: "${e.name} comes from the local folder ${field(doc, r, "directory")}, which gush can't install from pnpm-lock.yaml yet" }
+        e.resolved = "dir:${field(doc, r, "directory")}"
     } else if !tarball.is_empty() {
-        if tarball.starts_with("file:") { fail PnpmLockError { message: "${e.name} comes from the local tarball $tarball, which gush can't install from pnpm-lock.yaml yet" } }
         e.resolved = tarball
     } else {
         e.resolved = "${regs.base_for(e.name)}${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
@@ -464,4 +496,107 @@ test "reads references like pnpm" {
     assert split_key("react@18.2.0").1 == "18.2.0"
     assert matches(["*eslint*", "!eslint-x"], "@typescript-eslint/parser")
     assert !matches(["*eslint*", "!eslint-x"], "eslint-x")
+}
+
+// ---------------------------------------------------------------------------------------
+// nodeLinker: hoisted (pnpm's @pnpm/real-hoist on the @yarnpkg/nm hoister)
+
+priv fn hnode(mut t: gush.berrylock.Tree, name: str, ident_name: str, reference: str, kind: u64) -> u64 {
+    t.nodes.push(gush.berrylock.HNode { name: name.clone(), ident_name: ident_name.clone(), reference: reference.clone(), locator: "$ident_name@$reference", ident: "$ident_name@$reference", references: [reference.clone()], kind })
+    t.nodes.len() - 1
+}
+
+/// real-hoist's toTree: one node per alias and dep path, its reference the first dep path
+/// seen for the package's name@version.
+priv fn tree_node(mut t: gush.berrylock.Tree, mut memo: Map<str, u64>, mut by_pkg: Map<str, str>, nodes: [Node], index: Map<str, u64>, alias: str, raw: str, target: str) -> u64 {
+    if target.starts_with("link:") {
+        let key = "$alias:$raw"
+        if memo.lookup(key) is .Some(n) { return n }
+        let n = hnode(mut t, alias, alias, raw, 0)
+        memo.insert(key, n)
+        return n
+    }
+    let key = "$alias:$target"
+    if memo.lookup(key) is .Some(n) { return n }
+    let .Some(i) = index.lookup(target) else {
+        let n = hnode(mut t, alias, alias, target, 0)
+        memo.insert(key, n)
+        return n
+    }
+    let pkg_id = strip_parens(target)
+    let reference = by_pkg.lookup(pkg_id) ?? target.clone()
+    if !by_pkg.contains(pkg_id) { by_pkg.insert(pkg_id, target.clone()) }
+    let n = hnode(mut t, alias, nodes[i].name, reference, 0)
+    memo.insert(key, n)
+    for c in nodes[i].children {
+        let cn = tree_node(mut t, mut memo, mut by_pkg, nodes, index, c.0, c.1, c.1)
+        let cname = t.nodes[cn].name.clone()
+        t.nodes[n].deps.insert(cname, cn)
+    }
+    n
+}
+
+priv fn hoisted_layout(mut out: PnpmLock, nodes: [Node], index: Map<str, u64>, tpl: Map<str, gush.lock.Entry>, imp_deps: [(str, str, Vec<(str, str, str, bool, bool)>)]) {
+    let t = gush.berrylock.Tree {}
+    let root = hnode(mut t, ".", ".", "", 1)
+    t.nodes[root].hoist_border = true
+    let memo: Map<str, u64> = Map.new()
+    let by_pkg: Map<str, str> = Map.new()
+    for im in imp_deps {
+        if im.1 != "." { continue }
+        for d in im.2 {
+            let n = tree_node(mut t, mut memo, mut by_pkg, nodes, index, d.0, d.1, d.2)
+            t.nodes[root].deps.insert(d.0.clone(), n)
+        }
+    }
+    for im in imp_deps {
+        if im.1 == "." { continue }
+        let name = im.1.replace("/", "%2F").replace("@", "%40")
+        let w = hnode(mut t, name, name, "workspace:${im.1}", 1)
+        for d in im.2 {
+            let n = tree_node(mut t, mut memo, mut by_pkg, nodes, index, d.0, d.1, d.2)
+            t.nodes[w].deps.insert(d.0.clone(), n)
+        }
+        t.nodes[root].deps.insert(name, w)
+    }
+    let h = gush.berrylock.hoist(t)
+    let skipped: Set<str> = []
+    for s in out.skipped { let _ = skipped.insert(s.clone()) }
+    let seen: Set<u64> = []
+    place_hoisted(mut out, h, 0, "", tpl, skipped, mut seen)
+    // Each workspace project's own links (workspace:/link: dependencies).
+    for im in imp_deps {
+        for d in im.2 {
+            if !d.2.starts_with("link:") { continue }
+            let p = if im.0.is_empty() { "node_modules/${d.0}" } else { "${im.0}/node_modules/${d.0}" }
+            push_link(mut out.lock.entries, p, d.0, d.2, nodes, index, d.3, d.4, "")
+        }
+    }
+}
+
+priv fn place_hoisted(mut out: PnpmLock, t: gush.berrylock.Tree, n: u64, prefix: str, tpl: Map<str, gush.lock.Entry>, skipped: Set<str>, mut seen: Set<u64>) {
+    if !seen.insert(n) { return }
+    let keys: Vec<str> = []
+    for k in t.nodes[n].deps.keys() { keys.push(k.clone()) }
+    for k in keys {
+        let d = t.nodes[n].deps.get_cloned(k) ?? 0
+        if d == n { continue }
+        let reference = if t.nodes[d].references.is_empty() { t.nodes[d].reference.clone() } else { t.nodes[d].references[0].clone() }
+        if reference.starts_with("workspace:") {
+            if n == 0 {
+                let v: view str = reference[10..]
+                place_hoisted(mut out, t, d, v.to_owned(), tpl, skipped, mut seen)
+            }
+            continue
+        }
+        if reference.starts_with("link:") || skipped.contains(reference) { continue }
+        let .Some(e0) = tpl.lookup(reference) else { continue }
+        let e = e0
+        e.path = if prefix.is_empty() { "node_modules/${t.nodes[d].name}" } else { "$prefix/node_modules/${t.nodes[d].name}" }
+        e.bin_from = if e.has_bin { e.path.clone() } else { "" }
+        out.lock.entries.push(e.clone())
+        out.locations.push((reference.clone(), e.path.clone()))
+        place_hoisted(mut out, t, d, e.path, tpl, skipped, mut seen)
+    }
+    let _ = seen.remove(n)
 }

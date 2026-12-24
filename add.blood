@@ -53,7 +53,9 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         if (pm ?? "").starts_with("bun@") { other = "bun" }
     }
     let bun_project = !has_npm_lock && other == "bun"
-    if !has_npm_lock && !other.is_empty() && !bun_project {
+    // A pnpm project: resolved and locked the way pnpm does (see gush.pnpmproject).
+    let pnpm_mode = !has_npm_lock && gush.pnpmproject.is_pnpm_project(dir)
+    if !has_npm_lock && !other.is_empty() && !bun_project && !pnpm_mode {
         if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
             let file = if other == "bun" { "bun.lock" } else if other == "yarn" { "yarn.lock" } else { "pnpm-lock.yaml" }
             fail err("this project is locked with $file, which gush installs from but doesn't change yet. Use `$other add` / `$other remove` / `$other update`, then `gush install`.")
@@ -162,6 +164,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         out.summary.warnings.append_move(warnings)
         return out
     }
+    if pnpm_mode { return gush.pnpmproject.finish(req, move out)? }
 
     // 2. Is the lockfile still good?
     let lock_path = std.path.join(dir, "package-lock.json")

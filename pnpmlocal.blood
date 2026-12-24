@@ -1,0 +1,28 @@
+namespace gush.pnpmlocal
+
+// Local folders installed as copies (pnpm's `directory` resolution: `file:` folders and
+// injected workspace packages): the folder's package files, kept in the store under a key
+// of their content, so a changed folder is placed again.
+
+/// Packs the folder `rel` (relative to the project) into the store if needed and answers
+/// its store key.
+pub fn dir_key(project: str, rel: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let abs = std.path.normalize(std.path.join(std.sys.Fs.resolve(project) ?? project.clone(), rel))
+    let files = gush.packlist.select(gush.sources.read_dir_files(abs)?)
+    let sorted: Vec<gush.unpack.File> = []
+    for f in files { sorted.push(f.clone()) }
+    sorted.sort_by { a, b => a.path.cmp(b.path) }
+    let all = std.bytes.Bytes.new()
+    for f in sorted {
+        all.push_str(f.path)
+        all.push_str(if f.executable { "\u{1}" } else { "\u{0}" })
+        all.push_bytes(std.crypto.sha256(f.data)[..])
+    }
+    let key = "dir-${std.enc.hex_str(std.crypto.sha256(all.view_of())[..])}"
+    let store = gush.store.root()
+    if !gush.store.has(store, key) {
+        std.sys.Fs.make_dir_all(store)?
+        gush.store.put(store, key, sorted, std.sys.Clock.now())?
+    }
+    key
+}

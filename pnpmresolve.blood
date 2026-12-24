@@ -1,0 +1,2959 @@
+namespace gush.pnpmresolve
+
+// pnpm's resolver (pnpm 10: @pnpm/resolve-dependencies), redone in order: resolve each
+// project's dependencies with pnpm's version picking (highest, with preferred versions from
+// the projects and the current lockfile), auto-install missing peers, then resolve peers
+// per path (the `(peer@version)` suffixes), dedupe peer dependents, and build the lockfile.
+
+@derive(Show)
+pub struct ResolveError {
+    pub message: str
+}
+
+/// A project of the workspace (the root is ".").
+pub struct Project {
+    pub id: str
+    pub name: str = ""
+    pub version: str = ""
+    pub deps: Vec<(str, str)> = []
+    pub dev: Vec<(str, str)> = []
+    pub optional: Vec<(str, str)> = []
+    pub peers: Vec<(str, str)> = []
+    pub meta: Vec<(str, Vec<(str, str)>)> = []
+    pub publish_dir: str = ""
+}
+
+/// Settings from pnpm-workspace.yaml, package.json `pnpm` and .npmrc.
+pub struct Config {
+    pub globs: Vec<str> = []
+    /// (catalog, package, spec); "default" for the default catalog.
+    pub catalogs: Vec<(str, str, str)> = []
+    pub overrides: Vec<(str, str)> = []
+    pub patches: Vec<(str, str)> = []
+    pub auto_install_peers: bool = true
+    pub dedupe_peer_dependents: bool = true
+    pub exclude_links: bool = false
+    pub inject_workspace: bool = false
+    pub peers_suffix_max: u64 = 1000
+    /// pnpm 11+: peers in suffixes by name@version only.
+    pub dedupe_peers: bool = false
+    pub resolve_peers_from_root: bool = true
+    pub ignored_optional: Vec<str> = []
+    pub has_settings_dedupe_peers: bool = false
+    /// packageExtensions as rows (package, range, field, dependency, value) and pnpm's
+    /// checksum of them.
+    pub extensions: Vec<(str, str, str, str, str)> = []
+    pub ext_checksum: str = ""
+}
+
+pub struct Input {
+    pub dir: str
+    pub config: Config = Config {}
+    pub projects: Vec<Project> = []
+    pub old: gush.pnpmwrite.Model = gush.pnpmwrite.Model {}
+    pub has_old: bool = false
+    /// Re-resolve everything (gush update).
+    pub update_all: bool = false
+}
+
+pub struct Outcome {
+    pub model: gush.pnpmwrite.Model = gush.pnpmwrite.Model {}
+    pub resolved: u64 = 0
+    pub fetched: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------------------
+// Reading the project
+
+priv fn yscalar(doc: yaml.Doc, id: yaml.NodeId) -> str { doc.as_str(id) ?? "" }
+
+priv fn ypairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(kid) {
+        let .Some(v) = doc.next_child(id, kid) else { break }
+        out.push((yscalar(doc, kid), v))
+        k = doc.next_child(id, v)
+    }
+    out
+}
+
+priv fn ystrs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            out.push(yscalar(doc, x))
+            c = doc.next_child(id, x)
+        }
+    } else if doc.kind(id) == yaml.NodeKind.Scalar {
+        out.push(yscalar(doc, id))
+    }
+    out
+}
+
+/// Reads the workspace's settings.
+pub fn read_config(dir: str) -> Config needs { std.sys.Fs } {
+    let c = Config {}
+    let text = std.sys.Fs.read(std.path.join(dir, "pnpm-workspace.yaml")) ?? []
+    if !text.is_empty() {
+        let _r: Option<()> = try {
+            let doc = yaml.parse_bytes(text)?
+            if doc.root_id() is .Some(root) {
+                if doc.get(root, "packages") is .Some(p) { c.globs = ystrs(doc, p) }
+                if doc.get(root, "catalog") is .Some(cat) {
+                    for kv in ypairs(doc, cat) { c.catalogs.push(("default", kv.0.clone(), yscalar(doc, kv.1))) }
+                }
+                if doc.get(root, "catalogs") is .Some(cats) {
+                    for named in ypairs(doc, cats) {
+                        for kv in ypairs(doc, named.1) { c.catalogs.push((named.0.clone(), kv.0.clone(), yscalar(doc, kv.1))) }
+                    }
+                }
+                if doc.get(root, "overrides") is .Some(o) {
+                    for kv in ypairs(doc, o) { c.overrides.push((kv.0.clone(), yscalar(doc, kv.1))) }
+                }
+                if doc.get(root, "patchedDependencies") is .Some(o) {
+                    for kv in ypairs(doc, o) { c.patches.push((kv.0.clone(), yscalar(doc, kv.1))) }
+                }
+                if doc.get(root, "ignoredOptionalDependencies") is .Some(o) { c.ignored_optional = ystrs(doc, o) }
+                if doc.get(root, "autoInstallPeers") is .Some(v) { c.auto_install_peers = yscalar(doc, v) != "false" }
+                if doc.get(root, "dedupePeerDependents") is .Some(v) { c.dedupe_peer_dependents = yscalar(doc, v) != "false" }
+                if doc.get(root, "excludeLinksFromLockfile") is .Some(v) { c.exclude_links = yscalar(doc, v) == "true" }
+                if doc.get(root, "injectWorkspacePackages") is .Some(v) { c.inject_workspace = yscalar(doc, v) == "true" }
+                if doc.get(root, "resolvePeersFromWorkspaceRoot") is .Some(v) { c.resolve_peers_from_root = yscalar(doc, v) != "false" }
+                if doc.get(root, "dedupePeers") is .Some(v) {
+                    c.dedupe_peers = yscalar(doc, v) == "true"
+                    c.has_settings_dedupe_peers = true
+                }
+                if doc.get(root, "packageExtensions") is .Some(pe) {
+                    c.ext_checksum = "sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(hash_yaml(doc, pe)))[..], std.enc.Base64.Standard)}"
+                    for sel in ypairs(doc, pe) {
+                        let (n, r) = split_name_range(sel.0)
+                        for field in ypairs(doc, sel.1) {
+                            for d in ypairs(doc, field.1) {
+                                let v = if field.0 == "peerDependenciesMeta" { if (doc.get(d.1, "optional") is .Some(o)) && yscalar(doc, o) == "true" { "optional" } else { "" } } else { yscalar(doc, d.1) }
+                                c.extensions.push((n.clone(), r.clone(), field.0.clone(), d.0.clone(), v))
+                            }
+                        }
+                    }
+                }
+                if doc.get(root, "peersSuffixMaxLength") is .Some(v) { c.peers_suffix_max = std.num.parse_u64(yscalar(doc, v)) ?? 1000 }
+            }
+        }
+    }
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let _p: Option<()> = try {
+        let root = std.json.Cursor.new(pj)
+        if root.opt_field("pnpm")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Object {
+                if c.overrides.is_empty() { json_pairs(p, "overrides", mut c.overrides)? }
+                if c.patches.is_empty() { json_pairs(p, "patchedDependencies", mut c.patches)? }
+            }
+        }
+    }
+    let rc = std.sys.Fs.read_text(std.path.join(dir, ".npmrc")) ?? ""
+    for raw in rc.lines() {
+        let line = raw.trim()
+        if line == "auto-install-peers=false" { c.auto_install_peers = false }
+        if line == "dedupe-peer-dependents=false" { c.dedupe_peer_dependents = false }
+        if line == "exclude-links-from-lockfile=true" { c.exclude_links = true }
+        if line == "resolve-peers-from-workspace-root=false" { c.resolve_peers_from_root = false }
+        if line == "inject-workspace-packages=true" { c.inject_workspace = true }
+    }
+    c
+}
+
+priv fn json_pairs(c: std.json.Cursor, key: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let .Some(obj) = c.opt_field(key)? else { return }
+    if obj.kind()? != std.json.Kind.Object { return }
+    let it = obj
+    while it.next_field()? is .Some(f) {
+        if f.value.kind()? == std.json.Kind.Str {
+            out.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?))
+        }
+    }
+}
+
+/// Reads one project's package.json.
+pub fn read_project(dir: str, id: str) -> Project needs { std.sys.Fs } fails { ResolveError } {
+    let path = if id == "." { std.path.join(dir, "package.json") } else { std.path.join(std.path.join(dir, id), "package.json") }
+    let text = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ResolveError { message: "can't read $path" }
+    }
+    let p = Project { id: id.clone() }
+    let ok = try {
+        let c = std.json.Cursor.new(text)
+        p.name = c.str_or("name", "")?
+        p.version = c.str_or("version", "")?
+        json_pairs(c, "dependencies", mut p.deps)?
+        json_pairs(c, "devDependencies", mut p.dev)?
+        json_pairs(c, "optionalDependencies", mut p.optional)?
+        json_pairs(c, "peerDependencies", mut p.peers)?
+        if c.opt_field("dependenciesMeta")? is .Some(dm) {
+            if dm.kind()? == std.json.Kind.Object {
+                let it = dm
+                while it.next_field()? is .Some(f) {
+                    let kvs: Vec<(str, str)> = []
+                    if f.value.kind()? == std.json.Kind.Object {
+                        let it2 = f.value
+                        while it2.next_field()? is .Some(g) {
+                            let k = g.value.kind()?
+                            let v = if k == std.json.Kind.Str { g.value.as_str()? } else if k == std.json.Kind.Bool { if g.value.as_bool()? { "true" } else { "false" } } else { "" }
+                            kvs.push((std.text.from_utf8_slice(g.key_raw) ?? "", v))
+                        }
+                    }
+                    p.meta.push((std.text.from_utf8_slice(f.key_raw) ?? "", kvs))
+                }
+            }
+        }
+        if c.opt_field("publishConfig")? is .Some(pc) {
+            if pc.kind()? == std.json.Kind.Object { p.publish_dir = pc.str_or("directory", "")? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { fail ResolveError { message: "$path is not valid JSON" } }
+    p
+}
+
+/// The root project and the workspace's projects ("." first, then by folder).
+pub fn read_projects(dir: str, cfg: Config) -> Vec<Project> needs { std.sys.Fs } fails { ResolveError } {
+    let out: Vec<Project> = [read_project(dir, ".")?]
+    let globs: Vec<str> = []
+    let negs: Vec<str> = []
+    for g in cfg.globs {
+        if g.starts_with("!") {
+            let v: view str = g[1..]
+            negs.push(std.path.normalize(v.to_owned()))
+        } else {
+            globs.push(g.clone())
+        }
+    }
+    let ids = gush.project.expand_workspaces(dir, globs)
+    ids.sort()
+    let seen: Set<str> = []
+    for id in ids {
+        let clean = std.path.normalize(id)
+        if clean == "." || clean.is_empty() || negs.contains(clean) || !seen.insert(clean.clone()) { continue }
+        out.push(read_project(dir, clean)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// Manifests
+
+/// A package manifest, as much as resolution and the lockfile need.
+priv struct Man {
+    pub name: str
+    pub version: str
+    pub deps: Vec<(str, str)> = []
+    pub optional_deps: Vec<(str, str)> = []
+    pub peers: Vec<(str, str)> = []
+    /// `peerDependenciesMeta`: (name, optional).
+    pub peers_meta: Vec<(str, bool)> = []
+    pub bundled: Vec<str> = []
+    pub bundled_all: bool = false
+    pub engines: Vec<(str, str)> = []
+    pub cpu: Vec<str> = []
+    pub os: Vec<str> = []
+    pub libc: Vec<str> = []
+    pub deprecated: str = ""
+    pub has_bin: bool = false
+    pub resolution: Vec<(str, str)> = []
+}
+
+priv fn read_version_manifest(v: std.json.Cursor, name: str, version: str) -> Man fails { std.json.Bad } {
+    let m = Man { name: v.str_or("name", name)?, version: version.clone() }
+    if m.name.is_empty() { m.name = name.clone() }
+    json_specs(v, "dependencies", mut m.deps)?
+    json_specs(v, "optionalDependencies", mut m.optional_deps)?
+    json_specs(v, "peerDependencies", mut m.peers)?
+    if v.opt_field("peerDependenciesMeta")? is .Some(meta) {
+        if meta.kind()? == std.json.Kind.Object {
+            let it = meta
+            while it.next_field()? is .Some(f) {
+                let opt = if f.value.kind()? == std.json.Kind.Object { f.value.bool_or("optional", false)? } else { false }
+                m.peers_meta.push((std.text.from_utf8_slice(f.key_raw) ?? "", opt))
+            }
+        }
+    }
+    for key in ["bundledDependencies", "bundleDependencies"] {
+        if !m.bundled.is_empty() || m.bundled_all { break }
+        if v.opt_field(key)? is .Some(b) {
+            let k = b.kind()?
+            if k == std.json.Kind.Bool {
+                m.bundled_all = b.as_bool()?
+            } else if k == std.json.Kind.Array {
+                let it = b
+                while it.next_elem()? is .Some(x) { if x.kind()? == std.json.Kind.Str { m.bundled.push(x.as_str()?) } }
+            }
+        }
+    }
+    if v.opt_field("engines")? is .Some(e) {
+        if e.kind()? == std.json.Kind.Object {
+            let it = e
+            while it.next_field()? is .Some(f) {
+                if f.value.kind()? == std.json.Kind.Str {
+                    let val = f.value.as_str()?
+                    if val != "*" { m.engines.push((std.text.from_utf8_slice(f.key_raw) ?? "", val)) }
+                }
+            }
+        }
+    }
+    json_list(v, "os", mut m.os)?
+    json_list(v, "cpu", mut m.cpu)?
+    json_list(v, "libc", mut m.libc)?
+    if v.opt_field("deprecated")? is .Some(d) {
+        if d.kind()? == std.json.Kind.Str { m.deprecated = d.as_str()? }
+    }
+    if v.opt_field("bin")? is .Some(b) {
+        let k = b.kind()?
+        if k == std.json.Kind.Str {
+            m.has_bin = !b.as_str()?.is_empty()
+        } else if k == std.json.Kind.Object {
+            let it = b
+            if it.next_field()? is .Some(_) { m.has_bin = true }
+        }
+    }
+    if !m.has_bin {
+        if v.opt_field("directories")? is .Some(d) {
+            if d.kind()? == std.json.Kind.Object {
+                if d.opt_field("bin")? is .Some(_) { m.has_bin = true }
+            }
+        }
+    }
+    if v.opt_field("dist")? is .Some(dist) {
+        let integrity = dist.str_or("integrity", "")?
+        let sha = dist.str_or("shasum", "")?
+        let tarball = dist.str_or("tarball", "")?
+        let i = if integrity.is_empty() && !sha.is_empty() { gush.registry.sha1_sri(sha) } else { integrity }
+        if !i.is_empty() { m.resolution.push(("integrity", i)) }
+        if !tarball.is_empty() { m.resolution.push(("tarball", tarball)) }
+    }
+    m
+}
+
+priv fn json_specs(c: std.json.Cursor, key: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let .Some(obj) = c.opt_field(key)? else { return }
+    if obj.kind()? != std.json.Kind.Object { return }
+    let it = obj
+    while it.next_field()? is .Some(f) {
+        let spec = if f.value.kind()? == std.json.Kind.Str { f.value.as_str()? } else { "*" }
+        out.push((std.text.from_utf8_slice(f.key_raw) ?? "", spec))
+    }
+}
+
+priv fn json_list(c: std.json.Cursor, key: str, mut out: Vec<str>) fails { std.json.Bad } {
+    let .Some(arr) = c.opt_field(key)? else { return }
+    let k = arr.kind()?
+    if k == std.json.Kind.Str {
+        out.push(arr.as_str()?)
+        return
+    }
+    if k != std.json.Kind.Array { return }
+    let it = arr
+    while it.next_elem()? is .Some(x) { if x.kind()? == std.json.Kind.Str { out.push(x.as_str()?) } }
+}
+
+/// `{...ext, ...own}`: extension keys first, the manifest's own values win.
+priv fn prepend_pairs(own: [(str, str)], ext: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in ext {
+        let v = e.1.clone()
+        let found = false
+        for o in own { if o.0 == e.0 { found = true } }
+        if found {
+            for o in own { if o.0 == e.0 { out.push(o.clone()) } }
+        } else {
+            out.push((e.0.clone(), v))
+        }
+    }
+    for o in own {
+        let found = false
+        for e in ext { if e.0 == o.0 { found = true } }
+        if !found { out.push(o.clone()) }
+    }
+    out
+}
+
+/// pnpm's built-in package extensions (the @yarnpkg/extensions compatibility table).
+priv fn extend(mut m: Man, table: [(str, str, str, str, str)]) {
+    let i: u64 = 0
+    while i < table.len() {
+        if table[i].0 != m.name {
+            i += 1
+            continue
+        }
+        // One extension: consecutive rows with the same selector.
+        let j = i
+        while j < table.len() && table[j].0 == table[i].0 && table[j].1 == table[i].1 { j += 1 }
+        let range = table[i].1.clone()
+        if range.is_empty() || gush.semver.satisfies_str(range, m.version) {
+            for field in ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"] {
+                let ext: Vec<(str, str)> = []
+                for k in i..j { if table[k].2 == field { ext.push((table[k].3.clone(), table[k].4.clone())) } }
+                if ext.is_empty() { continue }
+                if field == "dependencies" { m.deps = prepend_pairs(m.deps, ext) }
+                if field == "optionalDependencies" { m.optional_deps = prepend_pairs(m.optional_deps, ext) }
+                if field == "peerDependencies" { m.peers = prepend_pairs(m.peers, ext) }
+                if field == "peerDependenciesMeta" {
+                    let own: Vec<(str, str)> = []
+                    for p in m.peers_meta { own.push((p.0.clone(), if p.1 { "optional" } else { "" })) }
+                    let merged = prepend_pairs(own, ext)
+                    m.peers_meta = []
+                    for p in merged { m.peers_meta.push((p.0.clone(), p.1 == "optional")) }
+                }
+            }
+        }
+        i = j
+    }
+}
+
+/// An `overrides` rule: `pkg`, `pkg@range`, `parent>pkg`, `parent@range>pkg@range`.
+priv struct Override {
+    pub parent: str = ""
+    pub parent_range: str = ""
+    pub target: str
+    pub target_range: str = ""
+    pub spec: str
+}
+
+priv fn split_name_range(s: str) -> (str, str) {
+    let at = if s.starts_with("@") {
+        let rest: view str = s[1..]
+        let f = rest.to_owned().find("@") ?? std.u64.MAX
+        if f == std.u64.MAX { std.u64.MAX } else { f + 1 }
+    } else { s.find("@") ?? std.u64.MAX }
+    if at == std.u64.MAX { return (s.clone(), "") }
+    let n: view str = s[..at]
+    let r: view str = s[at + 1..]
+    (n.to_owned(), r.to_owned())
+}
+
+priv fn parse_overrides(rules: [(str, str)], catalogs: [(str, str, str)]) -> Vec<Override> {
+    let out: Vec<Override> = []
+    for r in rules {
+        let sel = r.0.clone()
+        let gt = sel.find(">") ?? std.u64.MAX
+        let o = if gt == std.u64.MAX {
+            let (t, tr) = split_name_range(sel)
+            Override { target: t, target_range: tr, spec: r.1.clone() }
+        } else {
+            let sel2 = sel.clone()
+            let a: view str = sel[..gt]
+            let b: view str = sel2[gt + 1..]
+            let (p, pr) = split_name_range(a.to_owned())
+            let (t, tr) = split_name_range(b.to_owned())
+            Override { parent: p, parent_range: pr, target: t, target_range: tr, spec: r.1.clone() }
+        }
+        if o.spec.starts_with("catalog:") {
+            let v: view str = o.spec[8..]
+            let cat = if v.is_empty() { "default" } else { v.to_owned() }
+            for c in catalogs { if c.0 == cat && c.1 == o.target { o.spec = c.2.clone() } }
+        }
+        out.push(o)
+    }
+    out
+}
+
+priv fn intersecting(r1: str, r2: str) -> bool {
+    if r1.is_empty() || r1 == r2 { return true }
+    if !gush.semver.is_range(r1) || !gush.semver.is_range(r2) { return false }
+    gush.overrides.intersects(r1, r2)
+}
+
+priv fn pick_override(rules: [Override], name: str, spec: str, with_parent: bool, pname: str, pversion: str) -> Option<Override> {
+    let cands: Vec<Override> = []
+    for o in rules {
+        if (o.parent.is_empty()) == with_parent { continue }
+        if with_parent {
+            if o.parent != pname { continue }
+            if !o.parent_range.is_empty() && !gush.semver.satisfies_str(o.parent_range, pversion) { continue }
+        }
+        if o.target == name && intersecting(o.target_range, spec) { cands.push(o.clone()) }
+    }
+    if cands.is_empty() { return .None }
+    // pickMostSpecificVersionOverride: one whose range lies inside the other's wins.
+    cands.sort_by { a, b => if intersecting(b.target_range, a.target_range) { Ordering.Less } else { Ordering.Greater } }
+    .Some(cands[0].clone())
+}
+
+priv fn override_list(rules: [Override], deps: Vec<(str, str)>, pname: str, pversion: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in deps {
+        let o = pick_override(rules, d.0, d.1, true, pname, pversion) ?? (pick_override(rules, d.0, d.1, false, pname, pversion) ?? Override { target: "", spec: "" })
+        if o.target.is_empty() {
+            out.push(d.clone())
+        } else if o.spec != "-" {
+            out.push((d.0.clone(), o.spec.clone()))
+        }
+    }
+    out
+}
+
+priv fn apply_overrides(mut m: Man, rules: [Override]) {
+    if rules.is_empty() { return }
+    m.deps = override_list(rules, m.deps, m.name, m.version)
+    m.optional_deps = override_list(rules, m.optional_deps, m.name, m.version)
+    // Overridden peers become (or update) regular dependencies.
+    for p in m.peers {
+        let o = pick_override(rules, p.0, p.1, true, m.name, m.version) ?? (pick_override(rules, p.0, p.1, false, m.name, m.version) ?? Override { target: "", spec: "" })
+        if o.target.is_empty() || o.spec == "-" { continue }
+        if gush.semver.is_range(o.spec) { continue }
+        let found = false
+        for d in mut m.deps {
+            if d.0 == p.0 {
+                d.1 = o.spec.clone()
+                found = true
+            }
+        }
+        if !found { m.deps.push((p.0.clone(), o.spec.clone())) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Packuments and version picking
+
+priv struct Meta {
+    pub pack: gush.registry.Packument
+    pub versions: Vec<str> = []
+    pub parsed: Vec<gush.semver.Version> = []
+    pub latest: str = ""
+    pub tags: Vec<(str, str)> = []
+    pub deprecated: Set<str> = empty_set()
+}
+
+priv fn empty_set() -> Set<str> { [] }
+
+priv fn make_meta(p: gush.registry.Packument) -> Meta {
+    let m = Meta { pack: p.clone() }
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(p.raw)
+        if c.opt_field("dist-tags")? is .Some(t) {
+            if t.kind()? == std.json.Kind.Object {
+                let it = t
+                while it.next_field()? is .Some(f) {
+                    if f.value.kind()? == std.json.Kind.Str { m.tags.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?)) }
+                }
+            }
+        }
+        if c.opt_field("versions")? is .Some(vs) {
+            let it = vs
+            while it.next_field()? is .Some(f) {
+                let ver = std.text.from_utf8_slice(f.key_raw) ?? ""
+                let parsed = try gush.semver.parse(ver)
+                if parsed is .Ok(pv) {
+                    m.versions.push(ver.clone())
+                    m.parsed.push(pv)
+                    if f.value.kind()? == std.json.Kind.Object {
+                        if f.value.opt_field("deprecated")? is .Some(d) {
+                            let dep = if d.kind()? == std.json.Kind.Str { !d.as_str()?.is_empty() } else { d.kind()? != std.json.Kind.Bool || d.as_bool()? }
+                            if dep { let _ = m.deprecated.insert(ver.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for t in m.tags { if t.0 == "latest" { m.latest = t.1.clone() } }
+    m
+}
+
+priv fn tag_of(m: Meta, t: str) -> str {
+    for x in m.tags { if x.0 == t { return x.1.clone() } }
+    ""
+}
+
+/// A preferred-version selector: (selector, kind 0 version / 1 range / 2 tag, weight).
+priv struct Sel {
+    pub sel: str
+    pub kind: u8
+    pub weight: u64
+}
+
+priv struct PrefLayer {
+    pub parent: u64
+    pub names: Map<str, Vec<Sel>> = Map.new()
+}
+
+priv fn pref_lookup(layers: [PrefLayer], li: u64, name: str) -> Vec<Sel> {
+    let i = li
+    while i != std.u64.MAX {
+        if layers[i].names.get_view(name) is .Some(v) { return v.to_owned() }
+        i = layers[i].parent
+    }
+    []
+}
+
+/// A child layer adding `version` selectors (Object.create + copy-on-write per name).
+priv fn pref_child(mut layers: Vec<PrefLayer>, li: u64, adds: [(str, str)], weight: u64) -> u64 {
+    let l = PrefLayer { parent: li }
+    for a in adds {
+        let cur = l.names.lookup(a.0) ?? pref_lookup(layers, li, a.0)
+        let has = false
+        for s in cur { if s.sel == a.1 { has = true } }
+        if !has { cur.push(Sel { sel: a.1.clone(), kind: 0, weight }) }
+        l.names.insert(a.0.clone(), cur)
+    }
+    layers.push(l)
+    layers.len() - 1
+}
+
+/// `version-selector-type`: 0 version, 1 range, 2 tag, 3 none.
+priv fn selector_kind(spec: str) -> u8 {
+    let s = spec.trim()
+    let v = try gush.semver.parse(s)
+    if v.is_ok() && !s.contains(" ") && !s.starts_with("=") && !s.starts_with("v") { return 0 }
+    if gush.semver.is_range(s) { return 1 }
+    if s.is_empty() { return 3 }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8 || b == 42u8 || b == 39u8 || b == 40u8 || b == 41u8
+        if !ok { return 3 }
+    }
+    2
+}
+
+priv fn max_satisfying(m: Meta, idx: [u64], range: gush.semver.Range) -> u64 {
+    let best = std.u64.MAX
+    for i in idx {
+        if !gush.semver.satisfies(range, m.parsed[i]) { continue }
+        if best == std.u64.MAX || gush.semver.compare(m.parsed[i], m.parsed[best]) == Ordering.Greater { best = i }
+    }
+    best
+}
+
+priv fn index_of(m: Meta, v: str) -> u64 {
+    for i in 0..m.versions.len() { if m.versions[i] == v { return i } }
+    std.u64.MAX
+}
+
+/// pnpm's `pickVersionByVersionRange` (resolution-mode highest) with preferred versions.
+priv fn pick_range(m: Meta, range_text: str, sels: [Sel]) -> str {
+    let range = gush.semver.parse_range(range_text) catch {
+        gush.semver.BadSemver { .. } => return ""
+    }
+    let latest_i = index_of(m, m.latest)
+    if !sels.is_empty() {
+        // prioritizePreferredVersions: total weight per version, heaviest group first.
+        let weights: Map<u64, u64> = Map.new()
+        let order: Vec<u64> = []
+        for s in sels {
+            if s.sel == range_text { continue }
+            if s.kind == 2u8 {
+                let i = index_of(m, tag_of(m, s.sel))
+                if i != std.u64.MAX {
+                    if !weights.contains(i) { order.push(i) }
+                    weights.insert(i, (weights.lookup(i) ?? 0) + s.weight)
+                }
+            } else if s.kind == 1u8 {
+                let r = try gush.semver.parse_range(s.sel)
+                if r is .Ok(sr) {
+                    for i in 0..m.versions.len() {
+                        if gush.semver.satisfies(sr, m.parsed[i]) {
+                            if !weights.contains(i) { order.push(i) }
+                            weights.insert(i, (weights.lookup(i) ?? 0) + s.weight)
+                        }
+                    }
+                }
+            } else {
+                let i = index_of(m, s.sel)
+                if i != std.u64.MAX {
+                    if !weights.contains(i) { order.push(i) }
+                    weights.insert(i, (weights.lookup(i) ?? 0) + s.weight)
+                }
+            }
+        }
+        let ws: Vec<u64> = []
+        for i in order {
+            let w = weights.lookup(i) ?? 0
+            if !ws.contains(w) { ws.push(w) }
+        }
+        ws.sort_by { a, b => b.cmp(a) }
+        for w in ws {
+            let group: Vec<u64> = []
+            for i in order { if (weights.lookup(i) ?? 0) == w { group.push(i) } }
+            if latest_i != std.u64.MAX && group.contains(latest_i) && gush.semver.satisfies(range, m.parsed[latest_i]) { return m.latest.clone() }
+            let b = max_satisfying(m, group, range)
+            if b != std.u64.MAX { return m.versions[b].clone() }
+        }
+    }
+    if latest_i != std.u64.MAX && (range_text == "*" || gush.semver.satisfies(range, m.parsed[latest_i])) { return m.latest.clone() }
+    let all: Vec<u64> = []
+    for i in 0..m.versions.len() { all.push(i) }
+    let b = max_satisfying(m, all, range)
+    if b == std.u64.MAX { return "" }
+    if m.deprecated.contains(m.versions[b]) && m.versions.len() > 1 {
+        let fresh: Vec<u64> = []
+        for i in all { if !m.deprecated.contains(m.versions[i]) { fresh.push(i) } }
+        let nb = max_satisfying(m, fresh, range)
+        if nb != std.u64.MAX { return m.versions[nb].clone() }
+    }
+    m.versions[b].clone()
+}
+
+/// Picks a version for a registry spec (exact version, dist-tag or range).
+priv fn pick(m: Meta, spec: str, sels: [Sel]) -> str {
+    let s = spec.trim()
+    let range = if s.is_empty() { "*" } else { s.clone() }
+    let k = selector_kind(range)
+    if k == 0u8 {
+        let v = gush.semver.parse(range) catch { gush.semver.BadSemver { .. } => return "" }
+        let want = v.to_str()
+        return if index_of(m, want) != std.u64.MAX { want } else { "" }
+    }
+    if k == 2u8 { return tag_of(m, range) }
+    pick_range(m, range, sels)
+}
+
+// ---------------------------------------------------------------------------------------
+// The resolution graph
+
+priv struct Wanted {
+    pub alias: str
+    pub spec: str
+    pub optional: bool = false
+    pub dev: bool = false
+    pub injected: bool = false
+}
+
+/// A resolved package (pnpm's `resolvedPkgsById`).
+priv struct Pkg {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub path_id: str
+    pub man: Man
+    pub wanted: Vec<Wanted> = []
+    /// peerDependenciesWithoutOwn: (name, range, optional).
+    pub peers: Vec<(str, str, bool)> = []
+    /// getMissingPeers: declared peerDependencies (name, range, optional).
+    pub declared: Vec<(str, str, bool)> = []
+    pub optional_names: Vec<str> = []
+    pub leaf: bool = false
+    /// childrenByParentId: (alias, child id).
+    pub children: Vec<(str, str)> = []
+    pub has_children: bool = false
+    /// The frame that resolved its children (the missing-peers cache entry).
+    pub mpc_frame: u64 = 18446744073709551615
+    pub mpc_depth: u64 = 0
+    pub has_mpc: bool = false
+    pub link: bool = false
+    /// The local folder (relative to the lockfile) for links and directories.
+    pub dir: str = ""
+}
+
+/// One resolved dependency in a frame (pnpm's `pkgAddress`).
+priv struct Addr {
+    pub alias: str
+    pub pkg: str
+    pub is_new: bool = false
+    pub link: bool = false
+    pub node: u64 = 0
+    /// Frame whose missing peers stand for this package's children (not-new packages).
+    pub mpc: u64 = 18446744073709551615
+    pub normalized: str = ""
+    pub dev: bool = false
+    pub optional: bool = false
+    pub catalog: str = ""
+    pub catalog_spec: str = ""
+}
+
+/// A set of dependencies resolved together (one `resolveDependencies` call).
+priv struct Frame {
+    pub importer: u64
+    pub parent_pkg: str = ""
+    pub parent_ids: Vec<str> = []
+    pub depth: u64 = 0
+    pub pref: u64 = 0
+    pub aliases: u64 = 0
+    pub wanted: Vec<Wanted> = []
+    pub is_importer: bool = false
+    /// The tree node of the parent package (for package frames).
+    pub parent_node: u64 = 0
+    pub addrs: Vec<Addr> = []
+    /// (address index, frame) for packages first resolved here.
+    pub child_frames: Vec<(u64, u64)> = []
+    pub new_aliases: u64 = 0
+    pub done: bool = false
+}
+
+/// An alias in scope for peers: `true` (a wanted alias) or a resolved address.
+priv struct AliasVal {
+    pub addr: bool = false
+    pub frame: u64 = 0
+    pub index: u64 = 0
+}
+
+priv struct AliasLayer {
+    pub parent: u64
+    pub names: Map<str, AliasVal> = Map.new()
+}
+
+priv fn alias_lookup(layers: [AliasLayer], li: u64, name: str) -> Option<AliasVal> {
+    let i = li
+    while i != std.u64.MAX {
+        if layers[i].names.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+        i = layers[i].parent
+    }
+    .None
+}
+
+/// A node of pnpm's dependencies tree (one occurrence of a package on a path).
+priv struct TNode {
+    pub pkg: str
+    pub depth: i64 = 0
+    pub children: Vec<(str, u64)> = []
+    pub built: bool = false
+    /// For lazily built nodes: the parent ids passed to buildTree.
+    pub parent_ids: Vec<str> = []
+    pub link: bool = false
+}
+
+/// Missing peers: (name, range, optional).
+priv struct Peers {
+    pub missing: Vec<(str, str, bool)> = []
+    /// Resolved peers: (name, frame, address index).
+    pub resolved: Vec<(str, u64, u64)> = []
+}
+
+priv struct Ctx {
+    pub dir: str
+    pub cfg: Config
+    pub projects: Vec<Project> = []
+    pub regs: gush.registry.Registries = gush.registry.Registries {}
+    pub auth: gush.npmrc.Auth = gush.npmrc.Auth {}
+    pub metas: Map<str, Meta> = Map.new()
+    pub failed: Map<str, str> = Map.new()
+    pub fetched: u64 = 0
+    pub pkgs: Map<str, Pkg> = Map.new()
+    pub pkg_order: Vec<str> = []
+    pub frames: Vec<Frame> = []
+    pub prefs: Vec<PrefLayer> = []
+    pub aliases: Vec<AliasLayer> = []
+    pub nodes: Vec<TNode> = []
+    pub leaf_nodes: Map<str, u64> = Map.new()
+    pub link_nodes: Map<str, u64> = Map.new()
+    /// ctx.allPreferredVersions: name -> versions (kind "version").
+    pub all_pref: Map<str, Vec<str>> = Map.new()
+    pub all_peer_names: Set<str> = empty_set()
+    pub ext: Vec<(str, str, str, str, str)> = []
+    pub overrides: Vec<Override> = []
+    /// Patch file hashes: (selector, hex hash).
+    pub patch_hashes: Vec<(str, str)> = []
+    pub old: gush.pnpmwrite.Model = gush.pnpmwrite.Model {}
+    pub old_pkgs: Map<str, u64> = Map.new()
+    pub old_snaps: Map<str, u64> = Map.new()
+    pub old_snap_by_id: Map<str, u64> = Map.new()
+    pub warnings: Vec<str> = []
+    pub ws_by_name: Map<str, u64> = Map.new()
+}
+
+priv fn strip_suffix(dep_path: str) -> str {
+    // removeSuffix: drop a trailing `(...)` group chain (peers, patch hash).
+    if !dep_path.ends_with(")") { return dep_path.clone() }
+    let b = std.bytes.of_str(dep_path)
+    let open: i64 = 1
+    let i = b.len() - 1
+    while i > 0 {
+        i -= 1
+        if b[i] == 40u8 {
+            open -= 1
+        } else if b[i] == 41u8 {
+            open += 1
+        } else if open == 0 {
+            let h: view str = dep_path[..i + 1]
+            return h.to_owned()
+        }
+    }
+    dep_path.clone()
+}
+
+/// The name part of "name@version".
+priv fn id_name(id: str) -> str {
+    let (n, _) = split_name_range(id)
+    n
+}
+
+priv fn id_version(id: str) -> str {
+    let (_, v) = split_name_range(id)
+    v
+}
+
+// ---------------------------------------------------------------------------------------
+// Setup
+
+priv fn setup(input: Input) -> Ctx needs { std.sys.Fs, std.sys.Env } {
+    let ctx = Ctx { dir: input.dir.clone(), cfg: input.config.clone(), projects: input.projects.clone() }
+    ctx.regs = gush.registry.load_registries(input.dir)
+    ctx.auth = gush.npmrc.load(input.dir)
+    ctx.ext = gush.pnpmext.table()
+    for e in input.config.extensions { ctx.ext.push(e.clone()) }
+    ctx.overrides = parse_overrides(input.config.overrides, input.config.catalogs)
+    for p in input.config.patches {
+        let text = std.sys.Fs.read_text(std.path.join(input.dir, p.1)) ?? ""
+        let norm = text.replace("\r\n", "\n")
+        ctx.patch_hashes.push((p.0.clone(), std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(norm))[..])))
+    }
+    for i in 0..input.projects.len() {
+        if !input.projects[i].name.is_empty() && !ctx.ws_by_name.contains(input.projects[i].name) { ctx.ws_by_name.insert(input.projects[i].name.clone(), i) }
+    }
+    ctx.old.head = input.old.head.clone()
+    if input.has_old && !input.update_all {
+        ctx.old = input.old.clone()
+        for i in 0..ctx.old.packages.len() { ctx.old_pkgs.insert(ctx.old.packages[i].key.clone(), i) }
+        for i in 0..ctx.old.snapshots.len() {
+            let k = ctx.old.snapshots[i].key.clone()
+            ctx.old_snaps.insert(k.clone(), i)
+            let base = strip_suffix(k)
+            if !ctx.old_snap_by_id.contains(base) { ctx.old_snap_by_id.insert(base, i) }
+        }
+    }
+    // Root preferred versions (layer 0): every project's specs, weight 1000, plus the
+    // lockfile's versions.
+    let root = PrefLayer { parent: std.u64.MAX }
+    for p in input.projects {
+        let all: Vec<(str, str)> = []
+        for d in p.dev { all.push(d.clone()) }
+        for d in p.deps { all.push(d.clone()) }
+        for d in p.optional { all.push(d.clone()) }
+        for d in all {
+            let k = selector_kind(d.1)
+            if k == 3u8 { continue }
+            let list = root.names.lookup(d.0) ?? []
+            let replaced = false
+            for s in mut list {
+                if s.sel == d.1 {
+                    s.kind = k
+                    s.weight = 1000
+                    replaced = true
+                }
+            }
+            if !replaced { list.push(Sel { sel: d.1.clone(), kind: k, weight: 1000 }) }
+            root.names.insert(d.0.clone(), list)
+        }
+    }
+    for s in ctx.old.snapshots {
+        let id = strip_suffix(s.key)
+        let name = id_name(id)
+        let version = id_version(id)
+        if version.is_empty() || version.contains(":") { continue }
+        let list = root.names.lookup(name) ?? []
+        let has = false
+        for x in list { if x.sel == version { has = true } }
+        if !has { list.push(Sel { sel: version.clone(), kind: 0, weight: 1 }) }
+        root.names.insert(name.clone(), list)
+        let ap = ctx.all_pref.lookup(name) ?? []
+        if !ap.contains(version) { ap.push(version) }
+        ctx.all_pref.insert(name, ap)
+    }
+    ctx.prefs.push(root)
+    ctx
+}
+
+// ---------------------------------------------------------------------------------------
+// Metadata
+
+priv fn fetch_names(mut ctx: Ctx, names: [str]) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let todo: Vec<str> = []
+    let seen: Set<str> = []
+    for n in names {
+        if n.is_empty() || ctx.metas.contains(n) || ctx.failed.contains(n) || !seen.insert(n.clone()) { continue }
+        todo.push(n.clone())
+    }
+    if todo.is_empty() { return }
+    let cache = gush.registry.cache_dir()
+    let now = std.sys.Clock.wall().ns
+    let regs = ctx.regs.clone()
+    let auth = ctx.auth.clone()
+    let got = std.tasks.for_n_bounded(todo.len(), 24) { i =>
+        let r = try gush.registry.fetch(regs, auth, cache, todo[i], now)
+        r
+    }
+    let k: u64 = 0
+    for g in move got {
+        let name = todo[k].clone()
+        k += 1
+        match move g {
+            .Ok(p) => ctx.metas.insert(name, make_meta(p))
+            .Err(e) => ctx.failed.insert(name, e.message)
+        }
+    }
+    ctx.fetched += todo.len()
+}
+
+/// `npm:real@range` -> (real, range); other specs (alias, spec).
+priv fn unalias(alias: str, spec: str) -> (str, str) {
+    if !spec.starts_with("npm:") { return (alias.clone(), spec.clone()) }
+    let rest_v: view str = spec[4..]
+    let rest = rest_v.to_owned()
+    let (n, r) = split_name_range(rest)
+    (n, r)
+}
+
+priv fn is_registry_spec(spec: str) -> bool {
+    !(spec.starts_with("workspace:") || spec.starts_with("link:") || spec.starts_with("file:") || spec.starts_with("catalog:") || spec.starts_with("git") || spec.starts_with("http:") || spec.starts_with("https:") || spec.contains("/") && !spec.starts_with("npm:"))
+}
+
+/// The manifest of name@version from the current lockfile, when pnpm would read it from
+/// there (packages without peer dependencies).
+priv fn lock_man(ctx: Ctx, name: str, version: str) -> Option<Man> {
+    let id = "$name@$version"
+    let .Some(pi) = ctx.old_pkgs.lookup(id) else { return .None }
+    let p = ctx.old.packages[pi].clone()
+    if !p.peers.is_empty() { return .None }
+    let m = Man { name: name.clone(), version: version.clone() }
+    if ctx.old_snap_by_id.lookup(id) is .Some(si) {
+        let s = ctx.old.snapshots[si].clone()
+        for d in s.deps { m.deps.push((d.0.clone(), ref_spec(d.0, d.1))) }
+        for d in s.optional_deps { m.optional_deps.push((d.0.clone(), ref_spec(d.0, d.1))) }
+    }
+    m.engines = p.engines.clone()
+    m.cpu = p.cpu.clone()
+    m.os = p.os.clone()
+    m.libc = p.libc.clone()
+    m.deprecated = p.deprecated.clone()
+    m.has_bin = p.has_bin
+    m.bundled = p.bundled.clone()
+    m.bundled_all = p.bundled_all
+    m.resolution = p.resolution.clone()
+    .Some(m)
+}
+
+/// A lockfile reference as a spec: `1.2.3(peer@1)` -> `1.2.3`, `other@1.0.0` -> `npm:other@1.0.0`.
+priv fn ref_spec(alias: str, reference: str) -> str {
+    if reference.starts_with("link:") || reference.starts_with("file:") { return reference.clone() }
+    let r = strip_suffix(reference)
+    let dp = gush.pnpmlock.ref_id(r, alias, "")
+    let name = id_name(dp)
+    let ver = id_version(dp)
+    if name == alias { ver } else { "npm:$name@$ver" }
+}
+
+priv fn meta_man(mut ctx: Ctx, name: str, version: str) -> Option<Man> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if !ctx.metas.contains(name) { fetch_names(mut ctx, [name.clone()]) }
+    let .Some(meta) = ctx.metas.get_view(name) else { return .None }
+    let m: Option<Man> = try {
+        let c = std.json.Cursor.new(meta.pack.raw)
+        let v = c.field("versions")?.field(version)?
+        read_version_manifest(v, name, version)?
+    }
+    m
+}
+
+priv fn get_man(mut ctx: Ctx, name: str, version: str) -> Option<Man> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if lock_man(ctx, name, version) is .Some(m) { return .Some(m) }
+    meta_man(mut ctx, name, version)
+}
+
+// ---------------------------------------------------------------------------------------
+// Resolving dependencies
+
+priv fn patch_hash_for(ctx: Ctx, name: str, version: str) -> str {
+    for p in ctx.patch_hashes { if p.0 == "$name@$version" { return p.1.clone() } }
+    for p in ctx.patch_hashes {
+        let (n, r) = split_name_range(p.0)
+        if n == name && !r.is_empty() && gush.semver.satisfies_str(r, version) { return p.1.clone() }
+    }
+    for p in ctx.patch_hashes { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+priv fn make_pkg(ctx: Ctx, m: Man) -> Pkg {
+    let id = "${m.name}@${m.version}"
+    let p = Pkg { id: id.clone(), name: m.name.clone(), version: m.version.clone(), path_id: id.clone(), man: m.clone() }
+    let ph = patch_hash_for(ctx, m.name, m.version)
+    if !ph.is_empty() { p.path_id = "$id(patch_hash=$ph)" }
+    let peer_names: Set<str> = []
+    for x in m.peers { let _ = peer_names.insert(x.0.clone()) }
+    let deps: Vec<(str, str)> = []
+    for d in m.deps {
+        if ctx.cfg.auto_install_peers && peer_names.contains(d.0) { continue }
+        deps.push(d.clone())
+    }
+    let opt_deps: Vec<(str, str)> = []
+    for d in m.optional_deps {
+        if ctx.cfg.ignored_optional.contains(d.0) { continue }
+        opt_deps.push(d.clone())
+    }
+    // getNonDevWantedDependencies: {...optionalDependencies, ...dependencies}, minus bundled.
+    let bundled: Set<str> = []
+    if m.bundled_all { for d in deps { let _ = bundled.insert(d.0.clone()) } } else { for b in m.bundled { let _ = bundled.insert(b.clone()) } }
+    let opt_names: Set<str> = []
+    for d in opt_deps { let _ = opt_names.insert(d.0.clone()) }
+    let order: Vec<str> = []
+    let specs: Map<str, str> = Map.new()
+    for d in opt_deps {
+        if !specs.contains(d.0) { order.push(d.0.clone()) }
+        specs.insert(d.0.clone(), d.1.clone())
+    }
+    for d in deps {
+        if !specs.contains(d.0) { order.push(d.0.clone()) }
+        specs.insert(d.0.clone(), d.1.clone())
+    }
+    for a in order {
+        if bundled.contains(a) { continue }
+        p.wanted.push(Wanted { alias: a.clone(), spec: specs.lookup(a) ?? "", optional: opt_names.contains(a) })
+    }
+    for d in opt_deps { p.optional_names.push(d.0.clone()) }
+    // peerDependenciesWithoutOwn.
+    let own: Set<str> = []
+    let _ = own.insert(m.name.clone())
+    for d in deps { let _ = own.insert(d.0.clone()) }
+    for d in opt_deps { let _ = own.insert(d.0.clone()) }
+    let meta_opt: Set<str> = []
+    for x in m.peers_meta { if x.1 { let _ = meta_opt.insert(x.0.clone()) } }
+    for x in m.peers {
+        if own.contains(x.0) { continue }
+        p.peers.push((x.0.clone(), x.1.clone(), false))
+    }
+    for x in m.peers_meta {
+        if own.contains(x.0) || !x.1 { continue }
+        let found = false
+        for y in mut p.peers {
+            if y.0 == x.0 {
+                y.2 = true
+                found = true
+            }
+        }
+        if !found { p.peers.push((x.0.clone(), "*", true)) }
+    }
+    for x in m.peers { p.declared.push((x.0.clone(), x.1.clone(), meta_opt.contains(x.0))) }
+    p.leaf = deps.is_empty() && opt_deps.is_empty() && m.peers.is_empty() && m.peers_meta.is_empty()
+    p
+}
+
+/// whichVersionIsPinned + createVersionSpec: the spec pnpm saves for a resolved version.
+priv fn normalized_spec(spec: str, real: str, alias: str, version: str) -> str {
+    let (_, range) = unalias(alias, spec)
+    let v = try gush.semver.parse(version)
+    let pre = match v {
+        .Ok(pv) => !pv.pre.is_empty()
+        .Err(_) => false
+    }
+    let r = range.trim()
+    let saved = if pre { version.clone() } else if r.starts_with("~") { "~$version" } else if selector_kind(r) == 0u8 { version.clone() } else if r == "*" || r.is_empty() { "^$version" } else { "^$version" }
+    if real != alias { "npm:$real@$saved" } else { saved }
+}
+
+priv fn contains_sequence(ids: [str], a: str, b: str) -> bool {
+    let i1 = std.u64.MAX
+    for i in 0..ids.len() { if ids[i] == a && i1 == std.u64.MAX { i1 = i } }
+    if i1 == std.u64.MAX || i1 == ids.len() - 1 { return false }
+    let i2 = std.u64.MAX
+    for i in 0..ids.len() { if ids[i] == b { i2 = i } }
+    i2 != std.u64.MAX && i1 < i2 && i2 != ids.len() - 1
+}
+
+priv fn link_node(mut ctx: Ctx, rel_root: str) -> u64 {
+    let key = "link:$rel_root"
+    if ctx.link_nodes.lookup(key) is .Some(n) { return n }
+    ctx.nodes.push(TNode { pkg: key.clone(), depth: -1, built: true, link: true })
+    let n = ctx.nodes.len() - 1
+    ctx.link_nodes.insert(key, n)
+    n
+}
+
+priv fn project_dir(id: str) -> str { if id == "." { "" } else { id.clone() } }
+
+priv fn rel_path(from: str, to: str) -> str {
+    let r = std.path.relative(if from.is_empty() { "." } else { from.clone() }, if to.is_empty() { "." } else { to.clone() })
+    if r.is_empty() { "." } else { r }
+}
+
+/// Did the children of `pkg` (first resolved at a shallower depth) finish resolving before
+/// a reference at `depth`? (pnpm's `missingPeersOfChildren.resolved`, by level.)
+priv fn mpc_resolved(ctx: Ctx, fi: u64, depth: u64) -> bool {
+    if fi == std.u64.MAX { return false }
+    frame_height(ctx, fi, 0) + ctx.frames[fi].depth < depth
+}
+
+priv fn frame_height(ctx: Ctx, fi: u64, guard: u64) -> u64 {
+    if guard > 64 || !ctx.frames[fi].done { return 1000 }
+    let h: u64 = 0
+    for c in ctx.frames[fi].child_frames {
+        let ch = frame_height(ctx, c.1, guard + 1) + 1
+        if ch > h { h = ch }
+    }
+    h
+}
+
+/// pnpm's resolveDependency for one wanted dependency of frame `fi`.
+priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let f_depth = ctx.frames[fi].depth
+    let f_parent = ctx.frames[fi].parent_pkg.clone()
+    let f_parent_ids = ctx.frames[fi].parent_ids.clone()
+    let importer = ctx.frames[fi].importer
+    let im_id = ctx.projects[importer].id.clone()
+    let w = w0.clone()
+    let addr = Addr { alias: w.alias.clone(), pkg: "", dev: w.dev, optional: w.optional }
+    let preferred = ""
+    if w.spec.starts_with("catalog:") && f_depth == 0 {
+        let v: view str = w.spec[8..]
+        let cat = if v.is_empty() { "default" } else { v.to_owned() }
+        let found = ""
+        for c in ctx.cfg.catalogs { if c.0 == cat && c.1 == w.alias { found = c.2.clone() } }
+        if found.is_empty() { fail ResolveError { message: "${w.alias}: no entry in catalog \"$cat\" for \"${w.spec}\"" } }
+        addr.catalog = cat.clone()
+        addr.catalog_spec = found.clone()
+        for c in ctx.old.catalogs {
+            if c.0 != cat { continue }
+            for e in c.1 { if e.name == w.alias && e.spec == found { preferred = e.version.clone() } }
+        }
+        w.spec = found
+    }
+    // Workspace packages and local links.
+    if w.spec.starts_with("workspace:") || w.spec.starts_with("link:") {
+        let target = if w.spec.starts_with("link:") {
+            let v: view str = w.spec[5..]
+            std.path.normalize(std.path.join(if f_depth == 0 { project_dir(im_id) } else { "" }, v.to_owned()))
+        } else {
+            let v: view str = w.spec[10..]
+            let rest = v.to_owned()
+            if rest.starts_with(".") || rest.starts_with("/") {
+                std.path.normalize(std.path.join(project_dir(im_id), rest))
+            } else {
+                let (wname, _) = if rest.starts_with("@") || (rest.contains("@") && !rest.starts_with("^") && !rest.starts_with("~")) { split_name_range(rest) } else { (w.alias.clone(), rest) }
+                let .Some(pi) = ctx.ws_by_name.lookup(wname) else { fail ResolveError { message: "${w.alias}@${w.spec}: no workspace package named $wname" } }
+                project_dir(ctx.projects[pi].id)
+            }
+        }
+        let clean = if target == "." { "" } else { target }
+        // pnpm 10.20 links workspace: dependencies even when injected
+        // (dependenciesMeta.injected, injectWorkspacePackages): checked against it.
+        let base = if f_depth == 0 { project_dir(im_id) } else { "" }
+        addr.link = true
+        addr.pkg = "link:${rel_path(base, clean)}"
+        addr.node = link_node(mut ctx, if clean.is_empty() { "." } else { clean.clone() })
+        return .Some(addr)
+    }
+    let local: Option<Man> = .None
+    let local_id = ""
+    if w.spec.starts_with("file:") {
+        let v: view str = w.spec[5..]
+        let base = if f_depth == 0 { project_dir(im_id) } else {
+            match ctx.pkgs.get_view(f_parent) {
+                .Some(pp) => pp.dir.clone()
+                .None => ""
+            }
+        }
+        let rel = std.path.normalize(std.path.join(if base.is_empty() { "." } else { base.clone() }, v.to_owned()))
+        let m = local_manifest(ctx.dir, rel)?
+        local_id = "${m.name}@file:$rel"
+        local = .Some(m)
+    } else if !is_registry_spec(w.spec) {
+        fail ResolveError { message: "${w.alias}@${w.spec}: gush can't resolve this kind of dependency for pnpm-lock.yaml yet" }
+    }
+    let (real, range0) = if local is .Some(lm) { (lm.name.clone(), lm.version.clone()) } else { unalias(w.alias, w.spec) }
+    let range = if !preferred.is_empty() { preferred.clone() } else { range0.clone() }
+    // The current lockfile's choice for a project's dependency, when it still fits.
+    let version = ""
+    if f_depth == 0 && ctx.frames[fi].is_importer {
+        for im in ctx.old.importers {
+            if im.id != im_id { continue }
+            for g in [im.deps.clone(), im.dev.clone(), im.optional.clone()] {
+                for d in g {
+                    if d.name != w.alias || d.spec != w0.spec || d.version.starts_with("link:") { continue }
+                    let dp = gush.pnpmlock.ref_id(strip_suffix(d.version), w.alias, "")
+                    if id_name(dp) == real && gush.semver.satisfies_str(range, id_version(dp)) { version = id_version(dp) }
+                }
+            }
+        }
+    }
+    if local.is_some() { version = range0.clone() }
+    if version.is_empty() && selector_kind(range) == 0u8 && ctx.old_pkgs.contains("$real@${range.trim()}") {
+        version = range.trim()
+    }
+    if version.is_empty() {
+        if !ctx.metas.contains(real) { fetch_names(mut ctx, [real.clone()]) }
+        let .Some(meta) = ctx.metas.get_view(real) else {
+            if w.optional { return .None }
+            fail ResolveError { message: ctx.failed.lookup(real) ?? "$real: no metadata" }
+        }
+        let sels = pref_lookup(ctx.prefs, ctx.frames[fi].pref, real)
+        version = pick(meta.to_owned(), range, sels)
+        if version.is_empty() {
+            if w.optional { return .None }
+            fail ResolveError { message: "no version of $real matches \"$range\"" }
+        }
+    }
+    let id = if local_id.is_empty() { "$real@$version" } else { local_id.clone() }
+    let ap = ctx.all_pref.lookup(real) ?? []
+    if !ap.contains(version) {
+        ap.push(version.clone())
+        ctx.all_pref.insert(real.clone(), ap)
+    }
+    if contains_sequence(f_parent_ids, f_parent, id) || id == f_parent { return .None }
+    let is_new = !ctx.pkgs.contains(id)
+    if is_new {
+        let got: Option<Man> = if local is .Some(lm) { Option.Some(lm.clone()) } else { get_man(mut ctx, real, version) }
+        let .Some(m0) = got else {
+            if w.optional { return .None }
+            fail ResolveError { message: "can't read the manifest of $id" }
+        }
+        let m = m0.clone()
+        extend(mut m, ctx.ext)
+        apply_overrides(mut m, ctx.overrides)
+        let p = make_pkg(ctx, m)
+        if !local_id.is_empty() {
+            p.id = local_id.clone()
+            p.path_id = local_id.clone()
+            let (_, d) = split_name_range(local_id)
+            let dv: view str = d[5..]
+            p.dir = dv.to_owned()
+        }
+        for x in p.man.peers { let _ = ctx.all_peer_names.insert(x.0.clone()) }
+        for x in p.man.peers_meta { let _ = ctx.all_peer_names.insert(x.0.clone()) }
+        ctx.pkgs.insert(id.clone(), p)
+        ctx.pkg_order.push(id.clone())
+    }
+    let leaf = ctx.pkgs.get_view(id) is .Some(pv) && pv.leaf
+    let d: i64 = f_depth.to_i64()
+    if leaf {
+        if ctx.leaf_nodes.lookup(id) is .Some(n) {
+            if ctx.nodes[n].depth > d { ctx.nodes[n].depth = d }
+            addr.node = n
+        } else {
+            ctx.nodes.push(TNode { pkg: id.clone(), depth: d, built: true })
+            addr.node = ctx.nodes.len() - 1
+            ctx.leaf_nodes.insert(id.clone(), addr.node)
+        }
+    } else {
+        ctx.nodes.push(TNode { pkg: id.clone(), depth: d, built: false, parent_ids: f_parent_ids.clone() })
+        addr.node = ctx.nodes.len() - 1
+    }
+    if !f_parent_ids.contains(id) {
+        let p = ctx.pkgs.lookup(id) ?? make_pkg(ctx, Man { name: real.clone(), version: version.clone() })
+        if p.has_mpc {
+            if !is_new && (p.mpc_depth >= f_depth || mpc_resolved(ctx, p.mpc_frame, f_depth)) { addr.mpc = p.mpc_frame }
+        } else if is_new {
+            p.has_mpc = true
+            p.mpc_depth = f_depth
+            ctx.pkgs.insert(id.clone(), p)
+        }
+    }
+    addr.pkg = id.clone()
+    addr.is_new = is_new
+    if f_depth == 0 { addr.normalized = normalized_spec(w.spec, real, w.alias, version) }
+    .Some(addr)
+}
+
+priv fn process_frame(mut ctx: Ctx, fi: u64) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let wanted = ctx.frames[fi].wanted.clone()
+    let addrs: Vec<Addr> = []
+    for w in wanted {
+        if resolve_one(mut ctx, fi, w)? is .Some(a) { addrs.push(a) }
+    }
+    let weight: u64 = if ctx.frames[fi].is_importer { 1000 } else { 1 }
+    let adds: Vec<(str, str)> = []
+    for a in addrs {
+        if a.link { continue }
+        if ctx.pkgs.get_view(a.pkg) is .Some(p) { adds.push((p.name.clone(), p.version.clone())) }
+    }
+    let new_pref = pref_child(mut ctx.prefs, ctx.frames[fi].pref, adds, weight)
+    let al = AliasLayer { parent: ctx.frames[fi].aliases }
+    for k in 0..addrs.len() { al.names.insert(addrs[k].alias.clone(), AliasVal { addr: true, frame: fi, index: k }) }
+    ctx.aliases.push(al)
+    let new_aliases = ctx.aliases.len() - 1
+    // The parent package's node gets its children; its children's frames are queued.
+    let parent_pkg = ctx.frames[fi].parent_pkg.clone()
+    if !ctx.frames[fi].is_importer && !parent_pkg.is_empty() && ctx.frames[fi].parent_node != std.u64.MAX {
+        let pn = ctx.frames[fi].parent_node
+        let kids: Vec<(str, u64)> = []
+        for a in addrs { kids.push((a.alias.clone(), a.node)) }
+        ctx.nodes[pn].children = kids
+        ctx.nodes[pn].built = true
+        if ctx.pkgs.lookup(parent_pkg) is .Some(pp) {
+            let p2 = pp
+            p2.children = []
+            for a in addrs { p2.children.push((a.alias.clone(), a.pkg.clone())) }
+            p2.has_children = true
+            ctx.pkgs.insert(parent_pkg.clone(), p2)
+        }
+    }
+    let child_frames: Vec<(u64, u64)> = []
+    for k in 0..addrs.len() {
+        let a = addrs[k].clone()
+        if !a.is_new || a.link { continue }
+        let p = ctx.pkgs.lookup(a.pkg) ?? make_pkg(ctx, Man { name: "", version: "" })
+        let ids = ctx.frames[fi].parent_ids.clone()
+        ids.push(a.pkg.clone())
+        ctx.frames.push(Frame {
+            importer: ctx.frames[fi].importer,
+            parent_pkg: a.pkg.clone(),
+            parent_ids: ids,
+            depth: ctx.frames[fi].depth + 1,
+            pref: new_pref,
+            aliases: new_aliases,
+            wanted: p.wanted.clone(),
+            parent_node: a.node,
+        })
+        let cf = ctx.frames.len() - 1
+        child_frames.push((k, cf))
+        if p.has_mpc && p.mpc_frame == std.u64.MAX {
+            p.mpc_frame = cf
+            ctx.pkgs.insert(a.pkg.clone(), p)
+        }
+    }
+    ctx.frames[fi].addrs = addrs
+    ctx.frames[fi].child_frames = child_frames
+    ctx.frames[fi].new_aliases = new_aliases
+    ctx.frames[fi].done = true
+}
+
+/// Names whose metadata a frame's dependencies will need.
+priv fn wanted_names(ctx: Ctx, fi: u64, mut out: Vec<str>) {
+    for w in ctx.frames[fi].wanted {
+        if !is_registry_spec(w.spec) { continue }
+        let (real, range) = unalias(w.alias, w.spec)
+        if selector_kind(range) == 0u8 && ctx.old_pkgs.contains("$real@${range.trim()}") { continue }
+        if ctx.frames[fi].is_importer && !ctx.old.importers.is_empty() {
+            let locked = false
+            for im in ctx.old.importers {
+                if im.id != ctx.projects[ctx.frames[fi].importer].id { continue }
+                for g in [im.deps.clone(), im.dev.clone(), im.optional.clone()] {
+                    for d in g { if d.name == w.alias && d.spec == w.spec { locked = true } }
+                }
+            }
+            if locked { continue }
+        }
+        out.push(real)
+    }
+}
+
+/// Resolves frames breadth first (every frame of one depth, then the next).
+priv fn run_frames(mut ctx: Ctx, start: Vec<u64>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let level = start.clone()
+    while !level.is_empty() {
+        let names: Vec<str> = []
+        for fi in level { wanted_names(ctx, fi, mut names) }
+        fetch_names(mut ctx, names)
+        let next: Vec<u64> = []
+        for fi in level {
+            process_frame(mut ctx, fi)?
+            for c in ctx.frames[fi].child_frames { next.push(c.1) }
+        }
+        level = next
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Missing peers (pnpm's resolvingPeers / missingPeersOfChildren)
+
+priv fn peers_set_resolved(mut r: Peers, name: str, frame: u64, index: u64) {
+    for x in mut r.resolved {
+        if x.0 == name {
+            x.1 = frame
+            x.2 = index
+            return
+        }
+    }
+    r.resolved.push((name.clone(), frame, index))
+}
+
+/// filterMissingPeers: peers found in scope leave the missing list (resolved when the scope
+/// holds a package address).
+priv fn filter_missing(ctx: Ctx, r: Peers, layer: u64) -> Peers {
+    let out = Peers { resolved: r.resolved.clone() }
+    for m in r.missing {
+        if alias_lookup(ctx.aliases, layer, m.0) is .Some(v) {
+            if v.addr { peers_set_resolved(mut out, m.0, v.frame, v.index) }
+        } else {
+            out.missing.push(m.clone())
+        }
+    }
+    out
+}
+
+/// mergePkgsDeps: one entry per peer, ranges intersected, optional only if all are.
+priv fn merge_missing(lists: [Vec<(str, str, bool)>]) -> Vec<(str, str, bool)> {
+    let names: Vec<str> = []
+    let ranges: Map<str, Vec<str>> = Map.new()
+    let opts: Map<str, bool> = Map.new()
+    for l in lists {
+        for m in l {
+            if !ranges.contains(m.0) {
+                names.push(m.0.clone())
+                ranges.insert(m.0.clone(), [])
+                opts.insert(m.0.clone(), m.2)
+            } else {
+                opts.insert(m.0.clone(), (opts.lookup(m.0) ?? true) && m.2)
+            }
+            let rs = ranges.lookup(m.0) ?? []
+            rs.push(m.1.clone())
+            ranges.insert(m.0.clone(), rs)
+        }
+    }
+    let out: Vec<(str, str, bool)> = []
+    for n in names {
+        let rs = ranges.lookup(n) ?? []
+        let uniq: Vec<str> = []
+        for r in rs { if !uniq.contains(r) { uniq.push(r.clone()) } }
+        let merged = intersect_ranges(uniq)
+        if merged.is_empty() { continue }
+        out.push((n.clone(), merged, opts.lookup(n) ?? false))
+    }
+    out
+}
+
+/// The raw missing/resolved peers of a frame's dependencies.
+priv fn frame_peers(ctx: Ctx, fi: u64, mut memo: Map<u64, Peers>, mut busy: Set<u64>) -> Peers {
+    if memo.lookup(fi) is .Some(p) { return p }
+    if !busy.insert(fi) || !ctx.frames[fi].done { return Peers {} }
+    let f = ctx.frames[fi].clone()
+    let acc = Peers {}
+    let lists: Vec<Vec<(str, str, bool)>> = []
+    // Own peers of each dependency, unless a sibling provides them.
+    let own_lists: Vec<Vec<(str, str, bool)>> = []
+    let own_resolved: Vec<(str, u64, u64)> = []
+    for k in 0..f.addrs.len() {
+        let a = f.addrs[k].clone()
+        let l: Vec<(str, str, bool)> = []
+        if !a.link {
+            if ctx.pkgs.get_view(a.pkg) is .Some(p) {
+                for d in p.declared {
+                    let sib = std.u64.MAX
+                    for j in 0..f.addrs.len() { if f.addrs[j].alias == d.0 { sib = j } }
+                    if sib == std.u64.MAX { l.push(d.clone()) } else { own_resolved.push((d.0.clone(), fi, sib)) }
+                }
+            }
+        }
+        own_lists.push(l)
+    }
+    let child_results: Vec<Peers> = []
+    for c in f.child_frames {
+        let r = frame_peers(ctx, c.1, mut memo, mut busy)
+        child_results.push(filter_missing(ctx, r, f.new_aliases))
+    }
+    let later: Vec<Peers> = []
+    let scope = if f.is_importer { f.new_aliases } else { f.aliases }
+    for a in f.addrs {
+        if a.is_new || a.link || a.mpc == std.u64.MAX { continue }
+        let r = frame_peers(ctx, a.mpc, mut memo, mut busy)
+        let raw = Peers { missing: r.missing.clone() }
+        later.push(filter_missing(ctx, raw, scope))
+    }
+    for r in child_results { for x in r.resolved { peers_set_resolved(mut acc, x.0, x.1, x.2) } }
+    for r in later { for x in r.resolved { peers_set_resolved(mut acc, x.0, x.1, x.2) } }
+    for x in own_resolved { peers_set_resolved(mut acc, x.0, x.1, x.2) }
+    for l in own_lists { lists.push(l.clone()) }
+    for r in child_results { lists.push(r.missing.clone()) }
+    for r in later { lists.push(r.missing.clone()) }
+    acc.missing = merge_missing(lists)
+    let _ = busy.remove(fi)
+    memo.insert(fi, acc.clone())
+    acc
+}
+
+/// hoistPeers: what to install for peers nothing provides.
+priv fn hoist_peers(ctx: Ctx, missing: [(str, str, bool)], root_addrs: [(u64, u64)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in missing {
+        let spec = ""
+        if ctx.cfg.resolve_peers_from_root {
+            for ra in root_addrs {
+                let a = ctx.frames[ra.0].addrs[ra.1].clone()
+                if a.alias == m.0 && !a.normalized.is_empty() && spec.is_empty() { spec = a.normalized.clone() }
+            }
+            if spec.is_empty() {
+                let cands: Vec<Addr> = []
+                for ra in root_addrs {
+                    let a = ctx.frames[ra.0].addrs[ra.1].clone()
+                    if !a.link && id_name(a.pkg) == m.0 { cands.push(a) }
+                }
+                cands.sort_by { x, y => x.alias.cmp(y.alias) }
+                if !cands.is_empty() && !cands[0].normalized.is_empty() { spec = cands[0].normalized.clone() }
+            }
+        }
+        if spec.is_empty() {
+            if ctx.all_pref.lookup(m.0) is .Some(vs) {
+                let best = ""
+                let best_v: Option<gush.semver.Version> = .None
+                for v in vs {
+                    let pv = try gush.semver.parse(v)
+                    if pv is .Ok(x) {
+                        let higher = match best_v {
+                            .Some(b) => gush.semver.compare(x, b) == Ordering.Greater
+                            .None => true
+                        }
+                        if higher {
+                            best = v.clone()
+                            best_v = .Some(x)
+                        }
+                    }
+                }
+                spec = best
+            } else if ctx.cfg.auto_install_peers {
+                spec = m.1.clone()
+            }
+        }
+        if !spec.is_empty() { out.push((m.0.clone(), spec)) }
+    }
+    out
+}
+
+/// getHoistableOptionalPeers: optional peers a version already in the graph satisfies.
+priv fn hoistable_optional(ctx: Ctx, missing: [(str, Vec<str>)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in missing {
+        let .Some(vs) = ctx.all_pref.lookup(m.0) else { continue }
+        let best = ""
+        let best_v: Option<gush.semver.Version> = .None
+        for v in vs {
+            let ok = true
+            for r in m.1 { if !gush.semver.satisfies_str(r, v) { ok = false } }
+            if !ok { continue }
+            let pv = try gush.semver.parse(v)
+            if pv is .Ok(x) {
+                let higher = match best_v {
+                    .Some(b) => gush.semver.compare(x, b) == Ordering.Greater
+                    .None => true
+                }
+                if higher {
+                    best = v.clone()
+                    best_v = .Some(x)
+                }
+            }
+        }
+        if !best.is_empty() { out.push((m.0.clone(), best)) }
+    }
+    out
+}
+
+/// Per project: its resolved direct dependencies (frame, address) and aliases in scope.
+priv struct ImporterState {
+    pub root_frame: u64
+    pub addrs: Vec<(u64, u64)> = []
+    pub scope: Map<str, bool> = Map.new()
+    pub missing: Vec<(str, str, bool)> = []
+    pub resolved: Vec<(str, u64, u64)> = []
+}
+
+priv fn scope_layer(mut ctx: Ctx, scope: Map<str, bool>) -> u64 {
+    let l = AliasLayer { parent: std.u64.MAX }
+    for k in scope.keys_view() { l.names.insert(k.clone(), AliasVal {}) }
+    ctx.aliases.push(l)
+    ctx.aliases.len() - 1
+}
+
+/// resolveRootDependencies: projects' dependencies, then missing peers installed at the
+/// project level until none are left.
+priv fn resolve_importers(mut ctx: Ctx) -> Vec<ImporterState> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let states: Vec<ImporterState> = []
+    let starts: Vec<u64> = []
+    for i in 0..ctx.projects.len() {
+        let p = ctx.projects[i].clone()
+        let wanted: Vec<Wanted> = []
+        let order: Vec<str> = []
+        let specs: Map<str, str> = Map.new()
+        let groups: Vec<(str, Vec<(str, str)>)> = []
+        if ctx.cfg.auto_install_peers { groups.push(("peer", p.peers.clone())) }
+        groups.push(("dev", p.dev.clone()))
+        groups.push(("prod", p.deps.clone()))
+        groups.push(("optional", p.optional.clone()))
+        for g in groups {
+            for d in g.1 {
+                if !specs.contains(d.0) { order.push(d.0.clone()) }
+                specs.insert(d.0.clone(), d.1.clone())
+            }
+        }
+        let opt_names: Set<str> = []
+        for d in p.optional { let _ = opt_names.insert(d.0.clone()) }
+        let prod_names: Set<str> = []
+        for d in p.deps { let _ = prod_names.insert(d.0.clone()) }
+        let dev_names: Set<str> = []
+        for d in p.dev { let _ = dev_names.insert(d.0.clone()) }
+        let inj: Set<str> = []
+        for m in p.meta { for kv in m.1 { if kv.0 == "injected" && kv.1 == "true" { let _ = inj.insert(m.0.clone()) } } }
+        for a in order {
+            let optional = opt_names.contains(a)
+            let dev = !optional && !prod_names.contains(a) && dev_names.contains(a)
+            wanted.push(Wanted { alias: a.clone(), spec: specs.lookup(a) ?? "", optional, dev, injected: inj.contains(a) })
+        }
+        let scope: Map<str, bool> = Map.new()
+        for w in wanted { scope.insert(w.alias.clone(), true) }
+        let layer = scope_layer(mut ctx, scope)
+        ctx.frames.push(Frame { importer: i, parent_pkg: p.id.clone(), parent_ids: [p.id.clone()], depth: 0, pref: 0, aliases: layer, wanted, is_importer: true, parent_node: std.u64.MAX })
+        let fi = ctx.frames.len() - 1
+        starts.push(fi)
+        states.push(ImporterState { root_frame: fi, scope })
+    }
+    run_frames(mut ctx, starts)?
+    let memo: Map<u64, Peers> = Map.new()
+    let busy: Set<u64> = []
+    for i in 0..states.len() {
+        let fi = states[i].root_frame
+        for k in 0..ctx.frames[fi].addrs.len() { states[i].addrs.push((fi, k)) }
+        let r = frame_peers(ctx, fi, mut memo, mut busy)
+        states[i].missing = r.missing.clone()
+        states[i].resolved = r.resolved.clone()
+    }
+    loop {
+        let new_optional = false
+        for i in 0..states.len() {
+            let all_opt: Vec<(str, Vec<str>)> = []
+            loop {
+                for a in states[i].addrs.clone() { states[i].scope.insert(ctx.frames[a.0].addrs[a.1].alias.clone(), true) }
+                let req: Vec<(str, str, bool)> = []
+                for m in states[i].missing.clone() {
+                    if m.2 {
+                        let found = false
+                        for x in mut all_opt {
+                            if x.0 == m.0 {
+                                found = true
+                                if !x.1.contains(m.1) { x.1.push(m.1.clone()) }
+                            }
+                        }
+                        if !found { all_opt.push((m.0.clone(), [m.1.clone()])) }
+                    } else {
+                        req.push(m.clone())
+                        states[i].scope.insert(m.0.clone(), true)
+                    }
+                }
+                if ctx.cfg.auto_install_peers {
+                    for r in states[i].resolved.clone() {
+                        if !states[i].scope.contains(r.0) { states[i].addrs.push((r.1, r.2)) }
+                    }
+                }
+                if req.is_empty() { break }
+                let root_addrs = if !states.is_empty() { states[0].addrs.clone() } else { [] }
+                let deps = hoist_peers(ctx, req, root_addrs)
+                if deps.is_empty() { break }
+                let wanted: Vec<Wanted> = []
+                for d in deps { wanted.push(Wanted { alias: d.0.clone(), spec: d.1.clone() }) }
+                let fi = add_importer_frame(mut ctx, i, states[i].scope.clone(), wanted)
+                run_frames(mut ctx, [fi])?
+                for k in 0..ctx.frames[fi].addrs.len() { states[i].addrs.push((fi, k)) }
+                let memo2: Map<u64, Peers> = Map.new()
+                let busy2: Set<u64> = []
+                let r = frame_peers(ctx, fi, mut memo2, mut busy2)
+                let sl = scope_layer(mut ctx, states[i].scope.clone())
+                let fr = filter_missing(ctx, r, sl)
+                states[i].missing = fr.missing.clone()
+                states[i].resolved = fr.resolved.clone()
+            }
+            if !all_opt.is_empty() {
+                let opts = hoistable_optional(ctx, all_opt)
+                if !opts.is_empty() {
+                    new_optional = true
+                    let wanted: Vec<Wanted> = []
+                    for d in opts { wanted.push(Wanted { alias: d.0.clone(), spec: d.1.clone(), optional: true }) }
+                    let fi = add_importer_frame(mut ctx, i, states[i].scope.clone(), wanted)
+                    run_frames(mut ctx, [fi])?
+                    for k in 0..ctx.frames[fi].addrs.len() { states[i].addrs.push((fi, k)) }
+                    let memo3: Map<u64, Peers> = Map.new()
+                    let busy3: Set<u64> = []
+                    let r = frame_peers(ctx, fi, mut memo3, mut busy3)
+                    let sl = scope_layer(mut ctx, states[i].scope.clone())
+                    let fr = filter_missing(ctx, r, sl)
+                    states[i].missing = fr.missing.clone()
+                    states[i].resolved = fr.resolved.clone()
+                }
+            }
+        }
+        if !new_optional { break }
+    }
+    states
+}
+
+priv fn add_importer_frame(mut ctx: Ctx, i: u64, scope: Map<str, bool>, wanted: Vec<Wanted>) -> u64 {
+    let layer = scope_layer(mut ctx, scope)
+    let id = ctx.projects[i].id.clone()
+    ctx.frames.push(Frame { importer: i, parent_pkg: id.clone(), parent_ids: [id], depth: 0, pref: 0, aliases: layer, wanted: wanted.clone(), parent_node: std.u64.MAX })
+    ctx.frames.len() - 1
+}
+
+// ---------------------------------------------------------------------------------------
+// Peers (pnpm's resolvePeers)
+
+/// A package in scope for peers (pnpm's ParentRef).
+priv struct PRef {
+    pub alias: str = ""
+    pub depth: i64 = 0
+    pub node: u64
+    pub version: str = ""
+    pub occurrence: u64 = 0
+    pub parents: Vec<u64> = []
+}
+
+/// parentDepPaths entry: a package (path id, depth, occurrence) or a linked version.
+priv struct PDep {
+    pub pkg_id: str = ""
+    pub version: str = ""
+    pub depth: i64 = 0
+    pub occurrence: u64 = 0
+    pub has_pkg: bool = false
+}
+
+priv struct CacheEntry {
+    pub missing: Vec<(str, str, bool)> = []
+    pub resolved: Vec<(str, u64)> = []
+    pub dep_path: str = ""
+}
+
+/// A node of the final graph (one dep path).
+priv struct GNode {
+    pub dep_path: str
+    pub pkg: str
+    pub depth: i64
+    pub children_nodes: Vec<(str, u64)> = []
+    pub children: Vec<(str, str)> = []
+    pub transitive: Vec<str> = []
+    pub resolved_peer_names: Vec<str> = []
+}
+
+/// What adding a dep path to the graph needs (pnpm's addDepPathToGraph closure).
+priv struct AddInfo {
+    pub node: u64
+    pub pkg: str
+    pub all_resolved: Vec<(str, u64)> = []
+    pub missing_children: Vec<str> = []
+    pub own_resolved: Vec<(str, u64)> = []
+    pub children: Vec<(str, u64)> = []
+    pub cache_key: str = ""
+    pub cache_index: u64 = 18446744073709551615
+    pub parent_node_ids: Vec<u64> = []
+    pub chain: Vec<str> = []
+}
+
+/// A dep path waiting for its peers' dep paths (or a cache hit waiting for its entry).
+priv struct Deferred {
+    pub hit: bool = false
+    pub info: AddInfo
+    pub alias: str = ""
+    pub peer_ids: Vec<str> = []
+    pub pending: Vec<(str, u64)> = []
+    /// Pending peers taken as name@version (cycles).
+    pub fixed: Vec<str> = []
+    pub invoked: bool = false
+}
+
+priv struct PCtx {
+    pub paths: Map<u64, str> = Map.new()
+    pub promise: Map<u64, str> = Map.new()
+    pub graph: Map<str, GNode> = Map.new()
+    pub graph_order: Vec<str> = []
+    pub by_pkg: Map<str, Vec<str>> = Map.new()
+    pub by_pkg_order: Vec<str> = []
+    pub cache: Map<str, Vec<CacheEntry>> = Map.new()
+    pub pure: Set<str> = empty_set()
+    pub parent_pkgs_of: Map<u64, Map<str, PDep>> = Map.new()
+    pub deferred: Vec<Deferred> = []
+}
+
+priv struct NodeResult {
+    pub resolved: Vec<(str, u64)> = []
+    pub missing: Vec<(str, str, bool)> = []
+    pub has_calc: bool = false
+    pub calc: Deferred = Deferred { info: AddInfo { node: 0, pkg: "" } }
+}
+
+priv fn kv_set(mut v: Vec<(str, u64)>, k: str, x: u64) {
+    for e in mut v {
+        if e.0 == k {
+            e.1 = x
+            return
+        }
+    }
+    v.push((k.clone(), x))
+}
+
+priv fn kv_get(v: [(str, u64)], k: str) -> Option<u64> {
+    for e in v { if e.0 == k { return .Some(e.1) } }
+    .None
+}
+
+priv fn miss_set(mut v: Vec<(str, str, bool)>, m: (str, str, bool)) {
+    for e in mut v {
+        if e.0 == m.0 {
+            e.1 = m.1.clone()
+            e.2 = m.2
+            return
+        }
+    }
+    v.push(m.clone())
+}
+
+priv fn node_path_id(ctx: Ctx, n: u64) -> str {
+    if ctx.nodes[n].link { return "" }
+    match ctx.pkgs.get_view(ctx.nodes[n].pkg) {
+        .Some(p) => p.path_id.clone()
+        .None => ""
+    }
+}
+
+priv fn node_name(ctx: Ctx, n: u64) -> str {
+    if ctx.nodes[n].link { return "" }
+    match ctx.pkgs.get_view(ctx.nodes[n].pkg) {
+        .Some(p) => p.name.clone()
+        .None => ""
+    }
+}
+
+priv fn node_version(ctx: Ctx, n: u64) -> str {
+    if ctx.nodes[n].link {
+        let v: view str = ctx.nodes[n].pkg[5..]
+        let dir = v.to_owned()
+        for p in ctx.projects { if project_dir(p.id) == dir || (dir == "." && p.id == ".") { return p.version.clone() } }
+        return ""
+    }
+    match ctx.pkgs.get_view(ctx.nodes[n].pkg) {
+        .Some(p) => p.version.clone()
+        .None => ""
+    }
+}
+
+/// buildTree: the children of a node reached again (from the package's first resolution).
+priv fn build_children(mut ctx: Ctx, n: u64) {
+    if ctx.nodes[n].built { return }
+    ctx.nodes[n].built = true
+    if ctx.nodes[n].link { return }
+    let pkg_id = ctx.nodes[n].pkg.clone()
+    let parent_ids = ctx.nodes[n].parent_ids.clone()
+    let kids = match ctx.pkgs.get_view(pkg_id) {
+        .Some(p) => p.children.clone()
+        .None => []
+    }
+    let out: Vec<(str, u64)> = []
+    for c in kids {
+        if c.1.starts_with("link:") {
+            out.push((c.0.clone(), link_node(mut ctx, link_root_of(ctx, pkg_id, c.1))))
+            continue
+        }
+        if contains_sequence(parent_ids, pkg_id, c.1) || pkg_id == c.1 { continue }
+        let leaf = ctx.pkgs.get_view(c.1) is .Some(cp) && cp.leaf
+        if leaf {
+            let ln = ctx.leaf_nodes.lookup(c.1) ?? std.u64.MAX
+            if ln != std.u64.MAX {
+                out.push((c.0.clone(), ln))
+                continue
+            }
+        }
+        let ids = parent_ids.clone()
+        ids.push(c.1.clone())
+        ctx.nodes.push(TNode { pkg: c.1.clone(), depth: ctx.nodes[n].depth + 1, parent_ids: ids })
+        out.push((c.0.clone(), ctx.nodes.len() - 1))
+    }
+    ctx.nodes[n].children = out
+}
+
+priv fn link_root_of(ctx: Ctx, _pkg: str, l: str) -> str {
+    let v: view str = l[5..]
+    v.to_owned()
+}
+
+/// updateParentRefs.
+priv fn update_ref(mut refs: std.OrderedMap<str, PRef>, name: str, r: PRef) {
+    if refs.get_view(name) is .Some(ex) {
+        let existing_has_alias = !ex.alias.is_empty() && ex.alias != name
+        if !existing_has_alias { return }
+        let new_has_alias = !r.alias.is_empty() && r.alias != name
+        if new_has_alias {
+            let a = try gush.semver.parse(ex.version)
+            let b = try gush.semver.parse(r.version)
+            if a is .Ok(av) {
+                if b is .Ok(bv) {
+                    if gush.semver.compare(av, bv) != Ordering.Less { return }
+                }
+            }
+        }
+    }
+    refs.insert(name.clone(), r.clone())
+}
+
+priv fn to_pkg_by_name(ctx: Ctx, nodes: [(str, u64)], parents: [u64]) -> std.OrderedMap<str, PRef> {
+    let refs: std.OrderedMap<str, PRef> = std.OrderedMap.new()
+    for x in nodes {
+        let r = PRef { alias: x.0.clone(), depth: ctx.nodes[x.1].depth, node: x.1, version: node_version(ctx, x.1), parents: parents.to_vec() }
+        update_ref(mut refs, x.0, r.clone())
+        let name = node_name(ctx, x.1)
+        if !name.is_empty() && x.0 != name { update_ref(mut refs, name, r) }
+    }
+    refs
+}
+
+priv fn parent_pkgs_match(ctx: Ctx, cur: PRef, new: PRef) -> bool {
+    if cur.version != new.version || cur.alias != new.alias { return false }
+    if ctx.nodes[cur.node].link || ctx.nodes[new.node].link { return true }
+    node_name(ctx, cur.node) == node_name(ctx, new.node)
+}
+
+priv fn parent_packages_match(ctx: Ctx, pc: PCtx, cached: u64, checked: u64) -> bool {
+    let .Some(a) = pc.parent_pkgs_of.get_view(cached) else { return false }
+    let .Some(b) = pc.parent_pkgs_of.get_view(checked) else { return false }
+    if a.len() != b.len() { return false }
+    let max_depth: i64 = 0
+    b.for_each { _k, v => if v.has_pkg && v.depth > max_depth { max_depth = v.depth } }
+    let single = true
+    a.for_each { _k, v => if v.occurrence != 0 { single = false } }
+    b.for_each { _k, v => if v.occurrence != 0 { single = false } }
+    let ok = true
+    a.for_each { k, v =>
+        if ok {
+            match b.lookup(k) {
+                .None => ok = false
+                .Some(c) => {
+                    if !v.version.is_empty() && !c.version.is_empty() {
+                        if v.version != c.version { ok = false }
+                    } else {
+                        let same = v.has_pkg && c.has_pkg && v.pkg_id == c.pkg_id
+                        if !(same && (single || c.depth == max_depth || pc.pure.contains(v.pkg_id))) { ok = false }
+                    }
+                }
+            }
+        }
+    }
+    ok
+}
+
+priv fn find_hit(ctx: Ctx, pc: PCtx, parent_pkgs: std.OrderedMap<str, PRef>, path_id: str) -> Option<u64> {
+    let .Some(entries) = pc.cache.get_view(path_id) else { return .None }
+    for ei in 0..entries.len() {
+        let e = entries[ei].clone()
+        let good = true
+        for r in e.resolved {
+            if !good { break }
+            let .Some(pref) = parent_pkgs.get_view(r.0) else {
+                good = false
+                continue
+            }
+            let pnode = pref.node
+            if pnode == r.1 { continue }
+            if pc.paths.lookup(r.1) is .Some(cp) {
+                if (pc.paths.lookup(pnode) ?? "") == cp { continue }
+            }
+            let pid = node_path_id(ctx, pnode)
+            let cid = node_path_id(ctx, r.1)
+            if pid != cid {
+                good = false
+                continue
+            }
+            if !pc.pure.contains(pid) && !parent_packages_match(ctx, pc, r.1, pnode) { good = false }
+        }
+        if !good { continue }
+        for m in e.missing { if parent_pkgs.get_view(m.0) is .Some(_) { good = false } }
+        if good { return .Some(ei) }
+    }
+    .None
+}
+
+/// createPeerDepGraphHash.
+priv fn peer_hash(ctx: Ctx, ids: Vec<str>) -> str {
+    let list: Vec<str> = []
+    for i in ids {
+        let x = if ctx.cfg.dedupe_peers { strip_suffix(i) } else { i.clone() }
+        list.push(if x.starts_with("/") { let v: view str = x[1..]; v.to_owned() } else { x })
+    }
+    list.sort()
+    let joined = std.text.join(list, ")(")
+    if joined.len() > ctx.cfg.peers_suffix_max {
+        let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(joined))[..])
+        let short: view str = h[..32]
+        return "(${short.to_owned()})"
+    }
+    "($joined)"
+}
+
+priv fn filenamify(s: str) -> str {
+    let out = s.clone()
+    for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(ch, "+") }
+    out
+}
+
+priv fn add_dep_path(mut ctx: Ctx, mut pc: PCtx, info: AddInfo, dep_path: str) {
+    if !info.cache_key.is_empty() && info.cache_index != std.u64.MAX {
+        if pc.cache.lookup(info.cache_key) is .Some(list) {
+            let l2 = list
+            if l2[info.cache_index].dep_path.is_empty() { l2[info.cache_index].dep_path = dep_path.clone() }
+            pc.cache.insert(info.cache_key.clone(), l2)
+        }
+    }
+    pc.paths.insert(info.node, dep_path.clone())
+    if !pc.promise.contains(info.node) { pc.promise.insert(info.node, dep_path.clone()) }
+    let path_id = node_path_id(ctx, info.node)
+    let set = pc.by_pkg.lookup(path_id) ?? []
+    if set.is_empty() { pc.by_pkg_order.push(path_id.clone()) }
+    if !set.contains(dep_path) { set.push(dep_path.clone()) }
+    pc.by_pkg.insert(path_id.clone(), set)
+    let depth = ctx.nodes[info.node].depth
+    let exists = pc.graph.get_view(dep_path) is .Some(g) && g.depth <= depth
+    if exists { return }
+    let pkg = ctx.pkgs.lookup(info.pkg) ?? make_pkg(ctx, Man { name: "", version: "" })
+    let own_peers: Set<str> = []
+    for p in pkg.peers { let _ = own_peers.insert(p.0.clone()) }
+    let trans: Vec<str> = []
+    for r in info.all_resolved { if !own_peers.contains(r.0) && !trans.contains(r.0) { trans.push(r.0.clone()) } }
+    for m in info.missing_children { if !own_peers.contains(m) && !trans.contains(m) { trans.push(m.clone()) } }
+    let kids: Vec<(str, u64)> = []
+    // getPreviouslyResolvedChildren (a package inside its own dependency cycle).
+    if info.chain.contains(pkg.path_id) {
+        let i = info.parent_node_ids.len()
+        while i > 0 {
+            i -= 1
+            let pn = info.parent_node_ids[i]
+            if node_path_id(ctx, pn) == pkg.path_id {
+                build_children(mut ctx, pn)
+                for c in ctx.nodes[pn].children.clone() { kv_set(mut kids, c.0, c.1) }
+            }
+        }
+    }
+    for c in info.children { kv_set(mut kids, c.0, c.1) }
+    for r in info.own_resolved { kv_set(mut kids, r.0, r.1) }
+    let names: Vec<str> = []
+    for r in info.all_resolved { names.push(r.0.clone()) }
+    if !pc.graph.contains(dep_path) { pc.graph_order.push(dep_path.clone()) }
+    pc.graph.insert(dep_path.clone(), GNode { dep_path: dep_path.clone(), pkg: info.pkg.clone(), depth, children_nodes: kids, transitive: trans, resolved_peer_names: names })
+}
+
+/// Runs every deferred dep path whose peers are known (pnpm's microtasks).
+priv fn drain(mut ctx: Ctx, mut pc: PCtx) {
+    loop {
+        let progress = false
+        let i: u64 = 0
+        while i < pc.deferred.len() {
+            let d = pc.deferred[i].clone()
+            if !d.invoked {
+                i += 1
+                continue
+            }
+            if d.hit {
+                let dp = match pc.cache.get_view(d.info.cache_key) {
+                    .Some(l) => l[d.info.cache_index].dep_path.clone()
+                    .None => ""
+                }
+                if dp.is_empty() {
+                    i += 1
+                    continue
+                }
+                pc.paths.insert(d.info.node, dp.clone())
+                let depth = ctx.nodes[d.info.node].depth
+                if pc.graph.lookup(dp) is .Some(g) {
+                    let g2 = g
+                    if g2.depth > depth { g2.depth = depth }
+                    pc.graph.insert(dp.clone(), g2)
+                }
+                if !pc.promise.contains(d.info.node) { pc.promise.insert(d.info.node, dp) }
+                let _ = try pc.deferred.remove(i)
+                progress = true
+                continue
+            }
+            let ready = true
+            let ids = d.peer_ids.clone()
+            for p in d.pending {
+                if d.fixed.contains(p.0) { continue }
+                match pc.promise.lookup(p.1) {
+                    .Some(v) => ids.push(v)
+                    .None => ready = false
+                }
+            }
+            if !ready {
+                i += 1
+                continue
+            }
+            let pkg_path = node_path_id(ctx, d.info.node)
+            for p in d.pending {
+                if d.fixed.contains(p.0) {
+                    ids.push("${node_name(ctx, p.1)}@${node_version(ctx, p.1)}")
+                }
+            }
+            let _ = try pc.deferred.remove(i)
+            add_dep_path(mut ctx, mut pc, d.info, "$pkg_path${peer_hash(ctx, ids)}")
+            progress = true
+        }
+        if !progress { break }
+    }
+}
+
+/// Tarjan's strongly connected components: aliases in a cycle (with more than one member,
+/// or a self edge).
+priv fn cyclic_aliases(graph: [(str, Vec<str>)], alias: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for g in graph { if !names.contains(g.0) { names.push(g.0.clone()) } }
+    for g in graph { for e in g.1 { if !names.contains(e) { names.push(e.clone()) } } }
+    let idx: Map<str, u64> = Map.new()
+    for i in 0..names.len() { idx.insert(names[i].clone(), i) }
+    let adj: Vec<Vec<u64>> = []
+    for _ in 0..names.len() { adj.push([]) }
+    for g in graph {
+        let a = idx.lookup(g.0) ?? 0
+        for e in g.1 { adj[a].push(idx.lookup(e) ?? 0) }
+    }
+    // Reachability both ways from `alias` (small graphs: one children group).
+    let .Some(start) = idx.lookup(alias) else { return [] }
+    let fwd = reach(adj, start)
+    let out: Vec<str> = []
+    for j in 0..names.len() {
+        if !fwd.contains(j) { continue }
+        let back = reach(adj, j)
+        if back.contains(start) && (j != start || adj[start].contains(start) || fwd_len_gt1(adj, start)) { out.push(names[j].clone()) }
+    }
+    if out.len() == 1 && !adj[start].contains(start) { return [] }
+    out
+}
+
+priv fn fwd_len_gt1(adj: [Vec<u64>], start: u64) -> bool {
+    for n in adj[start] {
+        if n != start && reach(adj, n).contains(start) { return true }
+    }
+    false
+}
+
+priv fn reach(adj: [Vec<u64>], start: u64) -> Set<u64> {
+    let seen: Set<u64> = []
+    let stack: Vec<u64> = []
+    for n in adj[start] { stack.push(n) }
+    while !stack.is_empty() {
+        let n = stack.pop() ?? 0
+        if !seen.insert(n) { continue }
+        for m in adj[n] { stack.push(m) }
+    }
+    seen
+}
+
+priv fn resolve_children_peers(mut ctx: Ctx, mut pc: PCtx, children: Vec<(str, u64)>, parent_pkgs: std.OrderedMap<str, PRef>, parent_node_ids: Vec<u64>, chain: Vec<str>) -> (Vec<(str, u64)>, Vec<(str, str, bool)>) {
+    let all_resolved: Vec<(str, u64)> = []
+    let all_missing: Vec<(str, str, bool)> = []
+    let ordered: Vec<u64> = []
+    for c in children { if parent_pkgs.get_view(c.0) is .Some(_) { if !ordered.contains(c.1) { ordered.push(c.1) } } }
+    for c in children { if parent_pkgs.get_view(c.0) is .None { if !ordered.contains(c.1) { ordered.push(c.1) } } }
+    let alias_of: Map<u64, str> = Map.new()
+    for c in children { alias_of.insert(c.1, c.0.clone()) }
+    let deps: Map<str, PDep> = Map.new()
+    let nkeys = parent_pkgs.len()
+    for ki in 0..nkeys {
+        let .Some(name_v) = parent_pkgs.key_view_at(ki) else { continue }
+        let name = name_v.to_owned()
+        if !ctx.all_peer_names.contains(name) { continue }
+        let .Some(r_v) = parent_pkgs.value_view_at(ki) else { continue }
+        let r = r_v.to_owned()
+        if !ctx.nodes[r.node].link {
+            deps.insert(name, PDep { pkg_id: node_path_id(ctx, r.node), depth: r.depth, occurrence: r.occurrence, has_pkg: true })
+        } else {
+            deps.insert(name, PDep { version: r.version.clone() })
+        }
+    }
+    for n in ordered { pc.parent_pkgs_of.insert(n, deps.clone()) }
+    let calcs: Vec<Deferred> = []
+    let graph: Vec<(str, Vec<str>)> = []
+    for n in ordered {
+        let alias = alias_of.lookup(n) ?? ""
+        let r = resolve_node_peers(mut ctx, mut pc, alias, n, parent_pkgs, parent_node_ids, chain)
+        drain(mut ctx, mut pc)
+        if r.has_calc { calcs.push(r.calc.clone()) }
+        let edges: Vec<str> = []
+        for x in r.resolved {
+            kv_set(mut all_resolved, x.0, x.1)
+            edges.push(x.0.clone())
+        }
+        add_edges(mut graph, alias, edges)
+        let name = node_name(ctx, n)
+        if !name.is_empty() && name != alias { add_edges(mut graph, name, edges) }
+        for m in r.missing { miss_set(mut all_missing, m) }
+    }
+    for c in calcs {
+        let d = c.clone()
+        let cyc = cyclic_aliases(graph, d.alias)
+        for p in d.pending {
+            if cyc.contains(p.0) {
+                d.fixed.push(p.0.clone())
+                if !pc.promise.contains(p.1) { pc.promise.insert(p.1, "${node_name(ctx, p.1)}@${node_version(ctx, p.1)}") }
+            }
+        }
+        d.invoked = true
+        pc.deferred.push(d)
+    }
+    drain(mut ctx, mut pc)
+    let unknown: Vec<(str, u64)> = []
+    for x in all_resolved {
+        let is_child = false
+        for c in children { if c.0 == x.0 { is_child = true } }
+        if !is_child { unknown.push(x.clone()) }
+    }
+    (unknown, all_missing)
+}
+
+priv fn add_edges(mut graph: Vec<(str, Vec<str>)>, name: str, edges: [str]) {
+    for g in mut graph {
+        if g.0 == name {
+            for e in edges { g.1.push(e.clone()) }
+            return
+        }
+    }
+    graph.push((name.clone(), edges.to_vec()))
+}
+
+priv fn resolve_node_peers(mut ctx: Ctx, mut pc: PCtx, alias: str, n: u64, parent_parent: std.OrderedMap<str, PRef>, parent_node_ids0: Vec<u64>, chain0: Vec<str>) -> NodeResult {
+    let res = NodeResult {}
+    if ctx.nodes[n].link { return res }
+    let pkg = ctx.pkgs.lookup(ctx.nodes[n].pkg) ?? make_pkg(ctx, Man { name: "", version: "" })
+    let depth = ctx.nodes[n].depth
+    if pc.pure.contains(pkg.path_id) && pkg.peers.is_empty() {
+        let shallow = pc.graph.get_view(pkg.path_id) is .Some(g) && g.depth <= depth
+        if shallow {
+            pc.paths.insert(n, pkg.path_id.clone())
+            if !pc.promise.contains(n) { pc.promise.insert(n, pkg.path_id.clone()) }
+            return res
+        }
+    }
+    build_children(mut ctx, n)
+    let children = ctx.nodes[n].children.clone()
+    let parent_node_ids = parent_node_ids0.clone()
+    parent_node_ids.push(n)
+    let parent_pkgs = parent_parent.clone()
+    if !children.is_empty() {
+        let cands: Vec<(str, u64)> = []
+        for c in children { if ctx.all_peer_names.contains(c.0) { cands.push(c.clone()) } }
+        let fresh = to_pkg_by_name(ctx, cands, parent_node_ids)
+        for ki in 0..fresh.len() {
+            let .Some(name_v) = fresh.key_view_at(ki) else { continue }
+            let name = name_v.to_owned()
+            let .Some(np_v) = fresh.value_view_at(ki) else { continue }
+            let np = np_v.to_owned()
+            if parent_pkgs.get_view(name) is .Some(cur) {
+                let c = cur.to_owned()
+                if !parent_pkgs_match(ctx, c, np) {
+                    np.occurrence = c.occurrence + 1
+                    parent_pkgs.insert(name, np)
+                }
+            } else {
+                parent_pkgs.insert(name, np)
+            }
+        }
+    }
+    if find_hit(ctx, pc, parent_pkgs, pkg.path_id) is .Some(ei) {
+        let e = match pc.cache.get_view(pkg.path_id) {
+            .Some(l) => l[ei].clone()
+            .None => CacheEntry {}
+        }
+        res.missing = e.missing.clone()
+        res.resolved = e.resolved.clone()
+        pc.deferred.push(Deferred { hit: true, invoked: true, info: AddInfo { node: n, pkg: pkg.id.clone(), cache_key: pkg.path_id.clone(), cache_index: ei } })
+        return res
+    }
+    let chain = chain0.clone()
+    if !chain.contains(pkg.path_id) { chain.push(pkg.path_id.clone()) }
+    let (rc, mc) = resolve_children_peers(mut ctx, mut pc, children, parent_pkgs, parent_node_ids, chain)
+    // _resolvePeers: the package's own peers from what is in scope.
+    let own_resolved: Vec<(str, u64)> = []
+    let own_missing: Vec<(str, str, bool)> = []
+    for p in pkg.peers {
+        match parent_pkgs.get_view(p.0) {
+            .Some(r) => own_resolved.push((p.0.clone(), r.node))
+            .None => own_missing.push((p.0.clone(), p.1.clone(), p.2))
+        }
+    }
+    let all_resolved = rc.clone()
+    for r in own_resolved { kv_set(mut all_resolved, r.0, r.1) }
+    all_resolved.retain { x => x.0 != pkg.name }
+    let all_missing = mc.clone()
+    for m in own_missing { miss_set(mut all_missing, m) }
+    let pure = all_resolved.is_empty() && all_missing.is_empty()
+    let info = AddInfo { node: n, pkg: pkg.id.clone(), all_resolved: all_resolved.clone(), own_resolved: own_resolved.clone(), children: children.clone(), parent_node_ids: parent_node_ids0.clone(), chain: chain0.clone() }
+    for m in mc { info.missing_children.push(m.0.clone()) }
+    if pure {
+        let _ = pc.pure.insert(pkg.path_id.clone())
+    } else {
+        let list = pc.cache.lookup(pkg.path_id) ?? []
+        list.push(CacheEntry { missing: all_missing.clone(), resolved: all_resolved.clone() })
+        info.cache_key = pkg.path_id.clone()
+        info.cache_index = list.len() - 1
+        pc.cache.insert(pkg.path_id.clone(), list)
+    }
+    res.resolved = all_resolved.clone()
+    res.missing = all_missing.clone()
+    if all_resolved.is_empty() {
+        add_dep_path(mut ctx, mut pc, info, pkg.path_id)
+        return res
+    }
+    let peer_ids: Vec<str> = []
+    let pending: Vec<(str, u64)> = []
+    for r in all_resolved {
+        if ctx.nodes[r.1].link {
+            let v: view str = ctx.nodes[r.1].pkg[5..]
+            peer_ids.push("${r.0}@${filenamify(v.to_owned())}")
+            continue
+        }
+        if pc.paths.lookup(r.1) is .Some(p) {
+            peer_ids.push(p)
+            continue
+        }
+        pending.push(r.clone())
+    }
+    if pending.is_empty() {
+        add_dep_path(mut ctx, mut pc, info, "${pkg.path_id}${peer_hash(ctx, peer_ids)}")
+        return res
+    }
+    res.has_calc = true
+    res.calc = Deferred { info, alias: alias.clone(), peer_ids, pending }
+    res
+}
+
+/// isCompatibleAndHasMoreDeps / deduplicateAll (dedupe-peer-dependents).
+priv fn dedupe_all(mut pc: PCtx, groups: Vec<Vec<str>>) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    let remaining: Vec<Vec<str>> = []
+    for g in groups {
+        let unresolved: Vec<str> = g.clone()
+        let cur = g.clone()
+        cur.sort_by { a, b => deps_count(pc, a).cmp(deps_count(pc, b)) }
+        while !cur.is_empty() {
+            let p1 = cur.pop() ?? ""
+            let next: Vec<str> = []
+            while !cur.is_empty() {
+                let p2 = cur.pop() ?? ""
+                if compatible(pc, p1, p2) {
+                    map.insert(p2.clone(), p1.clone())
+                    unresolved.retain { x => x != p1 && x != p2 }
+                } else {
+                    next.push(p2)
+                }
+            }
+            for x in cur { next.push(x.clone()) }
+            next.sort_by { a, b => deps_count(pc, a).cmp(deps_count(pc, b)) }
+            cur = next
+        }
+        if !unresolved.is_empty() { remaining.push(unresolved) }
+    }
+    if remaining.len() == groups.len() { return map }
+    let keys: Vec<str> = []
+    for k in pc.graph_order { keys.push(k.clone()) }
+    for k in keys {
+        if pc.graph.lookup(k) is .Some(g) {
+            let g2 = g
+            let changed = false
+            for c in mut g2.children {
+                if map.lookup(c.1) is .Some(t) {
+                    c.1 = t
+                    changed = true
+                }
+            }
+            if changed { pc.graph.insert(k.clone(), g2) }
+        }
+    }
+    if !map.is_empty() {
+        let more = dedupe_all(mut pc, remaining)
+        more.for_each { k, v => map.insert(k.clone(), v.clone()) }
+    }
+    map
+}
+
+priv fn deps_count(pc: PCtx, p: str) -> u64 {
+    match pc.graph.get_view(p) {
+        .Some(g) => g.children.len() + g.resolved_peer_names.len()
+        .None => 0
+    }
+}
+
+priv fn compatible(pc: PCtx, p1: str, p2: str) -> bool {
+    let .Some(a) = pc.graph.get_view(p1) else { return false }
+    let .Some(b) = pc.graph.get_view(p2) else { return false }
+    if a.children.len() + a.resolved_peer_names.len() < b.children.len() + b.resolved_peer_names.len() { return false }
+    let aset: Set<str> = []
+    for c in a.children { let _ = aset.insert(c.1.clone()) }
+    for c in b.children { if !aset.contains(c.1) { return false } }
+    for n in b.resolved_peer_names { if !a.resolved_peer_names.contains(n) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------------------
+// The lockfile
+
+priv fn dep_path_to_ref(dep_path: str, alias: str, real: str) -> str {
+    if alias == real && dep_path.starts_with("$real@") {
+        let v: view str = dep_path[real.len() + 1..]
+        return v.to_owned()
+    }
+    dep_path.clone()
+}
+
+priv fn create_pkgs_by_name(ctx: Ctx, st: ImporterState, direct: [(str, u64)]) -> std.OrderedMap<str, PRef> {
+    let refs = to_pkg_by_name(ctx, direct, [])
+    for a in st.addrs {
+        let ad = ctx.frames[a.0].addrs[a.1].clone()
+        if !ad.link { continue }
+        let r = PRef { node: ad.node, version: node_version(ctx, ad.node) }
+        update_ref(mut refs, ad.alias, r)
+    }
+    refs
+}
+
+/// Each project's direct dependencies: first address per alias (dedupeSameAliasDirectDeps).
+priv fn direct_of(ctx: Ctx, st: ImporterState) -> Vec<Addr> {
+    let out: Vec<Addr> = []
+    let seen: Set<str> = []
+    for a in st.addrs {
+        let ad = ctx.frames[a.0].addrs[a.1].clone()
+        if seen.insert(ad.alias.clone()) { out.push(ad) }
+    }
+    out
+}
+
+priv fn expected_tarball(regs: gush.registry.Registries, name: str, version: str) -> str {
+    "${regs.base_for(name)}$name/-/${gush.lock.bare_name(name)}-$version.tgz"
+}
+
+priv fn no_protocol(u: str) -> str {
+    let i = u.find("://") ?? std.u64.MAX
+    if i == std.u64.MAX { return u.clone() }
+    let v: view str = u[i + 3..]
+    v.to_owned()
+}
+
+priv fn lock_resolution(ctx: Ctx, p: Pkg) -> Vec<(str, str)> {
+    let integrity = ""
+    let tarball = ""
+    let other = false
+    for r in p.man.resolution {
+        if r.0 == "integrity" { integrity = r.1.clone() } else if r.0 == "tarball" { tarball = r.1.clone() } else { other = true }
+    }
+    if other || integrity.is_empty() { return p.man.resolution.clone() }
+    if tarball.is_empty() { return [("integrity", integrity)] }
+    if no_protocol(expected_tarball(ctx.regs, p.name, p.version)) != no_protocol(tarball.replace("%2f", "/")) {
+        return [("integrity", integrity), ("tarball", tarball)]
+    }
+    [("integrity", integrity)]
+}
+
+/// pruneSharedLockfile: only what the projects reach, with `optional` set by the walk.
+priv fn prune(mut m: gush.pnpmwrite.Model) {
+    let snap_index: Map<str, u64> = Map.new()
+    for i in 0..m.snapshots.len() { snap_index.insert(m.snapshots[i].key.clone(), i) }
+    let copied: Set<str> = []
+    let non_optional: Set<str> = []
+    let optional_flag: Map<str, bool> = Map.new()
+    let walked: Set<str> = []
+    let roots: Vec<(Vec<str>, bool)> = []
+    for kind in [0u64, 1, 2] {
+        let list: Vec<str> = []
+        for im in m.importers {
+            let g = if kind == 0 { im.dev.clone() } else if kind == 1 { im.optional.clone() } else { im.deps.clone() }
+            for d in g {
+                if d.version.starts_with("link:") { continue }
+                list.push(gush.pnpmlock.ref_id(d.version, d.name, ""))
+            }
+        }
+        roots.push((list, kind == 1))
+    }
+    for r in roots { walk_snapshots(m, snap_index, r.0, r.1, mut copied, mut non_optional, mut optional_flag, mut walked) }
+    m.snapshots.retain { s => copied.contains(s.key) }
+    for s in mut m.snapshots { s.optional = optional_flag.lookup(s.key) ?? false }
+    let keep: Set<str> = []
+    for s in m.snapshots { let _ = keep.insert(strip_suffix(s.key)) }
+    m.packages.retain { p => keep.contains(p.key) }
+}
+
+priv fn walk_snapshots(m: gush.pnpmwrite.Model, idx: Map<str, u64>, start: Vec<str>, optional: bool, mut copied: Set<str>, mut non_optional: Set<str>, mut flag: Map<str, bool>, mut walked: Set<str>) {
+    let stack: Vec<(str, bool)> = []
+    let i = start.len()
+    while i > 0 {
+        i -= 1
+        stack.push((start[i].clone(), optional))
+    }
+    while !stack.is_empty() {
+        let (dp, opt) = stack.pop() ?? ("", false)
+        let key = "$dp:${if opt { "true" } else { "false" }}"
+        if !walked.insert(key) { continue }
+        let .Some(si) = idx.lookup(dp) else { continue }
+        let _ = copied.insert(dp.clone())
+        if opt && !non_optional.contains(dp) {
+            flag.insert(dp.clone(), true)
+        } else {
+            let _ = non_optional.insert(dp.clone())
+            flag.insert(dp.clone(), false)
+        }
+        let s = m.snapshots[si].clone()
+        // Depth first, in order: dependencies, then optional dependencies.
+        let next: Vec<(str, bool)> = []
+        for d in s.deps { if !d.1.starts_with("link:") { next.push((gush.pnpmlock.ref_id(d.1, d.0, ""), opt)) } }
+        for d in s.optional_deps { if !d.1.starts_with("link:") { next.push((gush.pnpmlock.ref_id(d.1, d.0, ""), true)) } }
+        let j = next.len()
+        while j > 0 {
+            j -= 1
+            stack.push(next[j].clone())
+        }
+    }
+}
+
+/// Resolves the workspace and returns pnpm's lockfile for it.
+pub fn resolve(input: Input) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+    let ctx = setup(input)
+    let states = resolve_importers(mut ctx)?
+    fill_libc(mut ctx)
+    let pc = PCtx {}
+    let directs: Vec<Vec<Addr>> = []
+    for st in states { directs.push(direct_of(ctx, st)) }
+    let root_refs: std.OrderedMap<str, PRef> = std.OrderedMap.new()
+    if ctx.cfg.resolve_peers_from_root && ctx.projects.len() > 1 {
+        let d0: Vec<(str, u64)> = []
+        for a in directs[0] { if !a.link { d0.push((a.alias.clone(), a.node)) } }
+        root_refs = create_pkgs_by_name(ctx, states[0], d0)
+    }
+    for i in 0..ctx.projects.len() {
+        let direct: Vec<(str, u64)> = []
+        for a in directs[i] { if !a.link { direct.push((a.alias.clone(), a.node)) } }
+        let own = create_pkgs_by_name(ctx, states[i], direct)
+        let merged: std.OrderedMap<str, PRef> = std.OrderedMap.new()
+        for ki in 0..root_refs.len() {
+            let .Some(k) = root_refs.key_view_at(ki) else { continue }
+            let .Some(v) = root_refs.value_view_at(ki) else { continue }
+            merged.insert(k.to_owned(), v.to_owned())
+        }
+        for ki in 0..own.len() {
+            let .Some(k) = own.key_view_at(ki) else { continue }
+            let .Some(v) = own.value_view_at(ki) else { continue }
+            merged.insert(k.to_owned(), v.to_owned())
+        }
+        let by_name: std.OrderedMap<str, PRef> = std.OrderedMap.new()
+        for ki in 0..merged.len() {
+            let .Some(k) = merged.key_view_at(ki) else { continue }
+            if !ctx.all_peer_names.contains(k.to_owned()) { continue }
+            let .Some(v) = merged.value_view_at(ki) else { continue }
+            by_name.insert(k.to_owned(), v.to_owned())
+        }
+        let _r = resolve_children_peers(mut ctx, mut pc, direct, by_name, [], [])
+        drain(mut ctx, mut pc)
+    }
+    // Peers that never got a dep path (cycles across groups): name@version.
+    if !pc.deferred.is_empty() {
+        for i in 0..pc.deferred.len() {
+            let d = pc.deferred[i].clone()
+            d.invoked = true
+            for p in d.pending { if !d.fixed.contains(p.0) { d.fixed.push(p.0.clone()) } }
+            let _old = try std.Vec.replace(mut pc.deferred, i, move d)
+        }
+        drain(mut ctx, mut pc)
+    }
+    // Children as dep paths.
+    let keys = pc.graph_order.clone()
+    for k in keys {
+        let .Some(g0) = pc.graph.lookup(k) else { continue }
+        let g = g0
+        g.children = []
+        for c in g.children_nodes {
+            if ctx.nodes[c.1].link {
+                g.children.push((c.0.clone(), ctx.nodes[c.1].pkg.clone()))
+            } else {
+                g.children.push((c.0.clone(), pc.paths.lookup(c.1) ?? ctx.nodes[c.1].pkg.clone()))
+            }
+        }
+        pc.graph.insert(k.clone(), g)
+    }
+    let deps_by_project: Vec<Map<str, str>> = []
+    for i in 0..ctx.projects.len() {
+        let m: Map<str, str> = Map.new()
+        for a in directs[i] {
+            if a.link { continue }
+            m.insert(a.alias.clone(), pc.paths.lookup(a.node) ?? a.pkg.clone())
+        }
+        deps_by_project.push(m)
+    }
+    if ctx.cfg.dedupe_peer_dependents {
+        let groups: Vec<Vec<str>> = []
+        for k in pc.by_pkg_order {
+            let set = pc.by_pkg.lookup(k) ?? []
+            if set.len() > 1 { groups.push(set) }
+        }
+        let map = dedupe_all(mut pc, groups)
+        for m in mut deps_by_project {
+            let ks: Vec<str> = []
+            for k in m.keys_view() { ks.push(k.clone()) }
+            for k in ks {
+                let v = m.lookup(k) ?? ""
+                if map.lookup(v) is .Some(t) { m.insert(k.clone(), t) }
+            }
+        }
+    }
+    let out = Outcome { fetched: ctx.fetched, warnings: ctx.warnings.clone() }
+    out.model = build_model(ctx, pc, directs, deps_by_project)
+    out.resolved = out.model.snapshots.len()
+    out
+}
+
+priv fn build_model(ctx: Ctx, pc: PCtx, directs: [Vec<Addr>], deps_by_project: [Map<str, str>]) -> gush.pnpmwrite.Model {
+    let m = gush.pnpmwrite.Model { head: ctx.old.head.clone() }
+    let settings: Vec<(str, str)> = [("autoInstallPeers", if ctx.cfg.auto_install_peers { "true" } else { "false" })]
+    if ctx.cfg.has_settings_dedupe_peers && ctx.cfg.dedupe_peers { settings.push(("dedupePeers", "true")) }
+    settings.push(("excludeLinksFromLockfile", if ctx.cfg.exclude_links { "true" } else { "false" }))
+    if ctx.cfg.peers_suffix_max != 1000 { settings.push(("peersSuffixMaxLength", "${ctx.cfg.peers_suffix_max}")) }
+    if ctx.cfg.inject_workspace { settings.push(("injectWorkspacePackages", "true")) }
+    m.settings = settings
+    for o in ctx.overrides {
+        let sel = if o.parent.is_empty() { "" } else if o.parent_range.is_empty() { "${o.parent}>" } else { "${o.parent}@${o.parent_range}>" }
+        let t = if o.target_range.is_empty() { o.target.clone() } else { "${o.target}@${o.target_range}" }
+        m.overrides.push(("$sel$t", o.spec.clone()))
+    }
+    for p in ctx.cfg.patches {
+        let h = ""
+        for x in ctx.patch_hashes { if x.0 == p.0 { h = x.1.clone() } }
+        m.patched.push((p.0.clone(), h, p.1.clone()))
+    }
+    m.ignored_optional = ctx.cfg.ignored_optional.clone()
+    m.ext_checksum = ctx.cfg.ext_checksum.clone()
+    // Catalogs: what each project's catalog: dependencies resolved to.
+    let cats: Vec<(str, Vec<gush.pnpmwrite.CatalogEntry>)> = []
+    for ds in directs {
+        for a in ds {
+            if a.catalog.is_empty() { continue }
+            let version = if a.link { a.pkg.clone() } else { id_version(a.pkg) }
+            let placed = false
+            for c in mut cats {
+                if c.0 != a.catalog { continue }
+                placed = true
+                let found = false
+                for e in mut c.1 {
+                    if e.name == a.alias {
+                        e.spec = a.catalog_spec.clone()
+                        e.version = version.clone()
+                        found = true
+                    }
+                }
+                if !found { c.1.push(gush.pnpmwrite.CatalogEntry { name: a.alias.clone(), spec: a.catalog_spec.clone(), version: version.clone() }) }
+            }
+            if !placed { cats.push((a.catalog.clone(), [gush.pnpmwrite.CatalogEntry { name: a.alias.clone(), spec: a.catalog_spec.clone(), version }])) }
+        }
+    }
+    m.catalogs = cats
+    for i in 0..ctx.projects.len() {
+        let p = ctx.projects[i].clone()
+        let im = gush.pnpmwrite.Importer { id: p.id.clone(), publish_dir: p.publish_dir.clone() }
+        // dependenciesMeta is recorded with the project's non-linked dependencies.
+        let any_pkg = false
+        for a in directs[i] { if !a.link { any_pkg = true } }
+        if any_pkg { im.meta = p.meta.clone() }
+        let names: Vec<str> = []
+        for g in [p.dev.clone(), p.deps.clone(), p.optional.clone()] { for d in g { if !names.contains(d.0) { names.push(d.0.clone()) } } }
+        let peer_deps: Vec<(str, str)> = []
+        if ctx.cfg.auto_install_peers {
+            for d in p.peers { if !names.contains(d.0) { names.push(d.0.clone()); peer_deps.push(d.clone()) } }
+        }
+        for alias in names {
+            let spec = spec_of(p.optional, alias) ?? (spec_of(p.deps, alias) ?? (spec_of(p.dev, alias) ?? (spec_of(p.peers, alias) ?? "")))
+            let group: u64 = if spec_of(p.optional, alias) is .Some(_) { 1 } else if spec_of(p.deps, alias) is .Some(_) { 0 } else if spec_of(p.dev, alias) is .Some(_) { 2 } else { 0 }
+            let found: Option<Addr> = .None
+            for a in directs[i] { if a.alias == alias && found.is_none() { found = .Some(a.clone()) } }
+            let .Some(a) = found else { continue }
+            let version = if a.link {
+                a.pkg.clone()
+            } else {
+                let dp = deps_by_project[i].lookup(alias) ?? a.pkg.clone()
+                let real = match pc.graph.get_view(dp) {
+                    .Some(g) => id_name(g.pkg)
+                    .None => id_name(a.pkg)
+                }
+                dep_path_to_ref(dp, alias, real)
+            }
+            let d = gush.pnpmwrite.Dep { name: alias.clone(), spec, version }
+            if group == 1 { im.optional.push(d) } else if group == 2 { im.dev.push(d) } else { im.deps.push(d) }
+        }
+        m.importers.push(im)
+    }
+    let seen_pkgs: Set<str> = []
+    for dp in pc.graph_order {
+        let .Some(g) = pc.graph.get_view(dp) else { continue }
+        let .Some(pkg) = ctx.pkgs.get_view(g.pkg) else { continue }
+        let s = gush.pnpmwrite.Snapshot { key: dp.clone() }
+        let opt_peers: Set<str> = []
+        for x in pkg.peers { if x.2 { let _ = opt_peers.insert(x.0.clone()) } }
+        for c in g.children {
+            let value = if c.1.starts_with("link:") {
+                c.1.clone()
+            } else {
+                let real = match pc.graph.get_view(c.1) {
+                    .Some(cg) => id_name(cg.pkg)
+                    .None => id_name(strip_suffix(c.1))
+                }
+                dep_path_to_ref(c.1, c.0, real)
+            }
+            if pkg.optional_names.contains(c.0) || opt_peers.contains(c.0) { s.optional_deps.push((c.0.clone(), value)) } else { s.deps.push((c.0.clone(), value)) }
+        }
+        let tp = g.transitive.clone()
+        tp.sort()
+        s.transitive_peers = tp
+        m.snapshots.push(s)
+        let key = strip_suffix(dp)
+        if !seen_pkgs.insert(key.clone()) { continue }
+        let pe = gush.pnpmwrite.Package { key }
+        pe.resolution = lock_resolution(ctx, pkg.to_owned())
+        let is_dir = false
+        for r in pe.resolution { if r.0 == "type" && r.1 == "directory" { is_dir = true } }
+        if pe.key.contains(":") && !is_dir { pe.version = pkg.version.clone() }
+        pe.engines = pkg.man.engines.clone()
+        pe.cpu = pkg.man.cpu.clone()
+        pe.os = pkg.man.os.clone()
+        pe.libc = pkg.man.libc.clone()
+        pe.deprecated = pkg.man.deprecated.clone()
+        pe.has_bin = pkg.man.has_bin
+        pe.bundled = pkg.man.bundled.clone()
+        pe.bundled_all = pkg.man.bundled_all
+        for x in pkg.peers {
+            pe.peers.push((x.0.clone(), x.1.clone()))
+            if x.2 { pe.peers_optional.push(x.0.clone()) }
+        }
+        m.packages.push(pe)
+    }
+    prune(mut m)
+    m
+}
+
+priv fn spec_of(list: [(str, str)], name: str) -> Option<str> {
+    for d in list { if d.0 == name { return .Some(d.1.clone()) } }
+    .None
+}
+
+priv fn op_text(o: gush.semver.Op) -> str {
+    match o {
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .Eq => ""
+    }
+}
+
+/// The intersection of ranges as one range (sets distributed: (a||b) (c) = a c || b c);
+/// empty when it can't match anything (pnpm's safeIntersect returning null).
+priv fn intersect_ranges(ranges: [str]) -> str {
+    if ranges.len() == 1 { return ranges[0].clone() }
+    let product: Vec<Vec<gush.semver.Comparator>> = [[]]
+    for r in ranges {
+        let parsed = gush.semver.parse_range(r) catch {
+            gush.semver.BadSemver { .. } => return std.text.join(ranges.to_vec(), " ")
+        }
+        let next: Vec<Vec<gush.semver.Comparator>> = []
+        for a in product {
+            for b in parsed.sets {
+                if next.len() >= 256 { break }
+                let c = a.clone()
+                for x in b { c.push(x.clone()) }
+                next.push(c)
+            }
+        }
+        product = next
+    }
+    let parts: Vec<str> = []
+    for set in product {
+        if !satisfiable(set) { continue }
+        let cs: Vec<str> = []
+        for c in set { cs.push("${op_text(c.op)}${c.v.to_str()}") }
+        parts.push(if cs.is_empty() { "*" } else { std.text.join(cs, " ") })
+    }
+    std.text.join(parts, " || ")
+}
+
+/// Whether some version meets every comparator of a set (lower and upper bounds cross?).
+priv fn satisfiable(set: [gush.semver.Comparator]) -> bool {
+    for lo in set {
+        if lo.op != gush.semver.Op.Ge && lo.op != gush.semver.Op.Gt && lo.op != gush.semver.Op.Eq { continue }
+        for hi in set {
+            if hi.op != gush.semver.Op.Le && hi.op != gush.semver.Op.Lt && hi.op != gush.semver.Op.Eq { continue }
+            let o = gush.semver.compare(lo.v, hi.v)
+            if o == Ordering.Greater { return false }
+            if o == Ordering.Equal && (lo.op == gush.semver.Op.Gt || hi.op == gush.semver.Op.Lt) { return false }
+        }
+    }
+    true
+}
+
+/// The manifest of a local folder or tarball (`rel` relative to the lockfile's folder), with
+/// pnpm's resolution for it.
+priv fn local_manifest(root: str, rel: str) -> Man needs { std.sys.Fs } fails { ResolveError } {
+    let abs = std.path.join(root, rel)
+    let tarball = rel.ends_with(".tgz") || rel.ends_with(".tar.gz") || rel.ends_with(".tar")
+    if tarball {
+        let data = std.sys.Fs.read(abs) catch {
+            std.sys.IoError { .. } => fail ResolveError { message: "can't read $abs" }
+        }
+        let files = gush.unpack.read_tgz(data) catch {
+            gush.unpack.UnpackError { reason } => fail ResolveError { message: "$abs: $reason" }
+        }
+        let pj: Vec<u8> = []
+        for f in files { if f.path == "package.json" { pj = f.data.clone() } }
+        let mo: Option<Man> = try read_version_manifest(std.json.Cursor.new(pj), "", "")
+        let .Some(m0) = mo else { fail ResolveError { message: "$abs has no readable package.json" } }
+        let m = m0
+        m.version = json_version(pj)
+        let sri = "sha512-${std.enc.base64_str(std.crypto.sha512(data)[..], std.enc.Base64.Standard)}"
+        m.resolution = [("integrity", sri), ("tarball", "file:$rel")]
+        return m
+    }
+    let pj = std.sys.Fs.read(std.path.join(abs, "package.json")) catch {
+        std.sys.IoError { .. } => fail ResolveError { message: "no package.json in $abs" }
+    }
+    let mo: Option<Man> = try read_version_manifest(std.json.Cursor.new(pj), "", "")
+    let .Some(m0) = mo else { fail ResolveError { message: "$abs/package.json is not valid JSON" } }
+    let m = m0
+    m.version = json_version(pj)
+    m.resolution = [("directory", rel.clone()), ("type", "directory")]
+    m
+}
+
+priv fn json_version(pj: [u8]) -> str {
+    let v: Option<str> = try std.json.Cursor.new(pj).str_or("version", "")
+    v ?? ""
+}
+
+/// object-hash's serialization (unordered objects, no types), as pnpm hashes packageExtensions.
+priv fn hash_yaml(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let k = doc.kind(id)
+    if k == yaml.NodeKind.Map {
+        let ps = ypairs(doc, id)
+        ps.sort_by { a, b => a.0.cmp(b.0) }
+        let out = "object:${ps.len()}:"
+        for p in ps {
+            out.push("string:${p.0.len()}:${p.0}:")
+            out.push(hash_yaml(doc, p.1))
+            out.push(",")
+        }
+        return out
+    }
+    if k == yaml.NodeKind.Seq {
+        let items: Vec<str> = []
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            items.push(hash_yaml(doc, x))
+            c = doc.next_child(id, x)
+        }
+        if items.len() > 1 { items.sort() }
+        return "array:${items.len()}:${std.text.join(items, "")}"
+    }
+    let v = yscalar(doc, id)
+    if v == "true" || v == "false" { return "bool:$v" }
+    "string:${v.len()}:$v"
+}
+
+/// pnpm records `libc` for Linux-only packages; abbreviated metadata leaves it out, so read
+/// it from the per-version documents (cached for good), in parallel.
+priv fn fill_libc(mut ctx: Ctx) needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let ids: Vec<str> = []
+    for id in ctx.pkg_order {
+        let .Some(p) = ctx.pkgs.get_view(id) else { continue }
+        if !p.man.libc.is_empty() || !p.man.os.contains("linux") || !p.dir.is_empty() { continue }
+        if lock_man(ctx, p.name, p.version).is_some() { continue }
+        ids.push(id.clone())
+    }
+    if ids.is_empty() { return }
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    for id in ids {
+        let p = ctx.pkgs.lookup(id) ?? make_pkg(ctx, Man { name: "", version: "" })
+        names.push(p.name.clone())
+        versions.push(p.version.clone())
+    }
+    let cache = gush.registry.cache_dir()
+    let regs = ctx.regs.clone()
+    let auth = ctx.auth.clone()
+    let found = std.tasks.for_n_bounded(ids.len(), 24) { k =>
+        gush.registry.version_libc(regs, auth, cache, names[k], versions[k])
+    }
+    for k in 0..ids.len() {
+        if found[k].is_empty() { continue }
+        if ctx.pkgs.lookup(ids[k]) is .Some(p0) {
+            let p = p0
+            p.man.libc = found[k].clone()
+            ctx.pkgs.insert(ids[k].clone(), p)
+        }
+    }
+}
