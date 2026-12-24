@@ -64,7 +64,12 @@ mv gush /usr/local/bin/   # or anywhere on your PATH
 ## Usage
 
 ```sh
-gush ci                      # install from package-lock.json
+gush install                 # install; resolves package.json first if the lockfile is missing or stale
+gush install react zod@^3    # add packages (also: gush add)
+gush add -D typescript       # dev dependency (-O optional, -E exact version)
+gush remove lodash           # remove packages (also: rm, uninstall)
+gush update                  # newest versions your ranges allow (or: gush update react)
+gush ci                      # install exactly what package-lock.json says; never changes it
 gush ci --omit=dev           # production install
 gush ci --ignore-scripts     # don't run install scripts
 gush ci -C path/to/app       # install another folder
@@ -72,13 +77,18 @@ gush store status            # how many packages the store holds
 gush store prune             # delete the store (it refills on the next install)
 ```
 
-`gush install` and `gush i` do the same as `gush ci` for now. To add or upgrade a dependency,
-use `npm install <pkg>` (which updates `package-lock.json`), then run `gush ci`.
+Gush writes a standard `package-lock.json` (v3) that npm reads as its own: on the test
+projects below, the lockfile Gush resolves matches npm's entry for entry, `npm ls` reports no
+problems, and `npm ci` installs from it without changing it.
 
 ## How it works
 
-1. **Reads `package-lock.json`** (v2 or v3) and refuses to run if it doesn't match
-   `package.json`, just like `npm ci`.
+1. **Resolves when needed.** If `package-lock.json` is missing or no longer matches
+   `package.json`, Gush builds the dependency tree npm would: npm-compatible semver, the same
+   processing order and hoisting, conflicts nested at the highest safe folder, peers kept
+   compatible, `npm:` aliases and workspaces. Versions already in the lockfile are kept when
+   they still fit, and package metadata is fetched in parallel and cached (with ETags).
+   `gush ci` skips this and refuses a stale lockfile, like `npm ci`.
 2. **Picks the right packages for this machine.** Packages built for other OSes and CPUs
    (`os`/`cpu` in the lockfile) are skipped, so you get `@esbuild/darwin-arm64` and not the other 24.
 3. **Downloads only what the store lacks.** A pool of workers each takes the next package,
@@ -90,7 +100,9 @@ use `npm install <pkg>` (which updates `package-lock.json`), then run `gush ci`.
 5. **Clones into `node_modules`.** On APFS (macOS) each package folder is a copy-on-write
    clone: it takes almost no extra disk space, and editing a file in `node_modules` never
    changes the store or other projects. Elsewhere Gush falls back to hard links, then copies.
-   Each depth level is placed in parallel.
+   Top-level packages are cloned into place by the download workers the moment they're
+   unpacked; nested ones follow, a depth level at a time, in parallel. Packages for other
+   platforms are skipped, along with anything only they need.
 6. **Links `.bin` commands** and makes them executable.
 7. **Runs install scripts** (`preinstall`, `install`, `postinstall`, plus `node-gyp rebuild` for
    native addons), deepest packages first, independent ones side by side.
@@ -102,7 +114,7 @@ use `npm install <pkg>` (which updates `package-lock.json`), then run `gush ci`.
 
 ## Limitations
 
-- No dependency resolution yet: Gush needs an up-to-date `package-lock.json` (v2/v3, from npm 7+).
+- Old v1 lockfiles (npm 6) are re-resolved from `package.json` rather than read.
 - Registry tarballs and workspace links only. Git and `file:` dependencies aren't supported yet.
 - Private registries work through `//host/:_authToken=` (or `_auth`) lines in the project's or
   your `~/.npmrc`, with `${VAR}` expansion.
@@ -128,3 +140,9 @@ blood build gush.main -o gush
 | `unpack.blood` | Safe `.tgz` extraction |
 | `store.blood` | The shared store, clonefile/hardlink/copy |
 | `npmrc.blood` | Registry tokens from `.npmrc` |
+| `semver.blood` | npm-compatible versions and ranges |
+| `registry.blood` | Package metadata: fetch, cache, pick versions |
+| `resolve.blood` | Builds npm's dependency tree |
+| `lockwrite.blood` | Writes package-lock.json v3 |
+| `project.blood` | package.json reading and editing, workspaces |
+| `add.blood` | install / add / remove / update |
