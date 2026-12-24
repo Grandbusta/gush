@@ -1,0 +1,171 @@
+namespace gush.prefetch
+
+/// A package to look up, and a range something asked for.
+pub struct Want {
+    pub name: str
+    pub range: str
+}
+
+/// Shared by the fetch workers.
+priv struct State {
+    /// Wants queued or being worked on; the walk is over when this reaches zero.
+    pub outstanding: u64
+    /// Names fetched or being fetched.
+    pub started: Set<str>
+    pub done: Map<str, gush.registry.Packument>
+    pub failed: Map<str, str>
+    /// Ranges that arrived for a name while it was still being fetched.
+    pub waiting: Map<str, Vec<str>>
+    /// `name range` pairs already followed.
+    pub expanded: Set<str>
+    pub fetched: u64 = 0
+}
+
+priv fn new_state(n: u64) -> State {
+    State { outstanding: n, started: [], done: Map.new(), failed: Map.new(), waiting: Map.new(), expanded: [] }
+}
+
+/// What one want calls for.
+priv enum Step {
+    Skip
+    /// The name is already fetched: follow this range in its packument.
+    Follow { raw: Vec<u8> }
+    Fetch
+}
+
+/// Fetches the metadata of `seeds` and, speculatively, of everything the versions they
+/// would pick depend on (regular, optional and required peer dependencies), keeping `jobs`
+/// requests in flight the whole time instead of waiting level by level. Names in `skip`
+/// (answered by the lockfile) aren't followed. Adds what it fetched to `packs` and
+/// failures to `failed`; answers how many documents it fetched.
+///
+/// The resolver's walk then finds nearly everything already here; anything the guess
+/// missed (a different version picked once the tree takes shape, overrides) is fetched on
+/// demand.
+pub fn closure(regs: gush.registry.Registries, auth: gush.npmrc.Auth, seeds: [Want], skip: Set<str>, policy: gush.policy.Policy, jobs: u64, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if seeds.is_empty() { return 0 }
+    let cache = gush.registry.cache_dir()
+    let now = std.sys.Clock.wall().ns
+    let st = std.sync.Mutex.new(new_state(seeds.len()))
+    let ch: std.sync.Channel<Want> = std.sync.Channel.new(0)
+    for w in seeds { let _ = ch.send(w.clone()) }
+    let workers = if jobs == 0 { 1 } else { jobs }
+    let _ = std.tasks.for_n_bounded(workers, workers) { _k =>
+        work(regs, auth, cache, now, skip, policy, st, ch)
+    }
+    std.sync.Channel.release(move ch)
+    let s = std.sync.Mutex.into_inner(move st)
+    let n = s.fetched
+    for name in s.done.keys_view() {
+        if packs.contains(name) { continue }
+        if s.done.get_view(name) is .Some(p) { packs.insert(name.clone(), p.to_owned()) }
+    }
+    for name in s.failed.keys_view() {
+        if !failed.contains(name) && !packs.contains(name) { failed.insert(name.clone(), s.failed.lookup(name) ?? "") }
+    }
+    n
+}
+
+/// One worker: takes wants until every want is done.
+priv fn work(regs: gush.registry.Registries, auth: gush.npmrc.Auth, cache: str, now: i64, skip: Set<str>, policy: gush.policy.Policy, st: std.sync.Mutex<State>, ch: std.sync.Channel<Want>) needs { http.Client, std.sys.Fs } {
+    loop {
+        let got = try ch.recv()
+        let w = match move got {
+            .Ok(x) => x
+            .Err(_) => break
+        }
+        handle(regs, auth, cache, now, skip, policy, st, ch, w)
+        let last = st.with { mut s =>
+            s.outstanding -= 1
+            s.outstanding == 0
+        }
+        if last { std.sync.Channel.close(ch) }
+    }
+}
+
+priv fn handle(regs: gush.registry.Registries, auth: gush.npmrc.Auth, cache: str, now: i64, skip: Set<str>, policy: gush.policy.Policy, st: std.sync.Mutex<State>, ch: std.sync.Channel<Want>, w: Want) needs { http.Client, std.sys.Fs } {
+    let key = "${w.name} ${w.range}"
+    let step = st.with { mut s =>
+        if !s.expanded.insert(key.clone()) {
+            Step.Skip
+        } else if s.done.get_view(w.name) is .Some(p) {
+            Step.Follow { raw: p.raw.clone() }
+        } else if s.failed.contains(w.name) {
+            Step.Skip
+        } else if s.started.contains(w.name) {
+            let list = s.waiting.lookup(w.name) ?? []
+            list.push(w.range.clone())
+            s.waiting.insert(w.name.clone(), list)
+            Step.Skip
+        } else {
+            s.started.insert(w.name.clone())
+            Step.Fetch
+        }
+    }
+    match move step {
+        .Skip => {}
+        .Follow { raw } => {
+            let p = gush.registry.Packument { name: w.name.clone(), raw }
+            follow(p, w.range, skip, policy, st, ch)
+        }
+        .Fetch => {
+            let full = policy.gates(w.name)
+            let got = try gush.registry.fetch_doc(regs, auth, cache, w.name, now, full)
+            match move got {
+                .Ok(p) => {
+                    let ranges: Vec<str> = [w.range.clone()]
+                    loop {
+                        for r in ranges { follow(p, r, skip, policy, st, ch) }
+                        // Publish, unless more ranges arrived meanwhile.
+                        ranges = st.with { mut s =>
+                            let more = s.waiting.lookup(w.name) ?? []
+                            if more.is_empty() {
+                                s.done.insert(w.name.clone(), p.clone())
+                                s.fetched += 1
+                            } else {
+                                s.waiting.insert(w.name.clone(), [])
+                            }
+                            more
+                        }
+                        if ranges.is_empty() { break }
+                    }
+                }
+                .Err(e) => {
+                    st.with { mut s =>
+                        s.failed.insert(w.name.clone(), e.message.clone())
+                        s.waiting.insert(w.name.clone(), [])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Queues the dependencies of the version `range` would pick.
+priv fn follow(p: gush.registry.Packument, range: str, skip: Set<str>, policy: gush.policy.Policy, st: std.sync.Mutex<State>, ch: std.sync.Channel<Want>) {
+    let version = p.pick_with(range, policy.pick_opts(p.name))
+    if version.is_empty() { return }
+    let got = try p.manifest(version)
+    let m = match move got {
+        .Ok(m) => m
+        .Err(_) => return
+    }
+    let kids: Vec<Want> = []
+    for d in m.deps { add_kid(mut kids, d, skip) }
+    for d in m.optional_deps { add_kid(mut kids, d, skip) }
+    if !policy.legacy_peer_deps {
+        for d in m.peer_deps {
+            if !m.peer_optional.contains(d.0) { add_kid(mut kids, d, skip) }
+        }
+    }
+    if kids.is_empty() { return }
+    st.with { mut s => s.outstanding += kids.len() }
+    for k in move kids { let _ = ch.send(k) }
+}
+
+priv fn add_kid(mut kids: Vec<Want>, d: (str, str), skip: Set<str>) {
+    let (real, range) = gush.resolve.unalias(d.0, d.1)
+    if !gush.resolve.registry_spec(range) { return }
+    if skip.contains(real) { return }
+    kids.push(Want { name: real, range })
+}

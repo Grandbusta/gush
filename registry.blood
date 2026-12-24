@@ -18,6 +18,30 @@ pub struct Manifest {
     pub libc: Vec<str> = []
     pub has_install_script: bool = false
     pub deprecated: bool = false
+    /// The `deprecated` message, when there is one.
+    pub deprecated_msg: str = ""
+    /// `engines.node`, when declared.
+    pub engine_node: str = ""
+}
+
+/// Rules for picking a version, beyond the range itself.
+pub struct PickOpts {
+    /// Only versions published at or before this time (Unix ns) count; 0 for no limit.
+    /// Needs a full packument (the abbreviated one has no publish times).
+    pub before_ns: i64 = 0
+    /// Versions in this range skip the `before_ns` limit (Yarn's `npmPreapprovedPackages`
+    /// `name@range` entries); empty for none.
+    pub exempt_range: str = ""
+    /// The running Node.js version (`26.1.0`), to prefer versions whose `engines.node`
+    /// allows it, as npm does; empty to ignore engines.
+    pub node: str = ""
+}
+
+/// What [[Packument.pick_with]] weighs about each published version.
+pub struct VersionInfo {
+    pub version: str
+    pub deprecated: bool = false
+    pub engine_node: str = ""
 }
 
 /// A package's metadata document ("packument"), kept raw and read on demand.
@@ -103,8 +127,15 @@ priv fn cache_name(name: str) -> str {
 /// `dir` is the cache folder ([[cache_dir]]); `now_ns` is the wall-clock time, for the
 /// cache's freshness check (0 always revalidates).
 pub fn fetch(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_ns: i64) -> Packument needs { http.Client, std.sys.Fs } fails { RegistryError } {
-    let body_path = std.path.join(dir, "${cache_name(name)}.json")
-    let etag_path = std.path.join(dir, "${cache_name(name)}.etag")
+    fetch_doc(regs, auth, dir, name, now_ns, false)?
+}
+
+/// Like [[fetch]]; `full` asks for the whole packument (with publish times, for release-age
+/// limits) instead of the abbreviated one, cached separately.
+pub fn fetch_doc(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_ns: i64, full: bool) -> Packument needs { http.Client, std.sys.Fs } fails { RegistryError } {
+    let stem = if full { "${cache_name(name)}.full" } else { cache_name(name) }
+    let body_path = std.path.join(dir, "$stem.json")
+    let etag_path = std.path.join(dir, "$stem.etag")
     let cached_etag = std.sys.Fs.read_text(etag_path) ?? ""
     let have_body = std.sys.Fs.exists(body_path) ?? false
     // Like npm, trust metadata fetched in the last five minutes without asking again.
@@ -121,7 +152,11 @@ pub fn fetch(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_n
             .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
             .with_max_response_bytes(512 * 1024 * 1024)
         let req = try {
-            let a = r.with_header("accept", "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*")?
+            let accept = if full { "application/json" } else { "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*" }
+            let a0 = r.with_header("accept", accept)?
+            // Packuments are JSON and compress about 4-10x; asking for gzip saves most of the
+            // download.
+            let a = a0.with_header("accept-encoding", "gzip")?
             let b = if have_body && !cached_etag.is_empty() { a.with_header("if-none-match", cached_etag)? } else { a }
             let h = gush.npmrc.header_for(auth, url)
             if h.is_empty() { b } else { b.with_header("authorization", h)? }
@@ -139,12 +174,20 @@ pub fn fetch(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_n
                 }
                 if resp.status == 200 {
                     let etag = resp.headers.get("etag") ?? ""
+                    let enc = (resp.header("content-encoding") ?? "").trim()
+                    let body = if enc == "gzip" || enc == "x-gzip" {
+                        std.compress.gzip.decompress(resp.body, 1024 * 1024 * 1024) catch {
+                            _ => fail RegistryError { message: "metadata for $name: bad gzip data" }
+                        }
+                    } else {
+                        resp.body
+                    }
                     let _saved: Option<()> = try {
                         std.sys.Fs.make_dir_all(dir)?
-                        std.sys.Fs.write_atomic(body_path, resp.body)?
+                        std.sys.Fs.write_atomic(body_path, body)?
                         std.sys.Fs.write_atomic(etag_path, std.bytes.of_str(etag))?
                     }
-                    return Packument { name: name.clone(), raw: resp.body }
+                    return Packument { name: name.clone(), raw: body }
                 }
                 if resp.status == 404 {
                     fail RegistryError { message: "$name is not in the registry ($url returned 404)" }
@@ -287,59 +330,222 @@ pub fn Packument.versions(p: Packument) -> Vec<str> {
 /// matching version that isn't deprecated, else the highest matching one. A dist-tag spec
 /// picks that tag. Empty when nothing fits.
 pub fn Packument.pick(p: Packument, spec: str) -> str {
+    p.pick_with(spec, PickOpts {})
+}
+
+/// npm-pick-manifest's choice for `spec` under `o`: a dist-tag picks that tag (or, if it
+/// is too new for `before`, the newest older version); a range takes `latest` when it fits,
+/// is old enough, isn't deprecated and suits the running Node; otherwise the matching
+/// versions are ranked (engine-ok and not deprecated, then engine-ok, then not deprecated,
+/// then highest). Empty when nothing fits.
+pub fn Packument.pick_with(p: Packument, spec: str, o: PickOpts) -> str {
     let s = spec.trim()
+    let times: Map<str, i64> = if o.before_ns > 0 { p.publish_times() } else { Map.new() }
+    if !o.exempt_range.is_empty() && gush.semver.is_range(o.exempt_range) {
+        // Exempt versions count as old enough.
+        let exempt: Vec<str> = []
+        for k in times.keys_view() {
+            if gush.semver.satisfies_str(o.exempt_range, k) { exempt.push(k.clone()) }
+        }
+        for v in exempt { times.insert(v.clone(), 0) }
+    }
     if !s.is_empty() && !gush.semver.is_range(s) {
-        return p.tag(s)
+        let ver = p.tag(s)
+        if ver.is_empty() || published_by(times, ver, o.before_ns) { return ver }
+        return p.pick_with("<=$ver", o)
     }
     let range = gush.semver.parse_range(s) catch {
         gush.semver.BadSemver { .. } => return ""
     }
+    let infos = p.version_infos()
     let latest = p.tag("latest")
     if !latest.is_empty() {
         let lv = gush.semver.parse(latest) catch {
             gush.semver.BadSemver { .. } => gush.semver.Version { major: 0, minor: 0, patch: 0, pre: ["invalid"] }
         }
-        if gush.semver.satisfies(range, lv) { return latest }
+        if gush.semver.satisfies(range, lv) && published_by(times, latest, o.before_ns) {
+            let ok = loop (i: u64 = 0) {
+                if i >= infos.len() { break true }
+                if infos[i].version == latest { break !infos[i].deprecated && engine_ok(infos[i].engine_node, o.node) }
+                continue(i + 1)
+            }
+            if ok { return latest }
+        }
     }
+    // Rank: (not deprecated and engine ok), engine ok, not deprecated, then semver.
     let best = ""
     let best_v: Option<gush.semver.Version> = .None
-    let best_any = ""
-    let best_any_v: Option<gush.semver.Version> = .None
-    for vs in p.versions() {
-        let v = gush.semver.parse(vs) catch {
+    let best_rank: u64 = 0
+    for info in infos {
+        let v = gush.semver.parse(info.version) catch {
             gush.semver.BadSemver { .. } => continue
         }
         if !gush.semver.satisfies(range, v) { continue }
-        let higher_any = match best_any_v {
-            .Some(b) => gush.semver.compare(v, b) == Ordering.Greater
+        if !published_by(times, info.version, o.before_ns) { continue }
+        let eng = engine_ok(info.engine_node, o.node)
+        let rank: u64 = (if eng && !info.deprecated { 4 } else { 0 }) + (if eng { 2 } else { 0 }) + (if info.deprecated { 0 } else { 1 })
+        let better = match best_v {
             .None => true
+            .Some(b) => rank > best_rank || (rank == best_rank && gush.semver.compare(v, b) == Ordering.Greater)
         }
-        if higher_any {
-            best_any = vs.clone()
-            best_any_v = .Some(v.clone())
-        }
-        if is_deprecated(p, vs) { continue }
-        let higher = match best_v {
-            .Some(b) => gush.semver.compare(v, b) == Ordering.Greater
-            .None => true
-        }
-        if higher {
-            best = vs.clone()
+        if better {
+            best = info.version.clone()
             best_v = .Some(v)
+            best_rank = rank
         }
     }
-    if best.is_empty() { best_any } else { best }
+    best
 }
 
-priv fn is_deprecated(p: Packument, version: str) -> bool {
-    let d = try {
+/// npm's `isBefore`: versions without a recorded time pass.
+priv fn published_by(times: Map<str, i64>, version: str, before_ns: i64) -> bool {
+    if before_ns <= 0 { return true }
+    match times.get_view(version) {
+        .Some(t) => t <= before_ns
+        .None => true
+    }
+}
+
+/// True when `node` (a version) satisfies an `engines.node` range. No range, no Node
+/// version, or a range Gush can't read all count as fine.
+pub fn engine_ok(range: str, node: str) -> bool {
+    if range.trim().is_empty() || node.is_empty() { return true }
+    let ok = try {
+        let r = gush.semver.parse_range(range.trim())?
+        let v = gush.semver.parse(node)?
+        satisfies_incl_pre(r, v)
+    } catch {
+        gush.semver.BadSemver { .. } => true
+    }
+    ok
+}
+
+/// npm checks engines with `includePrerelease`: a prerelease Node is compared by its numbers.
+priv fn satisfies_incl_pre(r: gush.semver.Range, v: gush.semver.Version) -> bool {
+    if gush.semver.satisfies(r, v) { return true }
+    if v.pre.is_empty() { return false }
+    let rel = gush.semver.Version { major: v.major, minor: v.minor, patch: v.patch }
+    gush.semver.satisfies(r, rel)
+}
+
+/// Every published version with its `deprecated` flag and `engines.node`, in one pass.
+pub fn Packument.version_infos(p: Packument) -> Vec<VersionInfo> {
+    let out: Vec<VersionInfo> = []
+    let _r: Option<()> = try {
         let c = std.json.Cursor.new(p.raw)
-        let v = c.field("versions")?.field(version)?
-        (v.opt_field("deprecated")?).is_some()
+        let .Some(vs) = c.opt_field("versions")? else { return out }
+        let it = vs
+        while it.next_field()? is .Some(f) {
+            let info = VersionInfo { version: std.text.from_utf8_slice(f.key_raw) ?? "" }
+            if f.value.kind()? == std.json.Kind.Object {
+                if f.value.opt_field("deprecated")? is .Some(d) {
+                    info.deprecated = d.kind()? == std.json.Kind.Str && !(d.as_str()?).is_empty()
+                }
+                if f.value.opt_field("engines")? is .Some(e) {
+                    if e.kind()? == std.json.Kind.Object {
+                        if e.opt_field("node")? is .Some(nv) {
+                            if nv.kind()? == std.json.Kind.Str { info.engine_node = nv.as_str()? }
+                        }
+                    }
+                }
+            }
+            out.push(info)
+        }
+    }
+    out
+}
+
+/// Publish times by version (full packuments only; empty otherwise).
+pub fn Packument.publish_times(p: Packument) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(p.raw)
+        let .Some(t) = c.opt_field("time")? else { return out }
+        if t.kind()? != std.json.Kind.Object { return out }
+        let it = t
+        while it.next_field()? is .Some(f) {
+            if f.value.kind()? != std.json.Kind.Str { continue }
+            let ns = parse_iso_ns(f.value.as_str()?)
+            if ns > 0 { out.insert(std.text.from_utf8_slice(f.key_raw) ?? "", ns) }
+        }
+    }
+    out
+}
+
+/// True when the packument records publish times (a full document).
+pub fn Packument.has_times(p: Packument) -> bool {
+    let found = try {
+        let c = std.json.Cursor.new(p.raw)
+        (c.opt_field("time")?).is_some()
     } catch {
         std.json.Bad { .. } => false
     }
-    d
+    found
+}
+
+/// Reads an ISO-8601 UTC time (`2024-05-01T12:30:00.000Z`, or a bare `2024-05-01`) as Unix
+/// nanoseconds; 0 when it doesn't parse.
+pub fn parse_iso_ns(text: str) -> i64 {
+    let b: [u8] = text.trim()
+    if b.len() < 10 || b[4] != 45u8 || b[7] != 45u8 { return 0 }
+    let y = digits(b, 0, 4)
+    let mo = digits(b, 5, 2)
+    let d = digits(b, 8, 2)
+    if y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 { return 0 }
+    let h: i64 = 0
+    let mi: i64 = 0
+    let sec: i64 = 0
+    let frac_ns: i64 = 0
+    let offset_s: i64 = 0
+    if b.len() >= 19 && (b[10] == 84u8 || b[10] == 32u8) {
+        h = digits(b, 11, 2)
+        mi = digits(b, 14, 2)
+        sec = digits(b, 17, 2)
+        if h < 0 || mi < 0 || sec < 0 { return 0 }
+        let i: u64 = 19
+        if i < b.len() && b[i] == 46u8 {
+            i += 1
+            let scale: i64 = 100_000_000
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+                frac_ns += (b[i] - 48u8).to_i64() * scale
+                scale = scale / 10
+                i += 1
+            }
+        }
+        // `+hh:mm` / `-hh:mm` offsets.
+        if i + 5 < b.len() && (b[i] == 43u8 || b[i] == 45u8) {
+            let oh = digits(b, i + 1, 2)
+            let om = digits(b, i + 4, 2)
+            if oh >= 0 && om >= 0 {
+                offset_s = oh * 3600 + om * 60
+                if b[i] == 43u8 { offset_s = 0 - offset_s }
+            }
+        }
+    }
+    let days = days_from_civil(y, mo, d)
+    ((days * 86400 + h * 3600 + mi * 60 + sec + offset_s) * 1_000_000_000) + frac_ns
+}
+
+priv fn digits(b: [u8], at: u64, n: u64) -> i64 {
+    if at + n > b.len() { return -1 }
+    let v: i64 = 0
+    for i in at..at + n {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return -1 }
+        v = v * 10 + (c - 48u8).to_i64()
+    }
+    v
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
 }
 
 /// The manifest of one version.
@@ -399,7 +605,19 @@ pub fn read_manifest(v: std.json.Cursor, name: str, version: str) -> Manifest fa
             }
         }
     }
-    m.deprecated = (v.opt_field("deprecated")?).is_some()
+    if v.opt_field("deprecated")? is .Some(d) {
+        if d.kind()? == std.json.Kind.Str {
+            m.deprecated_msg = d.as_str()?
+            m.deprecated = !m.deprecated_msg.is_empty()
+        }
+    }
+    if v.opt_field("engines")? is .Some(e) {
+        if e.kind()? == std.json.Kind.Object {
+            if e.opt_field("node")? is .Some(nv) {
+                if nv.kind()? == std.json.Kind.Str { m.engine_node = nv.as_str()? }
+            }
+        }
+    }
     m
 }
 
@@ -472,4 +690,41 @@ test "registry urls" {
     assert r.packument_url("left-pad") == "https://registry.npmjs.org/left-pad"
     assert r.packument_url("@types/node") == "https://registry.npmjs.org/@types%2fnode"
     assert r.packument_url("@corp/ui") == "https://npm.corp.example/@corp%2fui"
+}
+
+test "release-age limits and engines steer the pick" {
+    let doc = std.bytes.of_str("""
+        {
+          "name": "demo",
+          "dist-tags": { "latest": "1.3.0" },
+          "time": { "created": "2020-01-01T00:00:00.000Z", "1.0.0": "2020-01-01T00:00:00.000Z",
+                    "1.1.0": "2021-06-01T00:00:00.000Z", "1.2.0": "2022-01-01T00:00:00Z",
+                    "1.3.0": "2024-01-01T00:00:00.000Z" },
+          "versions": {
+            "1.0.0": { "version": "1.0.0" },
+            "1.1.0": { "version": "1.1.0", "engines": { "node": ">=12" } },
+            "1.2.0": { "version": "1.2.0", "engines": { "node": ">=99" } },
+            "1.3.0": { "version": "1.3.0" }
+          }
+        }
+        """)
+    let p = Packument { name: "demo", raw: doc }
+    assert p.pick("^1.0.0") == "1.3.0"
+    let cutoff = parse_iso_ns("2023-01-01")
+    assert p.pick_with("^1.0.0", PickOpts { before_ns: cutoff }) == "1.2.0"
+    assert p.pick_with("^1.0.0", PickOpts { before_ns: cutoff, node: "22.1.0" }) == "1.1.0"
+    assert p.pick_with("latest", PickOpts { before_ns: cutoff }) == "1.2.0"
+    assert p.pick_with("1.3.0", PickOpts { before_ns: cutoff }) == ""
+    assert p.pick_with("^1.0.0", PickOpts { before_ns: parse_iso_ns("2019-01-01") }) == ""
+    assert engine_ok(">=18 || ^16.14", "16.20.0")
+    assert !engine_ok(">=18", "16.20.0")
+    assert engine_ok("node >= 1", "16.20.0")
+}
+
+test "reads ISO times" {
+    assert parse_iso_ns("1970-01-01T00:00:00.000Z") == 0
+    assert parse_iso_ns("1970-01-02") == 86_400_000_000_000
+    assert parse_iso_ns("2000-03-01T00:00:01.5Z") == 951_868_801_500_000_000
+    assert parse_iso_ns("2000-03-01T02:00:01+02:00") == 951_868_801_000_000_000
+    assert parse_iso_ns("garbage") == 0
 }

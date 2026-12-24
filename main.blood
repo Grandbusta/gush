@@ -29,6 +29,15 @@ const HELP: str = """
       --production             Same as --omit=dev
       --ignore-scripts         Don't run install scripts
       --lockfile-only          Resolve and write package-lock.json without installing
+      --legacy-peer-deps       Don't install or check peer dependencies (npm 6 behavior)
+      --strict-peer-deps       Fail on every peer dependency conflict, not only the project's
+      -f, --force              Warn about peer conflicts and engine mismatches, and go on
+      --engine-strict          Fail when a package's engines.node excludes this Node.js
+      --before=<date>          Resolve only versions published by <date> (2024-06-01)
+      --min-release-age=<age>  Resolve only versions at least <age> old (3d, 12h; a bare
+                               number is days). Also read: .npmrc before/min-release-age,
+                               pnpm minimumReleaseAge, bunfig.toml minimumReleaseAge,
+                               .yarnrc.yml npmMinimalAgeGate
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
@@ -118,6 +127,24 @@ pub fn parse_args(argv: [str]) -> Args {
             a.install.lockfile_only = true
         } else if t == "--ignore-scripts" {
             a.install.ignore_scripts = true
+        } else if t == "--legacy-peer-deps" {
+            a.install.resolve.legacy_peer_deps = true
+        } else if t == "--strict-peer-deps" {
+            a.install.resolve.strict_peer_deps = true
+        } else if t == "--force" || t == "-f" {
+            a.install.resolve.force = true
+        } else if t == "--engine-strict" {
+            a.install.resolve.engine_strict = true
+        } else if t.starts_with("--before=") || t.starts_with("--min-release-age=") {
+            let eq = t.find("=") ?? 0
+            let v_view: view str = t[eq + 1..]
+            let v = v_view.to_owned()
+            if v.is_empty() { a.error = "$t needs a value"; return a }
+            if t.starts_with("--before=") { a.install.resolve.before = v } else { a.install.resolve.min_release_age = v }
+        } else if t == "--before" || t == "--min-release-age" {
+            if i >= argv.len() { a.error = "$t needs a value"; return a }
+            if t == "--before" { a.install.resolve.before = argv[i].clone() } else { a.install.resolve.min_release_age = argv[i].clone() }
+            i += 1
         } else if t == "-C" || t == "--dir" {
             if i >= argv.len() { a.error = "$t needs a folder"; return a }
             a.install.dir = argv[i].clone()
@@ -452,6 +479,16 @@ test "run and exec keep their arguments" {
     assert d.passthrough == ["-f", "tux", "hi"]
     assert !parse_args(["exec"]).error.is_empty()
     assert parse_args(["run"]).target.is_empty()
+}
+
+test "resolver flags" {
+    let a = parse_args(["install", "--legacy-peer-deps", "--strict-peer-deps", "--force", "--engine-strict", "--before=2024-06-01", "--min-release-age", "3d"])
+    assert a.error.is_empty()
+    assert a.install.resolve.legacy_peer_deps && a.install.resolve.strict_peer_deps
+    assert a.install.resolve.force && a.install.resolve.engine_strict
+    assert a.install.resolve.before == "2024-06-01"
+    assert a.install.resolve.min_release_age == "3d"
+    assert !parse_args(["install", "--before="]).error.is_empty()
 }
 
 test "rejects unknown flags" {

@@ -57,7 +57,12 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 
     // 1. Edit package.json.
     let changes: Vec<gush.project.Change> = []
+    // Peer, engine and release-age rules (read once, when something gets resolved).
+    let policy = gush.policy.Policy {}
+    let have_policy = false
     if !req.adds.is_empty() {
+        policy = policy_for(req)?
+        have_policy = true
         let regs = gush.registry.load_registries(dir)
         let auth = gush.npmrc.load(dir)
         let cache = gush.registry.cache_dir()
@@ -91,7 +96,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         // Ask the registry about every added package at once. Always revalidated (ETag), so
         // "latest" is current.
         let fetched = std.tasks.for_n_bounded(reg_real.len(), 16) { i =>
-            let r = try gush.registry.fetch(regs, auth, cache, reg_real[i], 0)
+            let r = try gush.registry.fetch_doc(regs, auth, cache, reg_real[i], 0, policy.gates(reg_real[i]))
             r
         }
         let k: u64 = 0
@@ -103,8 +108,13 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                 .Err(e) => fail err(e.message)
             }
             let want = if reg_ranges[i].is_empty() { "latest" } else { reg_ranges[i].clone() }
-            let version = p.pick(want)
-            if version.is_empty() { fail err("no version of ${reg_real[i]} matches \"$want\"") }
+            let version = p.pick_with(want, policy.pick_opts(reg_real[i]))
+            if version.is_empty() {
+                if policy.gates(reg_real[i]) && !p.pick(want).is_empty() {
+                    fail err("no version of ${reg_real[i]} matching \"$want\" was published before ${gush.policy.show_time(policy.before_ns)} (${policy.age_from})")
+                }
+                fail err("no version of ${reg_real[i]} matches \"$want\"")
+            }
             let saved = save_spec(reg_specs[i], reg_ranges[i], version, req.exact)
             changes.push(gush.project.Change { group: req.group.clone(), name: reg_names[i].clone(), spec: saved })
             out.added.push("${reg_names[i]}@$version")
@@ -185,6 +195,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
         let direct_ok = try gush.overrides.check_direct(overrides, root_specs)
         if direct_ok is .Err(e) { fail err(e.message) }
+        if !have_policy { policy = policy_for(req)? }
         if req.opts.progress { show("Resolving dependencies…") }
         let tree = gush.resolve.resolve(gush.resolve.Input {
             dir: dir.clone(),
@@ -193,6 +204,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             workspace_globs: globs,
             old,
             overrides,
+            policy,
         }) catch {
             gush.resolve.ResolveError { message } => fail err(message)
         }
@@ -349,6 +361,14 @@ pub fn save_spec(typed: str, range: str, version: str, exact: bool) -> str {
     let has_op = r.contains("^") || r.contains("~") || r.contains(">") || r.contains("<") || r.contains("||") || r.contains(" - ") || r.contains("x") || r.contains("*")
     if has_op && gush.semver.is_range(r) { return r.clone() }
     "^$version"
+}
+
+/// The resolver policy for this request: command-line flags over the project's settings.
+priv fn policy_for(req: Request) -> gush.policy.Policy needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { gush.install.InstallError } {
+    let p = gush.policy.load(req.opts.dir, req.opts.resolve, std.sys.Clock.wall().ns) catch {
+        gush.policy.PolicyError { message } => fail err(message)
+    }
+    p
 }
 
 priv fn err(message: str) -> gush.install.InstallError {

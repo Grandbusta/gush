@@ -1,0 +1,515 @@
+namespace gush.policy
+
+/// Resolver settings given on the command line (they beat every config file).
+pub struct Flags {
+    /// `--legacy-peer-deps`: npm 6 behavior, peers are not installed or checked.
+    pub legacy_peer_deps: bool = false
+    /// `--strict-peer-deps`: also fail on peer conflicts npm normally only warns about.
+    pub strict_peer_deps: bool = false
+    /// `--force`: report peer conflicts and engine mismatches as warnings and go on.
+    pub force: bool = false
+    /// `--engine-strict`: fail when a package's `engines.node` excludes the running Node.
+    pub engine_strict: bool = false
+    /// `--before=<date>`.
+    pub before: str = ""
+    /// `--min-release-age=<duration>` (`3d`, `12h`, `90m`; a bare number is days, as npm's
+    /// `min-release-age`).
+    pub min_release_age: str = ""
+}
+
+/// What the resolver checks and limits while picking versions.
+pub struct Policy {
+    pub legacy_peer_deps: bool = false
+    pub strict_peer_deps: bool = false
+    pub force: bool = false
+    pub engine_strict: bool = false
+    /// Only versions published at or before this time (Unix ns) are picked; 0 for no limit.
+    pub before_ns: i64 = 0
+    /// Where the limit comes from, for messages (`min-release-age=7 in .npmrc`).
+    pub age_from: str = ""
+    /// Packages the limit doesn't apply to: names or globs (`@corp/*`), or `name@range`
+    /// (Yarn's `npmPreapprovedPackages` descriptors) to exempt only matching versions.
+    pub age_exclude: Vec<str> = []
+    /// The running Node.js version (`26.1.0`), empty when `node` isn't on PATH.
+    pub node: str = ""
+}
+
+/// A setting that could not be read.
+@derive(Show)
+pub struct PolicyError {
+    pub message: str
+}
+
+/// Reads the resolver policy for the project in `dir`: command-line flags first, then npm's
+/// settings (`npm_config_*` environment, the project's `.npmrc`, `~/.npmrc`), then the
+/// release-age settings of pnpm (`pnpm-workspace.yaml` `minimumReleaseAge`, minutes), Bun
+/// (`bunfig.toml` `[install] minimumReleaseAge`, seconds) and Yarn (`.yarnrc.yml`
+/// `npmMinimalAgeGate`). When several release-age limits are set, the strictest wins.
+pub fn load(dir: str, f: Flags, now_ns: i64) -> Policy needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PolicyError } {
+    let p = Policy {}
+    let home = std.sys.Env.var("HOME") ?? ""
+    let user_rc = if home.is_empty() { "" } else { std.sys.Fs.read_text(std.path.join(home, ".npmrc")) ?? "" }
+    let project_rc = std.sys.Fs.read_text(std.path.join(dir, ".npmrc")) ?? ""
+    // Lowest precedence first; later sources overwrite.
+    let sources: Vec<(str, str)> = [("~/.npmrc", user_rc), (".npmrc", project_rc)]
+    let npm_before_ns: i64 = 0
+    let npm_from = ""
+    for src in sources {
+        let kv = npmrc_pairs(src.1)
+        apply_bools(mut p, kv)
+        let (b, from) = npm_cutoff(kv, src.0, now_ns)?
+        if b != 0 {
+            npm_before_ns = b
+            npm_from = from
+        }
+        for e in kv {
+            if e.0 == "min-release-age-exclude" || e.0 == "min-release-age-exclude[]" { push_list(mut p.age_exclude, e.1) }
+        }
+    }
+    // npm_config_* environment variables beat both files.
+    let env_kv: Vec<(str, str)> = []
+    for k in ["legacy-peer-deps", "strict-peer-deps", "force", "engine-strict", "before", "min-release-age", "min-release-age-exclude"] {
+        let v = std.sys.Env.var("npm_config_${k.replace("-", "_")}") ?? ""
+        if !v.is_empty() { env_kv.push((k.clone(), v)) }
+    }
+    apply_bools(mut p, env_kv)
+    let (eb, efrom) = npm_cutoff(env_kv, "the environment", now_ns)?
+    if eb != 0 {
+        npm_before_ns = eb
+        npm_from = efrom
+    }
+    for e in env_kv { if e.0 == "min-release-age-exclude" { push_list(mut p.age_exclude, e.1) } }
+    p.before_ns = npm_before_ns
+    p.age_from = npm_from
+
+    // Other package managers' release-age settings.
+    let tool = tool_cutoffs(dir, now_ns, mut p.age_exclude)
+    for t in tool {
+        if t.0 != 0 && (p.before_ns == 0 || t.0 < p.before_ns) {
+            p.before_ns = t.0
+            p.age_from = t.1.clone()
+        }
+    }
+
+    // The command line wins outright.
+    if f.legacy_peer_deps { p.legacy_peer_deps = true }
+    if f.strict_peer_deps { p.strict_peer_deps = true }
+    if f.force { p.force = true }
+    if f.engine_strict { p.engine_strict = true }
+    if !f.min_release_age.is_empty() {
+        let ns = parse_duration_ns(f.min_release_age, "d")
+        if ns < 0 { fail PolicyError { message: "can't read --min-release-age=${f.min_release_age} (use e.g. 3d, 12h, 90m)" } }
+        p.before_ns = if ns == 0 { 0 } else { now_ns - ns }
+        p.age_from = "--min-release-age=${f.min_release_age}"
+    }
+    if !f.before.is_empty() {
+        let b = gush.registry.parse_iso_ns(f.before)
+        if b == 0 { fail PolicyError { message: "can't read --before=${f.before} (use a date such as 2024-06-01 or 2024-06-01T12:00:00Z)" } }
+        p.before_ns = b
+        p.age_from = "--before=${f.before}"
+    }
+    p.node = node_version()
+    p
+}
+
+/// `key=value` lines of an `.npmrc` text (comments skipped, quotes removed).
+pub fn npmrc_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX {
+            // A bare key means true, as in `engine-strict`.
+            out.push((line.clone(), "true"))
+            continue
+        }
+        let k: view str = line[..eq]
+        let key = k.trim()
+        let v: view str = line[eq + 1..]
+        out.push((key, unquote(v.trim())))
+    }
+    out
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        let inner: view str = s[1..s.len() - 1]
+        return inner.to_owned()
+    }
+    s.clone()
+}
+
+priv fn truthy(v: str) -> bool {
+    let t = v.trim()
+    t == "true" || t == "1" || t == "yes"
+}
+
+priv fn apply_bools(mut p: Policy, kv: [(str, str)]) {
+    for e in kv {
+        if e.0 == "legacy-peer-deps" { p.legacy_peer_deps = truthy(e.1) }
+        if e.0 == "strict-peer-deps" { p.strict_peer_deps = truthy(e.1) }
+        if e.0 == "force" { p.force = truthy(e.1) }
+        if e.0 == "engine-strict" { p.engine_strict = truthy(e.1) }
+    }
+}
+
+/// npm's `before` / `min-release-age` (days) from one config source; `before` wins within
+/// a source. (0, "") when neither is set.
+priv fn npm_cutoff(kv: [(str, str)], label: str, now_ns: i64) -> (i64, str) fails { PolicyError } {
+    let before = ""
+    let age = ""
+    for e in kv {
+        if e.0 == "before" { before = e.1.clone() }
+        if e.0 == "min-release-age" { age = e.1.clone() }
+    }
+    if !before.is_empty() && before != "null" {
+        let b = gush.registry.parse_iso_ns(before)
+        if b == 0 { fail PolicyError { message: "can't read before=$before in $label (use a date such as 2024-06-01)" } }
+        return (b, "before=$before in $label")
+    }
+    if !age.is_empty() && age != "null" {
+        let ns = parse_duration_ns(age, "d")
+        if ns < 0 { fail PolicyError { message: "can't read min-release-age=$age in $label (a number of days)" } }
+        if ns == 0 { return (0, "") }
+        return (now_ns - ns, "min-release-age=$age in $label")
+    }
+    (0, "")
+}
+
+priv fn push_list(mut out: Vec<str>, v: str) {
+    for part in v.split(",") {
+        let t = unquote(part.trim())
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+}
+
+/// Release-age limits from pnpm, Bun and Yarn settings, as (cutoff ns, description); their
+/// exclusion lists are added to `exclude`.
+priv fn tool_cutoffs(dir: str, now_ns: i64, mut exclude: Vec<str>) -> Vec<(i64, str)> needs { std.sys.Fs } {
+    let out: Vec<(i64, str)> = []
+    // pnpm: minutes.
+    let ws = std.sys.Fs.read(std.path.join(dir, "pnpm-workspace.yaml")) ?? []
+    if !ws.is_empty() {
+        let _r: Option<()> = try {
+            let doc = yaml.parse_bytes(ws)?
+            if doc.root_id() is .Some(root) {
+                if doc.get(root, "minimumReleaseAge") is .Some(h) {
+                    let v = doc.as_str(h) ?? ""
+                    let mins = std.text.parse_u64(v.trim()) ?? 0
+                    if mins > 0 { out.push((now_ns - mins.to_i64() * 60_000_000_000, "minimumReleaseAge: $v in pnpm-workspace.yaml")) }
+                }
+                if doc.get(root, "minimumReleaseAgeExclude") is .Some(h) {
+                    for n in yaml_strs(doc, h) { if !exclude.contains(n) { exclude.push(n.clone()) } }
+                }
+            }
+        }
+    }
+    // Bun: seconds, in bunfig.toml's [install] table.
+    let bunfig = std.sys.Fs.read_text(std.path.join(dir, "bunfig.toml")) ?? ""
+    if !bunfig.is_empty() {
+        let (secs, names) = bunfig_age(bunfig)
+        if secs > 0 { out.push((now_ns - secs.to_i64() * 1_000_000_000, "minimumReleaseAge = $secs in bunfig.toml")) }
+        for n in names { if !exclude.contains(n) { exclude.push(n.clone()) } }
+    }
+    // Yarn: a duration, minutes when it has no unit.
+    let rc = std.sys.Fs.read(std.path.join(dir, ".yarnrc.yml")) ?? []
+    if !rc.is_empty() {
+        let _r: Option<()> = try {
+            let doc = yaml.parse_bytes(rc)?
+            if doc.root_id() is .Some(root) {
+                if doc.get(root, "npmMinimalAgeGate") is .Some(h) {
+                    let v = doc.as_str(h) ?? ""
+                    let ns = parse_duration_ns(v, "m")
+                    if ns > 0 { out.push((now_ns - ns, "npmMinimalAgeGate: $v in .yarnrc.yml")) }
+                }
+                if doc.get(root, "npmPreapprovedPackages") is .Some(h) {
+                    for n in yaml_strs(doc, h) { if !exclude.contains(n) { exclude.push(n.clone()) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn yaml_strs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            out.push(doc.as_str(x) ?? "")
+            c = doc.next_child(id, x)
+        }
+    } else if doc.kind(id) == yaml.NodeKind.Scalar {
+        push_list(mut out, doc.as_str(id) ?? "")
+    }
+    out
+}
+
+/// `[install] minimumReleaseAge` (seconds) and `minimumReleaseAgeExcludes` from a
+/// bunfig.toml text (arrays may span lines).
+pub fn bunfig_age(text: str) -> (u64, Vec<str>) {
+    let secs: u64 = 0
+    let names: Vec<str> = []
+    let section = ""
+    let collecting = false
+    let buf = ""
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim()
+        if collecting {
+            buf.push(" $line")
+            if line.contains("]") {
+                collecting = false
+                names.append_move(toml_strings(buf))
+                buf = ""
+            }
+            continue
+        }
+        if line.starts_with("[") {
+            section = line.clone()
+            continue
+        }
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let k_view: view str = line[..eq]
+        let k = k_view.trim()
+        let v_view: view str = line[eq + 1..]
+        let v = v_view.trim()
+        // `install.minimumReleaseAge = ...` at the top level works too.
+        let in_install = section == "[install]"
+        let key = if in_install { k.clone() } else if k.starts_with("install.") { k.replace("install.", "") } else { "" }
+        if key == "minimumReleaseAge" {
+            secs = std.text.parse_u64(v) ?? 0
+        } else if key == "minimumReleaseAgeExcludes" {
+            if v.contains("]") {
+                names.append_move(toml_strings(v))
+            } else {
+                collecting = true
+                buf = v.clone()
+            }
+        }
+    }
+    (secs, names)
+}
+
+priv fn strip_comment(line: str) -> str {
+    // A `#` outside quotes starts a comment.
+    let b: [u8] = line
+    let quote: u8 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 35u8 {
+            let head: view str = line[..i]
+            return head.to_owned()
+        }
+    }
+    line.clone()
+}
+
+/// The quoted strings in a TOML array text.
+priv fn toml_strings(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 || c == 39u8 {
+            let j = i + 1
+            while j < b.len() && b[j] != c { j += 1 }
+            let s: view str = text[i + 1..j]
+            out.push(s.to_owned())
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reads a duration (`3d`, `12h`, `90m`, `30s`, `500ms`, `2w`) as nanoseconds; a bare
+/// number takes `default_unit`. -1 when it doesn't read.
+pub fn parse_duration_ns(text: str, default_unit: str) -> i64 {
+    let t = text.trim()
+    if t.is_empty() { return -1 }
+    let b: [u8] = t
+    let i: u64 = 0
+    while i < b.len() && ((b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 46u8) { i += 1 }
+    if i == 0 { return -1 }
+    let num_view: view str = t[..i]
+    let unit_view: view str = t[i..]
+    let unit_raw = unit_view.trim()
+    let unit = if unit_raw.is_empty() { default_unit.clone() } else { unit_raw.clone() }
+    let num = std.num.parse_f64(num_view.to_owned()) ?? -1.0
+    if num < 0.0 { return -1 }
+    let scale: f64 = if unit == "ms" { 1_000_000.0 } else if unit == "s" || unit == "sec" || unit == "secs" || unit == "seconds" { 1_000_000_000.0 } else if unit == "m" || unit == "min" || unit == "mins" || unit == "minutes" { 60_000_000_000.0 } else if unit == "h" || unit == "hours" { 3_600_000_000_000.0 } else if unit == "d" || unit == "days" { 86_400_000_000_000.0 } else if unit == "w" || unit == "weeks" { 604_800_000_000_000.0 } else { -1.0 }
+    if scale < 0.0 { return -1 }
+    (num * scale).to_i64()
+}
+
+/// The `exempt` range for `name` under the exclusion list: "*" when the whole package is
+/// exempt, a range when only some versions are (`name@range`), "" when none.
+pub fn Policy.exempt_range(p: Policy, name: str) -> str {
+    let found = ""
+    for pat in p.age_exclude {
+        // `name@range` (the scope's leading `@` doesn't count).
+        let at = std.text.rfind(pat, "@") ?? 0
+        let (n, r) = if at > 0 {
+            let nv: view str = pat[..at]
+            let rv: view str = pat[at + 1..]
+            (nv.to_owned(), rv.to_owned())
+        } else {
+            (pat.clone(), "")
+        }
+        if !glob_match(n, name) { continue }
+        if r.is_empty() || r == "*" || r == "unknown" { return "*" }
+        found = if found.is_empty() { r.clone() } else { "$found || $r" }
+    }
+    found
+}
+
+/// minimatch-style name globs: `*` matches within one path segment, `**` across them, `?`
+/// one character.
+pub fn glob_match(pat: str, name: str) -> bool {
+    let p: [u8] = pat
+    let s: [u8] = name
+    glob_at(p, 0, s, 0)
+}
+
+priv fn glob_at(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
+    if pi == p.len() { return si == s.len() }
+    let c = p[pi]
+    if c == 42u8 {
+        let deep = pi + 1 < p.len() && p[pi + 1] == 42u8
+        let next = if deep { pi + 2 } else { pi + 1 }
+        let k = si
+        loop {
+            if glob_at(p, next, s, k) { return true }
+            if k == s.len() { return false }
+            if !deep && s[k] == 47u8 { return false }
+            k += 1
+        }
+    }
+    if si == s.len() { return false }
+    if c == 63u8 || c == s[si] { return glob_at(p, pi + 1, s, si + 1) }
+    false
+}
+
+/// The `PickOpts` for picking a version of `name`.
+pub fn Policy.pick_opts(p: Policy, name: str) -> gush.registry.PickOpts {
+    let o = gush.registry.PickOpts { node: p.node.clone() }
+    if p.before_ns > 0 {
+        let ex = p.exempt_range(name)
+        if ex != "*" {
+            o.before_ns = p.before_ns
+            o.exempt_range = ex
+        }
+    }
+    o
+}
+
+/// True when versions of `name` are subject to the release-age limit (so its full
+/// packument, with publish times, is needed).
+pub fn Policy.gates(p: Policy, name: str) -> bool {
+    p.before_ns > 0 && p.exempt_range(name) != "*"
+}
+
+/// The `node --version` of the `node` on PATH, without the `v`; empty if it can't run.
+pub fn node_version() -> str needs { std.sys.Process, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "PATH=$path")
+    std.sys.arg(mut cmd, "node")
+    std.sys.arg(mut cmd, "--version")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return "" }
+    let v = out.stdout.trim()
+    if v.starts_with("v") {
+        let rest: view str = v[1..]
+        return rest.to_owned()
+    }
+    v.clone()
+}
+
+/// A short human form of a cutoff time (`2024-06-01 12:00 UTC`).
+pub fn show_time(ns: i64) -> str {
+    let secs = ns / 1_000_000_000
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    "${y}-${pad2(m)}-${pad2(d)} ${pad2(rem / 3600)}:${pad2((rem / 60) % 60)} UTC"
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+test "durations" {
+    assert parse_duration_ns("3d", "m") == 3 * 86_400_000_000_000
+    assert parse_duration_ns("90", "m") == 90 * 60_000_000_000
+    assert parse_duration_ns("7", "d") == 7 * 86_400_000_000_000
+    assert parse_duration_ns("1.5h", "d") == 5_400_000_000_000
+    assert parse_duration_ns("2w", "d") == 14 * 86_400_000_000_000
+    assert parse_duration_ns("abc", "d") == -1
+    assert parse_duration_ns("3 fortnights", "d") == -1
+}
+
+test "globs and exemptions" {
+    assert glob_match("@corp/*", "@corp/ui")
+    assert !glob_match("@corp/*", "@other/ui")
+    assert glob_match("react", "react")
+    assert !glob_match("react", "react-dom")
+    assert glob_match("react*", "react-dom")
+    assert !glob_match("*", "@s/x")
+    assert glob_match("**", "@s/x")
+    let p = Policy { before_ns: 5, age_exclude: ["@corp/*", "lodash@^4", "typescript"] }
+    assert p.exempt_range("@corp/x") == "*"
+    assert p.exempt_range("lodash") == "^4"
+    assert p.exempt_range("react") == ""
+    assert !p.gates("typescript")
+    assert p.gates("lodash")
+}
+
+test "bunfig release age" {
+    let (s, names) = bunfig_age("""
+        [install]
+        # three days
+        minimumReleaseAge = 259200
+        minimumReleaseAgeExcludes = [
+          "@types/node", # trusted
+          "typescript",
+        ]
+        """)
+    assert s == 259200
+    assert names == ["@types/node", "typescript"]
+    let (s2, n2) = bunfig_age("[install]\nminimumReleaseAge = 60\nminimumReleaseAgeExcludes = [\"a\", 'b']\n")
+    assert s2 == 60 && n2 == ["a", "b"]
+}
+
+test "npmrc pairs and time display" {
+    let kv = npmrc_pairs("legacy-peer-deps=true\n# c\nbefore = \"2024-01-01\"\nengine-strict\n")
+    assert kv.len() == 3
+    assert kv[1].0 == "before" && kv[1].1 == "2024-01-01"
+    assert kv[2].1 == "true"
+    assert show_time(gush.registry.parse_iso_ns("2024-06-01T12:30:00Z")) == "2024-06-01 12:30 UTC"
+}
