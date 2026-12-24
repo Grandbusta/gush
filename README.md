@@ -1,4 +1,4 @@
-# Gush
+# 🩸 Gush
 
 **Fast npm installs from a shared store.** Gush installs, adds and removes packages like npm
 and writes the same `package-lock.json`, but downloads each package once per machine, clones
