@@ -39,6 +39,9 @@ pub struct Node {
     pub dev: bool = false
     pub optional: bool = false
     pub dev_optional: bool = false
+    /// Which override rule set applies to this package's dependencies (index into
+    /// `Tree.ov_ctx`).
+    pub ov: u64 = 0
 }
 
 /// An edge from one node to the node it resolves to.
@@ -62,6 +65,8 @@ pub struct Tree {
     pub dir: str = ""
     pub store: str = ""
     pub scratch: str = ""
+    /// Override rule sets: 0 is the project's top-level `overrides`.
+    pub ov_ctx: Vec<Vec<gush.overrides.Rule>> = []
 }
 
 /// A resolution that cannot complete.
@@ -148,6 +153,8 @@ pub struct Input {
     pub workspace_globs: Vec<str> = []
     /// The current lockfile's entries, reused where their versions still fit.
     pub old: Vec<gush.lock.Entry> = []
+    /// package.json `overrides`.
+    pub overrides: Vec<gush.overrides.Rule> = []
 }
 
 /// Builds the dependency tree npm would build: each package as high in node_modules as it
@@ -155,6 +162,7 @@ pub struct Input {
 /// occupies the spot. Locked versions that still satisfy their ranges are kept.
 pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
     let t = Tree { workspaces: input.workspace_globs.clone(), dir: input.dir.clone(), store: gush.store.root(), scratch: gush.add.scratch_dir() }
+    t.ov_ctx.push(input.overrides.clone())
     let regs = gush.registry.load_registries(input.dir)
     let auth = gush.npmrc.load(input.dir)
     let packs: Map<str, gush.registry.Packument> = Map.new()
@@ -267,7 +275,11 @@ priv fn want_metadata(t: Tree, i: u64, old: [gush.lock.Entry], old_by_name: Map<
     if n.link { return }
     for r in requests_of(n, i) {
         if r.kind == Kind.PeerOptional { continue }
-        let (real, range) = unalias(r.name, r.spec)
+        let spec = match gush.overrides.find(t.ov_ctx[n.ov], r.name, r.spec) {
+            .Some(rule) => if rule.spec.is_empty() { r.spec.clone() } else { rule.spec.clone() }
+            .None => r.spec.clone()
+        }
+        let (real, range) = unalias(r.name, spec)
         if !registry_spec(range) { continue }
         if packs.contains(real) || failed.contains(real) || pending_set.contains(real) { continue }
         if t.find(n.path, r.name) is .Some(j) {
@@ -331,7 +343,30 @@ priv fn zero() -> gush.semver.Version {
     gush.semver.Version { major: 0, minor: 0, patch: 0 }
 }
 
-priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
+priv fn place(mut t: Tree, req: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
+    // Overrides: the rule in force for this edge may replace its spec, and nested rules
+    // apply to the dependency's own tree.
+    let (spec, child_ctx) = overridden(mut t, req)
+    let r = Req { from: req.from, name: req.name.clone(), spec, kind: req.kind }
+    let placed = place_edge(mut t, r, old, by_name, by_path, regs, auth, mut packs, mut failed)?
+    if placed is .Some(j) { t.nodes[j].ov = child_ctx }
+    placed
+}
+
+/// The spec an edge resolves with after overrides, and the override rule set for the
+/// package it leads to.
+priv fn overridden(mut t: Tree, r: Req) -> (str, u64) {
+    let ctx = t.nodes[r.from].ov
+    let rules = t.ov_ctx[ctx].clone()
+    if rules.is_empty() { return (r.spec.clone(), ctx) }
+    let .Some(rule) = gush.overrides.find(rules, r.name, r.spec) else { return (r.spec.clone(), ctx) }
+    let spec = if rule.spec.is_empty() { r.spec.clone() } else { rule.spec.clone() }
+    if rule.children.is_empty() { return (spec, ctx) }
+    t.ov_ctx.push(gush.overrides.descend(rules, rule))
+    (spec, t.ov_ctx.len() - 1)
+}
+
+priv fn place_edge(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
     let from = t.nodes[r.from].clone()
     let (real, range) = unalias(r.name, r.spec)
     let existing = t.find(from.path, r.name)

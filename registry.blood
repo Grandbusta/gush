@@ -150,7 +150,11 @@ pub fn fetch(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, now_n
                 last = "HTTP ${resp.status}"
                 if !gush.fetch.retryable_status(resp.status) { break }
             }
-            .Err(_) => { last = "network error" }
+            .Err(e) => {
+                let (reason, retry) = gush.fetch.describe(e)
+                last = reason
+                if !retry { break }
+            }
         }
     }
     fail RegistryError { message: "could not fetch metadata for $name from $url: $last" }

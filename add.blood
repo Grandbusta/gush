@@ -113,7 +113,9 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     }
 
     // 3. Resolve when package.json changed, the lock is missing or stale, or asked to update.
-    if req.update || !in_sync {
+    //    npm doesn't record overrides in the lockfile, so with overrides the tree is always
+    //    rechecked (cheap: everything that still fits comes from the lockfile, offline).
+    if req.update || !in_sync || has_overrides(std.bytes.of_str(text)) {
         if req.update {
             if req.targets.is_empty() {
                 old = []
@@ -136,6 +138,17 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             if n.name.is_empty() { n.name = std.path.file_name(ws) ?? ws.clone() }
             ws_nodes.push(n)
         }
+        // package.json `overrides`, checked against the project's own dependencies as npm does.
+        let root_specs: Vec<(str, str)> = []
+        for d in root.deps { root_specs.push(d.clone()) }
+        for d in root.dev_deps { root_specs.push(d.clone()) }
+        for d in root.optional_deps { root_specs.push(d.clone()) }
+        for d in root.peer_deps { root_specs.push(d.clone()) }
+        let overrides = gush.overrides.parse(bytes, root_specs) catch {
+            gush.overrides.OverrideError { message } => fail err(message)
+        }
+        let direct_ok = try gush.overrides.check_direct(overrides, root_specs)
+        if direct_ok is .Err(e) { fail err(e.message) }
         if req.opts.progress { show("Resolving dependencies…") }
         let tree = gush.resolve.resolve(gush.resolve.Input {
             dir: dir.clone(),
@@ -143,6 +156,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             workspace_nodes: ws_nodes,
             workspace_globs: globs,
             old,
+            overrides,
         }) catch {
             gush.resolve.ResolveError { message } => fail err(message)
         }
@@ -258,6 +272,20 @@ pub fn scratch_dir() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("GUSH_HOME") ?? ""
     if !home.is_empty() { return std.path.join(home, "tmp") }
     std.path.join(std.sys.Env.var("HOME") ?? ".", ".gush/tmp")
+}
+
+/// True when package.json has a non-empty `overrides` object.
+pub fn has_overrides(manifest: [u8]) -> bool {
+    let found = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(o) = c.opt_field("overrides")? else { return false }
+        if o.kind()? != std.json.Kind.Object { return false }
+        let it = o
+        (it.next_field()?).is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    found
 }
 
 /// The range npm writes into package.json for an added package.

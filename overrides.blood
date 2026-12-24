@@ -1,0 +1,197 @@
+namespace gush.overrides
+
+/// One rule of package.json `overrides`: `"name"` or `"name@range"`, with a replacement spec
+/// and/or nested rules for that package's own dependency tree.
+pub struct Rule {
+    pub name: str
+    /// The `@range` part of the key; empty matches any version.
+    pub selector: str = ""
+    /// The replacement spec (`$name` already expanded); empty when only nested rules.
+    pub spec: str = ""
+    pub children: Vec<Rule> = []
+}
+
+/// Overrides that can't be used, with a message for the user.
+@derive(Show)
+pub struct OverrideError {
+    pub message: str
+}
+
+/// Parses package.json `overrides`. `root_specs` holds the project's own dependency specs,
+/// for `$name` references.
+pub fn parse(manifest: [u8], root_specs: [(str, str)]) -> Vec<Rule> fails { OverrideError } {
+    let rules = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(o) = c.opt_field("overrides")? else { return [] }
+        read_object(o, root_specs)?
+    } catch {
+        std.json.Bad { at, .. } => fail OverrideError { message: "package.json \"overrides\" is not valid (at byte $at)" },
+        OverrideError { message } => fail OverrideError { message },
+    }
+    rules
+}
+
+priv fn read_object(o: std.json.Cursor, root_specs: [(str, str)]) -> Vec<Rule> fails { std.json.Bad, OverrideError } {
+    let out: Vec<Rule> = []
+    if o.kind()? != std.json.Kind.Object { return out }
+    let it = o
+    while it.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if key == "." { continue }
+        let (name, selector) = split_key(key)
+        let r = Rule { name, selector }
+        let kind = f.value.kind()?
+        if kind == std.json.Kind.Str {
+            r.spec = expand(f.value.as_str()?, root_specs)?
+        } else if kind == std.json.Kind.Object {
+            if f.value.opt_str(".")? is .Some(own) { r.spec = expand(own, root_specs)? }
+            r.children = read_object(f.value, root_specs)?
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// `name@range` -> (name, range); a scope's leading `@` isn't a separator.
+pub fn split_key(key: str) -> (str, str) {
+    let from: u64 = if key.starts_with("@") { 1 } else { 0 }
+    let at = key.find_from("@", from) ?? std.u64.MAX
+    if at == std.u64.MAX { return (key.clone(), "") }
+    let n: view str = key[..at]
+    let r: view str = key[at + 1..]
+    (n.to_owned(), r.to_owned())
+}
+
+/// `$name` -> the project's own spec for `name`.
+priv fn expand(spec: str, root_specs: [(str, str)]) -> str fails { OverrideError } {
+    if !spec.starts_with("$") { return spec.clone() }
+    let name_view: view str = spec[1..]
+    let name = name_view.to_owned()
+    for p in root_specs {
+        if p.0 == name { return p.1.clone() }
+    }
+    fail OverrideError { message: "override \"$spec\" refers to $name, which isn't a dependency of the project" }
+}
+
+/// npm's check: a top-level override for one of the project's direct dependencies must
+/// match the project's own spec for it.
+pub fn check_direct(rules: [Rule], root_specs: [(str, str)]) fails { OverrideError } {
+    for r in rules {
+        if r.spec.is_empty() || !r.selector.is_empty() { continue }
+        for p in root_specs {
+            if p.0 == r.name && p.1 != r.spec {
+                fail OverrideError { message: "override for ${r.name}@${r.spec} conflicts with the project's own dependency ${r.name}@${p.1}; use \"$$${r.name}\" to reuse it" }
+            }
+        }
+    }
+}
+
+/// The rule in `rules` for a dependency `name` declared with `spec`, if any. A `name@range`
+/// key applies when the declared range and the key's range can both be met.
+pub fn find(rules: [Rule], name: str, spec: str) -> Option<Rule> {
+    for r in rules {
+        if r.name != name { continue }
+        if r.selector.is_empty() || intersects(r.selector, spec) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// The rules in force below a package matched by `r`: the current ones, with `r`'s nested
+/// rules taking precedence for the names they mention.
+pub fn descend(current: [Rule], r: Rule) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    if r.children.is_empty() {
+        for c in current { out.push(c.clone()) }
+        return out
+    }
+    for c in r.children { out.push(c.clone()) }
+    for c in current {
+        let shadowed = false
+        for n in r.children {
+            if n.name == c.name && n.selector == c.selector { shadowed = true }
+        }
+        if !shadowed { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Whether two npm ranges share a version, checked on every version either names (good
+/// enough for override keys, which are usually exact versions or simple ranges).
+pub fn intersects(a: str, b: str) -> bool {
+    let ra = gush.semver.parse_range(a) catch {
+        gush.semver.BadSemver { .. } => return a.trim() == b.trim()
+    }
+    let rb = gush.semver.parse_range(b) catch {
+        gush.semver.BadSemver { .. } => return false
+    }
+    let candidates: Vec<gush.semver.Version> = []
+    for r in [ra.clone(), rb.clone()] {
+        for set in r.sets {
+            if set.is_empty() { candidates.push(gush.semver.Version { major: 0, minor: 0, patch: 0 }) }
+            for c in set {
+                candidates.push(c.v.clone())
+                // Just inside an exclusive lower bound.
+                if c.op == gush.semver.Op.Gt {
+                    candidates.push(gush.semver.Version { major: c.v.major, minor: c.v.minor, patch: c.v.patch + 1 })
+                }
+            }
+        }
+    }
+    for v in candidates {
+        if gush.semver.satisfies(ra, v) && gush.semver.satisfies(rb, v) { return true }
+    }
+    false
+}
+
+test "parses npm's override forms" {
+    let pj = std.bytes.of_str("""
+        {
+          "dependencies": { "qs": "6.13.1" },
+          "overrides": {
+            "cookie": "0.7.2",
+            "debug": { "ms": "2.1.3" },
+            "qs": "$$qs",
+            "send@0.19.0": { ".": "0.19.1", "mime": "1.4.1" },
+            "@scope/x@^2": "2.5.0"
+          }
+        }
+        """)
+    let rules = parse(pj, [("qs", "6.13.1")])?
+    assert rules.len() == 5
+    assert rules[0].name == "cookie" && rules[0].spec == "0.7.2"
+    assert rules[1].spec.is_empty() && rules[1].children[0].name == "ms"
+    assert rules[2].spec == "6.13.1"
+    assert rules[3].selector == "0.19.0" && rules[3].spec == "0.19.1" && rules[3].children[0].spec == "1.4.1"
+    assert rules[4].name == "@scope/x" && rules[4].selector == "^2"
+}
+
+test "matches rules like npm" {
+    let rules = [
+        Rule { name: "send", selector: "0.19.0", children: [Rule { name: "mime", spec: "1.4.1" }] },
+        Rule { name: "cookie", spec: "0.7.2" },
+    ]
+    assert find(rules, "cookie", "0.7.1").is_some()
+    assert find(rules, "send", "0.19.0").is_some()
+    assert find(rules, "send", "^0.18.0").is_none()
+    assert find(rules, "mime", "1.6.0").is_none()
+    let below = descend(rules, find(rules, "send", "0.19.0") ?? Rule { name: "" })
+    assert find(below, "mime", "1.6.0").is_some()
+    assert find(below, "cookie", "*").is_some()
+}
+
+test "intersecting ranges" {
+    assert intersects("^1.0.0", "1.2.3")
+    assert intersects(">=2.0.0 <3", "^2.5.0")
+    assert !intersects("^1.0.0", "^2.0.0")
+    assert intersects("*", "^4.0.0")
+}
+
+test "direct dependency conflicts are refused" {
+    let ok = try {
+        check_direct([Rule { name: "qs", spec: "6.0.0" }], [("qs", "6.13.1")])?
+        true
+    } catch {
+        OverrideError { .. } => false
+    }
+    assert !ok
+}

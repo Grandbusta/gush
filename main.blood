@@ -157,7 +157,7 @@ pub fn parse_args(argv: [str]) -> Args {
     a
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns } {
     let a = parse_args(std.os.args())
     if !a.error.is_empty() {
         std.sys.Stdio.eprintln("gush: ${a.error}\nRun `gush --help` for usage.")
@@ -173,10 +173,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if a.command == "store" { return store_command(a.sub) }
     if a.command == "run" || a.command == "run-script" { return run_command(a) }
+    // Network setup shared by everything that downloads: proxy, extra CA certificates.
+    let net = net_setup(a.install.dir) catch {
+        gush.proxy.ProxyError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
+    }
     if a.command == "exec" {
         // Installing a missing command needs the network, so this lives in main.
+        let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
+        let hosts2 = hosts.share()
         let code = try {
-            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), gush.store.Sys } {
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
                 gush.run.exec(a.install.dir, a.exec_package, a.target, a.passthrough)?
             }
         } catch {
@@ -202,8 +211,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     let strict = a.command == "ci"
     let t0 = std.sys.Clock.now()
+    let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
+    let hosts2 = hosts.share()
     let result: Result<gush.add.Outcome, str> = try {
-        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), gush.store.Sys } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
             if strict {
                 .Ok(gush.add.Outcome { summary: gush.install.run(opts)? })
             } else {
@@ -259,6 +270,47 @@ priv fn run_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
         }
     }
     result
+}
+
+/// Proxy endpoints (with their addresses looked up) and extra CA certificates.
+pub struct NetSetup {
+    pub settings: gush.proxy.Settings = gush.proxy.Settings {}
+    pub https: gush.proxy.Endpoint = gush.proxy.Endpoint { host: "", port: 0 }
+    pub http: gush.proxy.Endpoint = gush.proxy.Endpoint { host: "", port: 0 }
+    pub ca: Vec<u8> = []
+}
+
+priv fn net_setup(dir: str) -> NetSetup needs { std.sys.Fs, std.sys.Env, std.sys.Dns } fails { gush.proxy.ProxyError } {
+    let n = NetSetup { settings: gush.proxy.load(dir) }
+    if !n.settings.https_proxy.is_empty() { n.https = endpoint(n.settings.https_proxy)? }
+    if !n.settings.http_proxy.is_empty() { n.http = endpoint(n.settings.http_proxy)? }
+    if n.settings.https_proxy.is_empty() && !n.http.host.is_empty() { n.https = n.http.clone() }
+    if !n.settings.cafile.is_empty() {
+        n.ca = std.sys.Fs.read(n.settings.cafile) catch {
+            std.sys.IoError { .. } => fail gush.proxy.ProxyError { message: "can't read cafile ${n.settings.cafile}" }
+        }
+    }
+    n
+}
+
+/// A proxy URL with the proxy's IPv4 address looked up.
+priv fn endpoint(url: str) -> gush.proxy.Endpoint needs { std.sys.Dns } fails { gush.proxy.ProxyError } {
+    let ep = gush.proxy.parse_url(url)?
+    let literal = try std.sys.Ipv4Addr.parse(ep.host)
+    if literal is .Ok(_) {
+        ep.ip = ep.host.clone()
+        return ep
+    }
+    let ips = std.sys.Dns.resolve(ep.host) catch {
+        _ => fail gush.proxy.ProxyError { message: "can't look up proxy host ${ep.host}" }
+    }
+    for ip in ips {
+        if ip.contains(".") && !ip.contains(":") {
+            ep.ip = ip.clone()
+            return ep
+        }
+    }
+    fail gush.proxy.ProxyError { message: "proxy host ${ep.host} has no IPv4 address" }
 }
 
 /// HTTP settings for registry downloads: keep plenty of connections alive (one host serves

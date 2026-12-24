@@ -1,0 +1,347 @@
+namespace gush.proxy
+
+/// Proxy and certificate settings, from `.npmrc` and the environment.
+pub struct Settings {
+    /// For HTTPS traffic (and anything not on port 80).
+    pub https_proxy: str = ""
+    /// For plain HTTP traffic (port 80).
+    pub http_proxy: str = ""
+    /// Hosts reached directly (`NO_PROXY` / `noproxy`).
+    pub no_proxy: Vec<str> = []
+    /// Extra trusted CA certificates (PEM), e.g. a corporate proxy's.
+    pub cafile: str = ""
+}
+
+/// A proxy that can't be used.
+@derive(Show)
+pub struct ProxyError {
+    pub message: str
+}
+
+/// Where a proxy listens, and its `Proxy-Authorization` header (empty for none).
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+    pub auth: str = ""
+    /// The proxy's address, looked up once at start.
+    pub ip: str = ""
+}
+
+pub fn Settings.active(s: Settings) -> bool {
+    !s.https_proxy.is_empty() || !s.http_proxy.is_empty()
+}
+
+/// npm's sources, in npm's order: `.npmrc` (`https-proxy`, `proxy`, `noproxy`, `cafile`;
+/// the project's over the user's), then `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and
+/// `NODE_EXTRA_CA_CERTS` from the environment.
+pub fn load(project_dir: str) -> Settings needs { std.sys.Fs, std.sys.Env } {
+    let rc: Map<str, str> = Map.new()
+    let home = std.sys.Env.var("HOME") ?? ""
+    for f in [std.path.join(home, ".npmrc"), std.path.join(project_dir, ".npmrc")] {
+        let text = std.sys.Fs.read_text(f) ?? ""
+        for raw in text.lines() {
+            let line = raw.trim()
+            if line.starts_with("#") || line.starts_with(";") { continue }
+            let eq = line.find("=") ?? std.u64.MAX
+            if eq == std.u64.MAX { continue }
+            let k: view str = line[..eq]
+            let key = k.trim()
+            let v: view str = line[eq + 1..]
+            let value = gush.npmrc.expand(v.trim())
+            rc.insert(key, value)
+        }
+    }
+    let s = Settings {}
+    s.https_proxy = first([rc.lookup("https-proxy") ?? "", rc.lookup("proxy") ?? "", std.sys.Env.var("HTTPS_PROXY") ?? "", std.sys.Env.var("https_proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
+    s.http_proxy = first([rc.lookup("proxy") ?? "", std.sys.Env.var("HTTP_PROXY") ?? "", std.sys.Env.var("http_proxy") ?? ""])
+    let np = first([rc.lookup("noproxy") ?? "", rc.lookup("no-proxy") ?? "", std.sys.Env.var("NO_PROXY") ?? "", std.sys.Env.var("no_proxy") ?? ""])
+    for part in np.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { s.no_proxy.push(p) }
+    }
+    s.cafile = first([rc.lookup("cafile") ?? "", std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""])
+    s
+}
+
+priv fn first(xs: [str]) -> str {
+    for x in xs {
+        let t = x.trim()
+        if !t.is_empty() && t != "null" && t != "false" { return t.clone() }
+    }
+    ""
+}
+
+/// Reads `http://[user:pass@]host[:port]` (scheme optional).
+pub fn parse_url(url: str) -> Endpoint fails { ProxyError } {
+    let u = url.trim()
+    if u.starts_with("https://") { fail ProxyError { message: "proxy $u uses https://; gush talks to proxies over plain http:// (traffic to the registry is still TLS end to end)" } }
+    if u.starts_with("socks") { fail ProxyError { message: "SOCKS proxies ($u) aren't supported yet" } }
+    let rest = if u.starts_with("http://") {
+        let v: view str = u[7..]
+        v.to_owned()
+    } else { u.clone() }
+    let slash = rest.find("/") ?? rest.len()
+    let authority_view: view str = rest[..slash]
+    let authority = authority_view.to_owned()
+    let at = std.text.rfind(authority, "@") ?? std.u64.MAX
+    let auth = ""
+    let hostport = authority.clone()
+    if at != std.u64.MAX {
+        let user_view: view str = authority[..at]
+        let creds = percent_decode(user_view.to_owned())
+        auth = "Basic ${std.enc.base64_str(std.bytes.of_str(creds), std.enc.Base64.Standard)}"
+        let hp: view str = authority[at + 1..]
+        hostport = hp.to_owned()
+    }
+    let colon = std.text.rfind(hostport, ":") ?? std.u64.MAX
+    let host = hostport.clone()
+    let port: u16 = 80
+    if colon != std.u64.MAX {
+        let h: view str = hostport[..colon]
+        host = h.to_owned()
+        let p: view str = hostport[colon + 1..]
+        let port_text = p.to_owned()
+        let n = std.num.parse_u64(port_text) catch {
+            _ => fail ProxyError { message: "bad port in proxy $u" }
+        }
+        if n == 0 || n > 65535 { fail ProxyError { message: "bad port in proxy $u" } }
+        port = n.to_u16()
+    }
+    if host.is_empty() { fail ProxyError { message: "can't read proxy \"$u\"" } }
+    Endpoint { host, port, auth }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1)) ?? 255
+            let lo = std.enc.hex_nibble(s.byte(i + 2)) ?? 255
+            if hi != 255 && lo != 255 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// True when `host` is reached directly: local addresses, and `NO_PROXY` entries (`*`, a
+/// host, or a domain matching its subdomains, with or without a leading dot).
+pub fn bypass(s: Settings, host: str) -> bool {
+    let h = host.trim()
+    if h == "localhost" || h.starts_with("127.") || h == "::1" || h.ends_with(".localhost") { return true }
+    for raw in s.no_proxy {
+        let e = raw.trim()
+        if e == "*" { return true }
+        // Drop a :port suffix.
+        let colon = e.find(":") ?? e.len()
+        let entry_view: view str = e[..colon]
+        let entry = entry_view.to_owned()
+        let bare = if entry.starts_with(".") {
+            let v: view str = entry[1..]
+            v.to_owned()
+        } else if entry.starts_with("*.") {
+            let v: view str = entry[2..]
+            v.to_owned()
+        } else { entry.clone() }
+        if bare.is_empty() { continue }
+        if h == bare || h.ends_with(".$bare") { return true }
+    }
+    false
+}
+
+/// The placeholder address standing in for the `index`th proxied host (in 240.0.0.0/4,
+/// which is reserved and never routed).
+pub fn fake_ip(index: u64) -> str {
+    "240.${(index >> 16) & 255}.${(index >> 8) & 255}.${index & 255}"
+}
+
+/// The table index behind a placeholder address, if it is one.
+pub fn fake_index(addr: std.sys.SocketAddr) -> Option<(u64, u16)> {
+    match addr {
+        std.sys.SocketAddr.V4 { ip, port } => {
+            let o = ip.octets()
+            if o[0] != 240 { return .None }
+            .Some(((o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64(), port))
+        }
+        _ => .None
+    }
+}
+
+/// Opens a tunnel to `host:port` through the proxy with `CONNECT`.
+pub fn tunnel(ep: Endpoint, host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let ip = std.sys.Ipv4Addr.parse(ep.ip) catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "proxy ${ep.host}: no IPv4 address" }
+    }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, ep.port), .None)?
+    let req = "CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n"
+    if !ep.auth.is_empty() { req.push("Proxy-Authorization: ${ep.auth}\r\n") }
+    req.push("\r\n")
+    let ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            if text.contains("\r\n\r\n") { break text }
+            if n == 0 || buf.len() > 16384 { break text }
+        }
+    }
+    let reply = match move ok {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let first_line = reply.split("\r\n")[0].clone()
+    let parts = first_line.split(" ")
+    if parts.len() < 2 || parts[1] != "200" {
+        std.sys.Net.close_quiet(move fd)
+        let why = if first_line.is_empty() { "closed the connection" } else { first_line }
+        fail std.sys.IoError { kind: .Denied, path: "proxy ${ep.host}:${ep.port} refused CONNECT $host:$port ($why)" }
+    }
+    fd
+}
+
+/// Host lookups for proxied hosts answer a placeholder address (the proxy resolves the real
+/// name, so this works where outside DNS is blocked); other hosts resolve normally.
+pub layer gush.proxy.Lookup(move hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move s: Settings): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if !s.active() || bypass(s, host) { return http.HostLookup.resolve(host)? }
+        let index = std.sync.Shared.with_mutex(hosts) { mut v =>
+            let found = std.u64.MAX
+            for i in 0..v.len() {
+                if v[i] == host { found = i }
+            }
+            if found == std.u64.MAX {
+                v.push(host.clone())
+                found = v.len() - 1
+            }
+            found
+        }
+        [fake_ip(index + 1)]
+    }
+}
+
+/// Connections to placeholder addresses go through the proxy as `CONNECT` tunnels; TLS then
+/// runs end to end over the tunnel, so certificates are still checked against the real host.
+pub layer gush.proxy.Net(move hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move https_ep: Endpoint, move http_ep: Endpoint): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let .Some((index, port)) = fake_index(addr) else { return std.sys.Net.connect(addr, timeout)? }
+        let host = host_at(hosts, index)
+        let ep = if port == 80 && !http_ep.host.is_empty() { http_ep.clone() } else { https_ep.clone() }
+        tunnel(ep, host, port)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let .Some((index, port)) = fake_index(addr) else { return std.sys.Net.connect_start(addr)? }
+        let host = host_at(hosts, index)
+        let ep = if port == 80 && !http_ep.host.is_empty() { http_ep.clone() } else { https_ep.clone() }
+        let fd = tunnel(ep, host, port)?
+        let nb = try std.sys.Net.set_nonblocking(fd, true)
+        if nb is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+        std.os.TcpConnectStart.Connected { fd }
+    }
+    ..
+}
+
+priv fn host_at(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, index: u64) -> str {
+    std.sync.Shared.with_mutex(hosts) { mut v =>
+        if index >= 1 && index <= v.len() { v[index - 1].clone() } else { "" }
+    }
+}
+
+/// Adds the certificates of a PEM file to the system's trusted roots (for proxies that
+/// re-sign TLS with a company CA).
+pub layer gush.proxy.Roots(move extra_pem: Vec<u8>): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let base = std.sys.TlsRoots.system_roots()?
+        if extra_pem.is_empty() { return base }
+        match move base {
+            std.sys.RootSource.Pem { bytes } => {
+                let all = bytes
+                all.push_str("\n")
+                all.push_bytes(extra_pem)
+                std.sys.RootSource.Pem { bytes: all }
+            }
+            std.sys.RootSource.Der { certs, ca_only, denied } => {
+                let list = certs
+                for d in pem_to_der(extra_pem) { list.push(d.clone()) }
+                std.sys.RootSource.Der { certs: list, ca_only, denied }
+            }
+        }
+    }
+}
+
+/// The DER bytes of every certificate in a PEM text.
+pub fn pem_to_der(pem: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let text = std.text.from_utf8_lossy(pem)
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let end = "-----END CERTIFICATE-----"
+    let from: u64 = 0
+    loop {
+        let b = text.find_from(begin, from) ?? std.u64.MAX
+        if b == std.u64.MAX { break }
+        let e = text.find_from(end, b) ?? std.u64.MAX
+        if e == std.u64.MAX { break }
+        let body_view: view str = text[b + begin.len()..e]
+        let body = body_view.to_owned().replace("\n", "").replace("\r", "").replace(" ", "")
+        let der = std.enc.base64_decode_vec(std.bytes.of_str(body), std.enc.Base64.Standard) ?? []
+        if !der.is_empty() { out.push(der) }
+        from = e + end.len()
+    }
+    out
+}
+
+test "reads proxy URLs" {
+    let a = parse_url("http://proxy.corp:3128")?
+    assert a.host == "proxy.corp" && a.port == 3128 && a.auth.is_empty()
+    let b = parse_url("http://me%40corp:p%3Ass@10.0.0.1:8080/")?
+    assert b.host == "10.0.0.1" && b.port == 8080
+    assert b.auth == "Basic ${std.enc.base64_str(std.bytes.of_str("me@corp:p:ss"), std.enc.Base64.Standard)}"
+    let c = parse_url("proxy.local")?
+    assert c.port == 80
+    let bad = try {
+        let _ = parse_url("socks5://x:1080")?
+        false
+    } catch {
+        ProxyError { .. } => true
+    }
+    assert bad
+}
+
+test "NO_PROXY matching" {
+    let s = Settings { https_proxy: "http://p:1", no_proxy: ["corp.example", ".internal", "*.dev.io", "10.1.2.3:443"] }
+    assert bypass(s, "corp.example")
+    assert bypass(s, "npm.corp.example")
+    assert bypass(s, "registry.internal")
+    assert bypass(s, "a.dev.io")
+    assert bypass(s, "10.1.2.3")
+    assert bypass(s, "localhost")
+    assert !bypass(s, "registry.npmjs.org")
+    assert bypass(Settings { no_proxy: ["*"] }, "anything.com")
+}
+
+test "placeholder addresses round-trip" {
+    let ip = fake_ip(300)
+    assert ip == "240.0.1.44"
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(ip)?, 443)
+    assert fake_index(addr) == .Some((300, 443))
+    assert fake_index(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("104.16.1.1")?, 443)).is_none()
+}
+
+test "PEM to DER" {
+    let pem = std.bytes.of_str("junk\n-----BEGIN CERTIFICATE-----\nAAEC\nAwQ=\n-----END CERTIFICATE-----\n")
+    let ders = pem_to_der(pem)
+    assert ders.len() == 1 && ders[0].len() == 5
+}

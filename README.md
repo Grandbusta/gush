@@ -183,11 +183,41 @@ problems, and `npm ci` installs from it without changing it.
 10. **Remembers what it installed** (`node_modules/.gush-state`). The next run compares it with
    the lockfile and only adds, removes or replaces the difference.
 
+## Overrides
+
+`overrides` in package.json work as in npm: replace a package everywhere (`"cookie": "0.7.2"`),
+only inside one package's tree (`"debug": { "ms": "2.1.3" }`), only for some versions
+(`"send@0.19.0": { "mime": "1.4.1" }`), or reuse the project's own spec (`"qs": "$qs"`). As in
+npm, an override that contradicts one of the project's direct dependencies is refused, and the
+lockfile keeps each package's declared ranges while the tree uses the overridden versions.
+
+## Proxies, registries and certificates
+
+Gush reads the same settings as npm, from the project's `.npmrc`, then `~/.npmrc`, then the
+environment:
+
+| Setting | `.npmrc` | Environment |
+|---|---|---|
+| HTTPS proxy | `https-proxy` (or `proxy`) | `HTTPS_PROXY` (or `HTTP_PROXY`) |
+| HTTP proxy | `proxy` | `HTTP_PROXY` |
+| Hosts to reach directly | `noproxy` | `NO_PROXY` |
+| Extra trusted CA certificates | `cafile` | `NODE_EXTRA_CA_CERTS` |
+| Registry | `registry`, `@scope:registry` | |
+| Registry tokens | `//host/:_authToken`, `//host/:_auth` | `${VAR}` expansion |
+
+Proxies are used through HTTP `CONNECT` tunnels, so TLS still runs end to end and
+certificates are checked against the real registry. The proxy resolves host names, so
+installs work on networks that block outside DNS. Credentials go in the proxy URL
+(`http://user:pass@proxy:8080`, percent-encoded). `NO_PROXY` takes host names and domains
+(`.corp.example` also matches its subdomains) or `*`. A `cafile` is added to the system's
+trusted roots, for proxies that re-sign TLS with a company certificate. Git dependencies use
+the same proxy settings.
+
 ## Limitations
 
 - Old v1 lockfiles (npm 6) are re-resolved from `package.json` rather than read.
-- Private registries work through `//host/:_authToken=` (or `_auth`) lines in the project's or
-  your `~/.npmrc`, with `${VAR}` expansion.
+- Proxies must speak plain `http://` (the usual kind); `https://` and SOCKS proxies aren't
+  supported yet. `strict-ssl=false` isn't supported: add the proxy's CA with `cafile` instead.
 - Tested on macOS (APFS). Linux should work through hard links but is untested. Windows isn't supported.
 - Blood's TLS has not been independently audited. Gush checks every download against the hash
   in your lockfile, so a tampered tarball is rejected even if the connection were compromised.

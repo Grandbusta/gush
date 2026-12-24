@@ -173,11 +173,16 @@ priv fn is_sha(s: str) -> bool {
 }
 
 /// Runs git with prompts disabled; answers its stdout.
-priv fn git(args: [str], cwd: str) -> str needs { std.sys.Process, std.sys.Env } fails { SourceError } {
+priv fn git(args: [str], cwd: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SourceError } {
     let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
     let cmd = std.sys.command("/usr/bin/env")
     std.sys.arg(mut cmd, "PATH=$path")
     std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
+    // A proxy set in .npmrc applies to git too (environment proxies already reach it).
+    let ps = gush.proxy.load(std.sys.Fs.resolve(".") ?? ".")
+    if !ps.https_proxy.is_empty() { std.sys.arg(mut cmd, "HTTPS_PROXY=${ps.https_proxy}") }
+    if !ps.http_proxy.is_empty() { std.sys.arg(mut cmd, "HTTP_PROXY=${ps.http_proxy}") }
+    if !ps.no_proxy.is_empty() { std.sys.arg(mut cmd, "NO_PROXY=${std.text.join(ps.no_proxy.clone(), ",")}") }
     std.sys.arg(mut cmd, "git")
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.cwd = cwd.clone()
@@ -196,7 +201,7 @@ priv fn git(args: [str], cwd: str) -> str needs { std.sys.Process, std.sys.Env }
 
 /// The commit a git spec points at: the default branch, a branch, a tag (annotated tags
 /// peeled), a full commit id, or the highest tag matching `#semver:`.
-pub fn resolve_commit(g: GitSpec) -> str needs { std.sys.Process, std.sys.Env } fails { SourceError } {
+pub fn resolve_commit(g: GitSpec) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SourceError } {
     if is_sha(g.committish) { return g.committish.clone() }
     let listing = git(["ls-remote", g.clone_url.clone()], ".")?
     let refs: Map<str, str> = Map.new()

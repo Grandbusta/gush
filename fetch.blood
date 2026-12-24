@@ -113,12 +113,21 @@ pub fn retryable_status(status: u16) -> bool {
 }
 
 /// A readable reason, and whether trying again might help.
-priv fn describe(e: http.ClientError) -> (str, bool) {
+pub fn describe(e: http.ClientError) -> (str, bool) {
     match e {
         http.ClientError.Request { kind, .. } => {
             match kind {
                 http.RequestError.Timeout { phase } => ("timed out (${phase})", true)
-                http.RequestError.Connect { detail } => ("could not connect: $detail", true)
+                http.RequestError.Connect { detail } => {
+                    // Proxy refusals are final: retrying won't fix credentials or policy.
+                    if detail.contains(" 407") {
+                        ("the proxy needs a username and password: put them in the proxy URL (http://user:pass@host:port)", false)
+                    } else if detail.contains("refused CONNECT") {
+                        ("the proxy refused the connection: $detail", false)
+                    } else {
+                        ("could not connect: $detail", true)
+                    }
+                }
                 http.RequestError.Dns { host, detail } => ("could not look up $host: $detail", true)
                 http.RequestError.Transport { detail } => ("connection dropped: $detail", true)
                 http.RequestError.BodyRead { detail } => ("download interrupted: $detail", true)
