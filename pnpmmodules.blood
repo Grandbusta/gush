@@ -1,0 +1,174 @@
+namespace gush.pnpmmodules
+
+// What pnpm leaves in node_modules besides packages: `.modules.yaml` (how the folder was laid
+// out) and `.pnpm/lock.yaml` (the lockfile it was installed from). With both written the
+// way pnpm writes them, `pnpm install --frozen-lockfile` sees the project as up to date.
+
+pub struct Layout {
+    pub hoist_pattern: Vec<str> = []
+    pub public_hoist_pattern: Vec<str> = []
+    pub hoisted: Vec<(str, str, bool)> = []
+    pub skipped: Vec<str> = []
+    pub hoisted_linker: bool = false
+    pub max_dir_len: u64 = 120
+    pub dev: bool = true
+    pub optional: bool = true
+}
+
+/// pnpm's store folder for this project: `storeDir` / `store-dir`, else
+/// `$PNPM_HOME/store/v10` (default home: ~/Library/pnpm on macOS, ~/.local/share/pnpm).
+pub fn store_dir(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let configured = ""
+    let ws = std.sys.Fs.read_text(std.path.join(dir, "pnpm-workspace.yaml")) ?? ""
+    for raw in ws.lines() {
+        if raw.starts_with("storeDir:") {
+            let v: view str = raw[9..]
+            configured = unquote(v.trim())
+        }
+    }
+    for f in [std.path.join(home, ".npmrc"), std.path.join(dir, ".npmrc")] {
+        let rc = std.sys.Fs.read_text(f) ?? ""
+        for raw in rc.lines() {
+            let line = raw.trim()
+            if line.starts_with("store-dir=") {
+                let v: view str = line[10..]
+                configured = unquote(v.trim())
+            }
+        }
+    }
+    if !configured.is_empty() {
+        let base = if configured.starts_with("~/") {
+            let v: view str = configured[2..]
+            std.path.join(home, v.to_owned())
+        } else if configured.starts_with("/") { configured.clone() } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(dir) ?? dir.clone(), configured)) }
+        return if base.ends_with("/v10") { base } else { std.path.join(base, "v10") }
+    }
+    let data = std.sys.Env.var("PNPM_HOME") ?? ""
+    if data.is_empty() {
+        let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        data = if !xdg.is_empty() { std.path.join(xdg, "pnpm") } else if gush.install.node_platform() == "darwin" { std.path.join(home, "Library/pnpm") } else { std.path.join(home, ".local/share/pnpm") }
+    }
+    std.path.join(data, "store/v10")
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("'") && s.ends_with("'")) || (s.starts_with("\"") && s.ends_with("\""))) {
+        let v: view str = s[1..s.len() - 1]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn key(s: str) -> str { gush.pnpmwrite.scalar(s, true, true, 0) }
+priv fn val(s: str) -> str { gush.pnpmwrite.scalar(s, false, true, 0) }
+
+priv fn list(mut out: str, name: str, items: [str]) {
+    if items.is_empty() {
+        out.push("$name: []\n")
+        return
+    }
+    out.push("$name:\n")
+    for x in items { out.push("  - ${val(x)}\n") }
+}
+
+/// `Date.prototype.toUTCString()` for a Unix time in seconds.
+pub fn utc_string(secs: i64) -> str {
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let h = rem / 3600
+    let mi = (rem - h * 3600) / 60
+    let s = rem - h * 3600 - mi * 60
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    let wd = ((days % 7) + 7 + 4) % 7
+    let wnames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mnames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${wnames[wd.to_u64()]}, ${two(d)} ${mnames[(m - 1).to_u64()]} $y ${two(h)}:${two(mi)}:${two(s)} GMT"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Renders `.modules.yaml` (keys sorted, as pnpm's js-yaml with sortKeys writes it).
+pub fn render(l: Layout, regs: gush.registry.Registries, store: str, package_manager: str, pruned_at: str) -> str {
+    let out = ""
+    if !l.hoist_pattern.is_empty() { list(mut out, "hoistPattern", l.hoist_pattern) }
+    let ids: Vec<str> = []
+    for h in l.hoisted { if !ids.contains(h.0) { ids.push(h.0.clone()) } }
+    ids.sort()
+    if ids.is_empty() {
+        out.push("hoistedDependencies: {}\n")
+    } else {
+        out.push("hoistedDependencies:\n")
+        for id in ids {
+            out.push("  ${key(id)}:\n")
+            let names: Vec<(str, bool)> = []
+            for h in l.hoisted { if h.0 == id { names.push((h.1.clone(), h.2)) } }
+            names.sort_by { a, b => a.0.cmp(b.0) }
+            for n in names { out.push("    ${key(n.0)}: ${if n.1 { "public" } else { "private" }}\n") }
+        }
+    }
+    out.push("included:\n  dependencies: true\n  devDependencies: ${l.dev}\n  optionalDependencies: ${l.optional}\n")
+    out.push("injectedDeps: {}\n")
+    out.push("layoutVersion: 5\n")
+    out.push("nodeLinker: ${if l.hoisted_linker { "hoisted" } else { "isolated" }}\n")
+    out.push("packageManager: ${val(package_manager)}\n")
+    out.push("pendingBuilds: []\n")
+    out.push("prunedAt: ${val(pruned_at)}\n")
+    list(mut out, "publicHoistPattern", l.public_hoist_pattern)
+    let reg: Vec<(str, str)> = [("@jsr", "https://npm.jsr.io/"), ("default", regs.default.clone())]
+    for s in regs.scoped {
+        reg.retain { r => r.0 != s.0 }
+        reg.push((s.0.clone(), s.1.clone()))
+    }
+    reg.sort_by { a, b => a.0.cmp(b.0) }
+    out.push("registries:\n")
+    for r in reg { out.push("  ${key(r.0)}: ${val(r.1)}\n") }
+    let sk: Vec<str> = []
+    for s in l.skipped { if !sk.contains(s) { sk.push(s.clone()) } }
+    sk.sort()
+    list(mut out, "skipped", sk)
+    out.push("storeDir: ${val(store)}\n")
+    out.push("virtualStoreDir: .pnpm\n")
+    out.push("virtualStoreDirMaxLength: ${l.max_dir_len}\n")
+    out
+}
+
+/// Writes node_modules/.modules.yaml and node_modules/.pnpm/lock.yaml after an install from
+/// pnpm-lock.yaml.
+pub fn write(dir: str, lock_text: str, l: Layout) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let modules = std.path.join(dir, "node_modules")
+    std.sys.Fs.make_dir_all(modules)?
+    let pm = ""
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let field: Option<str> = try {
+        let c = std.json.Cursor.new(pj)
+        c.str_or("packageManager", "")?
+    }
+    let f = field ?? ""
+    if f.starts_with("pnpm@") {
+        let plus = f.find("+") ?? std.u64.MAX
+        pm = if plus == std.u64.MAX { f.clone() } else { let v: view str = f[..plus]; v.to_owned() }
+    }
+    if pm.is_empty() { pm = "pnpm@10.20.0" }
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let text = render(l, gush.registry.load_registries(dir), store_dir(dir), pm, utc_string(secs))
+    std.sys.Fs.write_atomic(std.path.join(modules, ".modules.yaml"), std.bytes.of_str(text))?
+    let (_, body) = gush.pnpmwrite.split_head(lock_text)
+    std.sys.Fs.make_dir_all(std.path.join(modules, ".pnpm"))?
+    std.sys.Fs.write_atomic(std.path.join(modules, ".pnpm/lock.yaml"), std.bytes.of_str(body))?
+}
+
+test "formats dates like toUTCString" {
+    assert utc_string(1798131031) == "Thu, 24 Dec 2026 16:50:31 GMT"
+    assert utc_string(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+}

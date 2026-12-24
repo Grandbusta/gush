@@ -9,6 +9,10 @@ pub struct PnpmLock {
     pub lock: gush.lock.Lock
     /// Each project folder ("" for the root) with its dependencies as recorded.
     pub workspace_specs: Vec<(str, Map<str, str>)> = []
+    /// What was hoisted: (snapshot id, alias, public), for node_modules/.modules.yaml.
+    pub hoisted: Vec<(str, str, bool)> = []
+    /// Snapshots skipped for another platform.
+    pub skipped: Vec<str> = []
 }
 
 @derive(Show)
@@ -197,6 +201,7 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
             for c in node.children { e.deps.push(c.0.clone()) }
             index.insert(id.clone(), nodes.len())
             nodes.push(node)
+            if skipped { out.skipped.push(id.clone()) }
             if !skipped { out.lock.entries.push(move e) }
         }
     }
@@ -248,13 +253,13 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
 
     // Hoisting, as pnpm does: the shallowest dependency first, ties by id.
     if !set.hoist_pattern.is_empty() || !set.public_hoist_pattern.is_empty() {
-        hoist(mut out.lock.entries, nodes, index, ws_links, direct, root_aliases, set)
+        hoist(mut out.lock.entries, mut out.hoisted, nodes, index, ws_links, direct, root_aliases, set)
     }
     out
 }
 
 /// Workspace folders hoisted under their package names, found from the link targets.
-priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
+priv fn hoist(mut entries: Vec<gush.lock.Entry>, mut rec: Vec<(str, str, bool)>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
     let hoisted: Set<str> = root_aliases.clone()
     // Depth -1: workspace packages, then the projects' direct dependencies (first alias wins).
     let first: Vec<(str, str)> = []
@@ -265,7 +270,7 @@ priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, 
     for d in direct {
         if seen_alias.insert(d.0.clone()) { first.push(d.clone()) }
     }
-    hoist_children(mut entries, mut hoisted, first, nodes, index, set)
+    hoist_children(mut entries, mut rec, mut hoisted, first, nodes, index, set)
     // Breadth-first walk from the direct dependencies.
     let level: Vec<u64> = []
     let visited: Set<str> = []
@@ -281,7 +286,7 @@ priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, 
         let next: Vec<u64> = []
         for id in ids {
             let i = index.lookup(id) ?? 0
-            hoist_children(mut entries, mut hoisted, nodes[i].children, nodes, index, set)
+            hoist_children(mut entries, mut rec, mut hoisted, nodes[i].children, nodes, index, set)
             for c in nodes[i].children {
                 if index.lookup(c.1) is .Some(j) {
                     if !nodes[j].skipped && visited.insert(c.1.clone()) { next.push(j) }
@@ -292,7 +297,7 @@ priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, 
     }
 }
 
-priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut hoisted: Set<str>, children: [(str, str)], nodes: [Node], index: Map<str, u64>, set: Settings) {
+priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut rec: Vec<(str, str, bool)>, mut hoisted: Set<str>, children: [(str, str)], nodes: [Node], index: Map<str, u64>, set: Settings) {
     for c in children {
         let public = matches(set.public_hoist_pattern, c.0)
         if !public && !matches(set.hoist_pattern, c.0) { continue }
@@ -301,6 +306,7 @@ priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut hoisted: Set<str>,
         if index.lookup(c.1) is .Some(j) { if nodes[j].skipped { continue } }
         let _ = hoisted.insert(low)
         let p = if public { "node_modules/${c.0}" } else { "node_modules/.pnpm/node_modules/${c.0}" }
+        if !c.1.starts_with("link:") { rec.push((c.1.clone(), c.0.clone(), public)) }
         push_link(mut entries, p, c.0, c.1, nodes, index, false, false, "")
     }
 }

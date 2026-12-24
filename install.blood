@@ -74,6 +74,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let from_yarn1 = false
     let pnpm_set = gush.pnpmlock.Settings {}
     let pnpm_path = std.path.join(o.dir, "pnpm-lock.yaml")
+    let pnpm_layout = gush.pnpmmodules.Layout {}
+    let pnpm_lock_text = ""
     let lock = if std.sys.Fs.exists(lock_path)? {
         let text = std.sys.Fs.read(lock_path)?
         gush.lock.parse(text) catch {
@@ -104,6 +106,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             gush.pnpmlock.PnpmLockError { message } => fail InstallError { message }
         }
         ws_specs = pl.workspace_specs.clone()
+        pnpm_layout = gush.pnpmmodules.Layout { hoist_pattern: pnpm_set.hoist_pattern.clone(), public_hoist_pattern: pnpm_set.public_hoist_pattern.clone(), hoisted: pl.hoisted.clone(), skipped: pl.skipped.clone(), hoisted_linker: pnpm_set.hoisted_linker, max_dir_len: pnpm_set.max_dir_len, dev: !o.omit_dev, optional: !o.omit_optional }
+        pnpm_lock_text = std.text.from_utf8_slice(pnpm_text) ?? ""
         pl.lock.clone()
     } else if std.sys.Fs.exists(std.path.join(o.dir, "bun.lockb"))? {
         fail InstallError { message: "this project has Bun's old binary lockfile (bun.lockb). Run `bun install --save-text-lockfile` once to write bun.lock, then run gush again." }
@@ -267,6 +271,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         to_add.push(w.clone())
     }
     if to_add.is_empty() && sum.removed == 0 {
+        // pnpm's own records of the layout, so pnpm sees the project as installed.
+        if from_pnpm && !(std.sys.Fs.exists(std.path.join(modules, ".modules.yaml")) ?? false) { gush.pnpmmodules.write(o.dir, pnpm_lock_text, pnpm_layout)? }
         sum.up_to_date = true
         return sum
     }
@@ -581,6 +587,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     // 7. Remember what is installed, for the next run.
     std.sys.Fs.make_dir_all(modules)?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
+    if from_pnpm { gush.pnpmmodules.write(o.dir, pnpm_lock_text, pnpm_layout)? }
     sum
 }
 
