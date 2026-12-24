@@ -9,6 +9,7 @@ pub struct Layout {
     pub public_hoist_pattern: Vec<str> = []
     pub hoisted: Vec<(str, str, bool)> = []
     pub skipped: Vec<str> = []
+    pub locations: Vec<(str, str)> = []
     pub hoisted_linker: bool = false
     pub max_dir_len: u64 = 120
     pub dev: bool = true
@@ -105,7 +106,22 @@ pub fn render(l: Layout, regs: gush.registry.Registries, store: str, package_man
     let ids: Vec<str> = []
     for h in l.hoisted { if !ids.contains(h.0) { ids.push(h.0.clone()) } }
     ids.sort()
-    if ids.is_empty() {
+    if l.hoisted_linker {
+        let locs: Vec<str> = []
+        let by: Map<str, Vec<str>> = Map.new()
+        for x in l.locations {
+            if !by.contains(x.0) { locs.push(x.0.clone()) }
+            let v = by.lookup(x.0) ?? []
+            v.push(x.1.clone())
+            by.insert(x.0.clone(), v)
+        }
+        locs.sort()
+        if locs.is_empty() { out.push("hoistedLocations: {}\n") } else { out.push("hoistedLocations:\n") }
+        for k in locs {
+            out.push("  ${key(k)}:\n")
+            for p in by.lookup(k) ?? [] { out.push("    - ${val(p)}\n") }
+        }
+    } else if ids.is_empty() {
         out.push("hoistedDependencies: {}\n")
     } else {
         out.push("hoistedDependencies:\n")

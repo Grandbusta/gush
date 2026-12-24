@@ -106,7 +106,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             gush.pnpmlock.PnpmLockError { message } => fail InstallError { message }
         }
         ws_specs = pl.workspace_specs.clone()
-        pnpm_layout = gush.pnpmmodules.Layout { hoist_pattern: pnpm_set.hoist_pattern.clone(), public_hoist_pattern: pnpm_set.public_hoist_pattern.clone(), hoisted: pl.hoisted.clone(), skipped: pl.skipped.clone(), hoisted_linker: pnpm_set.hoisted_linker, max_dir_len: pnpm_set.max_dir_len, dev: !o.omit_dev, optional: !o.omit_optional }
+        pnpm_layout = gush.pnpmmodules.Layout { hoist_pattern: pnpm_set.hoist_pattern.clone(), public_hoist_pattern: pnpm_set.public_hoist_pattern.clone(), hoisted: pl.hoisted.clone(), skipped: pl.skipped.clone(), locations: pl.locations.clone(), hoisted_linker: pnpm_set.hoisted_linker, max_dir_len: pnpm_set.max_dir_len, dev: !o.omit_dev, optional: !o.omit_optional }
         pnpm_lock_text = std.text.from_utf8_slice(pnpm_text) ?? ""
         pl.lock.clone()
     } else if std.sys.Fs.exists(std.path.join(o.dir, "bun.lockb"))? {
@@ -477,7 +477,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     if from_pnpm {
         let known: Map<str, Vec<(str, str)>> = Map.new()
         for w in mut wants {
-            if !w.entry.link || !w.entry.has_bin || w.entry.bin_from.is_empty() { continue }
+            if !w.entry.has_bin || w.entry.bin_from.is_empty() || !w.entry.bins.is_empty() { continue }
             if known.get_view(w.entry.bin_from) is .Some(b) {
                 w.entry.bins = b.to_owned()
                 continue
