@@ -952,6 +952,19 @@ priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         for b in lock.pkgs[pk].bins { let _ = all_targets.insert("${pl.path}/${b.1}") }
     }
     out.bin_links = gush.berrylock.bin_links(lock, kept, all_targets)
+    // Each workspace's own commands go in its own node_modules/.bin (Yarn's location tree has
+    // the workspace folders as roots), over any dependency's command of the same name.
+    folders.for_each { wloc, wfolder =>
+        let wpk = lock.by_loc.lookup(wloc) ?? std.u64.MAX
+        if wpk != std.u64.MAX {
+            for b in lock.pkgs[wpk].bins {
+                if b.1.is_empty() { continue }
+                let target = std.path.normalize(if wfolder.is_empty() { b.1.clone() } else { "$wfolder/${b.1}" })
+                if !(std.sys.Fs.exists(std.path.join(o.dir, target)) ?? false) { continue }
+                out.bin_links.push((if wfolder.is_empty() { "node_modules/.bin" } else { "$wfolder/node_modules/.bin" }, b.0.clone(), target))
+            }
+        }
+    }
     out
 }
 
