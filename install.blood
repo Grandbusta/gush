@@ -70,6 +70,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let has_trusted = false
     let ws_specs: Vec<(str, Map<str, str>)> = []
     let bun_roots: Vec<(str, str)> = []
+    let from_pnpm = false
+    let pnpm_set = gush.pnpmlock.Settings {}
+    let pnpm_path = std.path.join(o.dir, "pnpm-lock.yaml")
     let lock = if std.sys.Fs.exists(lock_path)? {
         let text = std.sys.Fs.read(lock_path)?
         gush.lock.parse(text) catch {
@@ -87,13 +90,23 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         ws_specs = b.workspace_specs.clone()
         bun_roots = b.roots.clone()
         b.lock.clone()
+    } else if std.sys.Fs.exists(pnpm_path)? {
+        from_pnpm = true
+        pnpm_set = gush.pnpmlock.read_settings(o.dir)
+        let pnpm_text = std.sys.Fs.read(pnpm_path)?
+        let machine = gush.pnpmlock.Machine { os: node_platform(), cpu: node_arch(), libc: node_libc() }
+        let pl = gush.pnpmlock.parse(pnpm_text, o.dir, gush.registry.load_registries(o.dir), pnpm_set, machine) catch {
+            gush.pnpmlock.PnpmLockError { message } => fail InstallError { message }
+        }
+        ws_specs = pl.workspace_specs.clone()
+        pl.lock.clone()
     } else if std.sys.Fs.exists(std.path.join(o.dir, "bun.lockb"))? {
         fail InstallError { message: "this project has Bun's old binary lockfile (bun.lockb). Run `bun install --save-text-lockfile` once to write bun.lock, then run gush again." }
     } else {
         fail InstallError { message: "no package-lock.json or bun.lock in ${o.dir}. gush ci installs from an existing lockfile: run `gush install` (or `npm install`) once to create one." }
     }
-    let lock_name = if from_bun { "bun.lock" } else { "package-lock.json" }
-    let relock = if from_bun { "bun install" } else { "npm install" }
+    let lock_name = if from_bun { "bun.lock" } else if from_pnpm { "pnpm-lock.yaml" } else { "package-lock.json" }
+    let relock = if from_bun { "bun install" } else if from_pnpm { "pnpm install" } else { "npm install" }
 
     // npm ci refuses a lockfile that no longer matches package.json; so does gush.
     let manifest_path = std.path.join(o.dir, "package.json")
@@ -109,7 +122,10 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         std.json.Bad { .. } => false
     }
     if !read_ok { fail InstallError { message: "package.json is not valid JSON" } }
-    let drift = gush.lock.spec_mismatch(manifest_specs, lock.root_specs).replace("package-lock.json", lock_name)
+    // pnpm doesn't record peer dependencies of projects.
+    let root_locked = if from_pnpm { peers_as_deps(manifest_specs, lock.root_specs) } else { lock.root_specs.clone() }
+    if from_pnpm { manifest_specs = without_peers(manifest_specs) }
+    let drift = gush.lock.spec_mismatch(manifest_specs, root_locked).replace("package-lock.json", lock_name)
     // bun.lock also records each workspace's dependencies; check those too.
     for ws in ws_specs {
         if !drift.is_empty() || ws.0.is_empty() { continue }
@@ -122,7 +138,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let specs: Map<str, str> = Map.new()
         let _ok: Option<()> = try gush.lock.read_specs(std.json.Cursor.new(ws_text), mut specs)
-        let d = gush.lock.spec_mismatch(specs, ws.1).replace("package-lock.json", lock_name)
+        let ws_locked = if from_pnpm { peers_as_deps(specs, ws.1) } else { ws.1.clone() }
+        if from_pnpm { specs = without_peers(specs) }
+        let d = gush.lock.spec_mismatch(specs, ws_locked).replace("package-lock.json", lock_name)
         if !d.is_empty() { drift = "${ws.0}: $d" }
     }
     if !drift.is_empty() {
@@ -130,6 +148,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     // patchedDependencies (Bun) and pnpm.patchedDependencies: "name@version" -> patch file.
     let patches = read_patches(manifest_text)
+    for p in pnpm_set.patches { patches.push(p.clone()) }
     let used_patches: Set<str> = []
 
     // 1. Decide what belongs in node_modules.
@@ -443,13 +462,34 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
+    // pnpm's lockfile only says a package has commands: read them from its package.json.
+    if from_pnpm {
+        let known: Map<str, Vec<(str, str)>> = Map.new()
+        for w in mut wants {
+            if !w.entry.link || !w.entry.has_bin || w.entry.bin_from.is_empty() { continue }
+            if known.get_view(w.entry.bin_from) is .Some(b) {
+                w.entry.bins = b.to_owned()
+                continue
+            }
+            let found: Vec<(str, str)> = []
+            let pj = std.sys.Fs.read(std.path.join(std.path.join(o.dir, w.entry.bin_from), "package.json")) ?? []
+            let _r: Option<()> = try {
+                let c = std.json.Cursor.new(pj)
+                let name = c.str_or("name", "")?
+                if c.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, name, mut found)? }
+            }
+            known.insert(w.entry.bin_from.clone(), found.clone())
+            w.entry.bins = found
+        }
+    }
+
     // 5. Command shortcuts in node_modules/.bin, rebuilt so removed packages leave no
     //    dangling links behind.
     let bin_dirs: Set<str> = []
     bin_dirs.insert(std.path.join(modules, ".bin"))
     for w in wants {
         if !w.entry.bins.is_empty() {
-            bin_dirs.insert(std.path.join(std.path.join(o.dir, gush.lock.parent_modules_dir(w.entry.path)), ".bin"))
+            bin_dirs.insert(bin_dir_of(o.dir, w.entry))
         }
     }
     for d in bin_dirs.items_view() { remove_path(d)? }
@@ -521,6 +561,33 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     std.sys.Fs.make_dir_all(modules)?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
     sum
+}
+
+priv fn bin_dir_of(root: str, e: gush.lock.Entry) -> str {
+    if !e.bin_dir.is_empty() { return std.path.join(root, e.bin_dir) }
+    std.path.join(std.path.join(root, gush.lock.parent_modules_dir(e.path)), ".bin")
+}
+
+/// pnpm lists a project's auto-installed peers under `dependencies`: drop those entries
+/// (when package.json has them as peers with the same spec) before comparing.
+priv fn peers_as_deps(manifest: Map<str, str>, locked: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    locked.for_each { k, v =>
+        let keep = if k.starts_with("dependencies ") && !manifest.contains(k) {
+            let name_view: view str = k[13..]
+            (manifest.lookup("peerDependencies ${name_view.to_owned()}") ?? "\u{0}") != v
+        } else {
+            true
+        }
+        if keep { out.insert(k.clone(), v.clone()) }
+    }
+    out
+}
+
+priv fn without_peers(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    m.for_each { k, v => if !k.starts_with("peerDependencies ") { out.insert(k.clone(), v.clone()) } }
+    out
 }
 
 priv fn depends_on(specs: Map<str, str>, name: str) -> bool {
@@ -891,13 +958,17 @@ pub fn clean_rel(p: str) -> str {
 
 priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str, keep_first: bool) needs { std.sys.Fs, gush.store.Sys } fails { std.sys.IoError } {
     if cmd.is_empty() || cmd.contains("/") || cmd == ".." { return }
-    let bin_dir = std.path.join(std.path.join(root, gush.lock.parent_modules_dir(e.path)), ".bin")
+    let bin_dir = bin_dir_of(root, e)
     std.sys.Fs.make_dir_all(bin_dir)?
     let link = std.path.join(bin_dir, cmd)
     if keep_first && (std.sys.Fs.exists(link) ?? false) { return }
     remove_path(link)?
     // The folder the package sits in (an alias's folder is not its package name).
-    let rel = "../${gush.lock.name_from_path(e.path)}/${clean_rel(target)}"
+    let rel = if e.bin_dir.is_empty() {
+        "../${gush.lock.name_from_path(e.path)}/${clean_rel(target)}"
+    } else {
+        std.path.relative(bin_dir, std.path.join(std.path.join(root, e.path), clean_rel(target)))
+    }
     std.sys.Fs.symlink(rel, link)?
     gush.store.make_executable(std.path.join(bin_dir, rel))
 }

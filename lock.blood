@@ -30,6 +30,12 @@ pub struct Entry {
     pub optional_dependencies: Vec<(str, str)> = []
     pub peer_dependencies: Vec<(str, str)> = []
     pub peer_optional: Vec<str> = []
+    /// pnpm: the package has commands, but the lockfile doesn't list them (read from its
+    /// package.json once downloaded). On a link entry: the real package it points at.
+    pub has_bin: bool = false
+    pub bin_from: str = ""
+    /// pnpm: where this entry's commands are linked, when not next to it.
+    pub bin_dir: str = ""
 }
 
 /// A parsed lockfile.

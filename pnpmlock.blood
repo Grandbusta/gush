@@ -1,0 +1,467 @@
+namespace gush.pnpmlock
+
+/// pnpm's lockfile (`pnpm-lock.yaml`, format 9), turned into the entries of pnpm's own
+/// layout: every package once in `node_modules/.pnpm/<id>/node_modules/<name>` beside links
+/// to its dependencies, each project's direct dependencies linked into its node_modules, and
+/// the rest linked into `node_modules/.pnpm/node_modules` (pnpm's hoisting) so undeclared
+/// imports inside packages still resolve.
+pub struct PnpmLock {
+    pub lock: gush.lock.Lock
+    /// Each project folder ("" for the root) with its dependencies as recorded.
+    pub workspace_specs: Vec<(str, Map<str, str>)> = []
+}
+
+@derive(Show)
+pub struct PnpmLockError {
+    pub message: str
+}
+
+/// Settings that shape the layout, from pnpm-workspace.yaml, package.json and .npmrc.
+pub struct Settings {
+    pub hoist: bool = true
+    pub hoist_pattern: Vec<str> = ["*"]
+    pub public_hoist_pattern: Vec<str> = []
+    pub max_dir_len: u64 = 120
+    /// Packages allowed to run install scripts (`allowBuilds`, `onlyBuiltDependencies`).
+    pub builds: Vec<str> = []
+    pub has_builds: bool = false
+    pub hoisted_linker: bool = false
+    /// `patchedDependencies` from pnpm-workspace.yaml (pnpm 10+).
+    pub patches: Vec<(str, str)> = []
+}
+
+/// Where this machine is, to skip other platforms' packages as pnpm does.
+pub struct Machine {
+    pub os: str
+    pub cpu: str
+    pub libc: str
+}
+
+pub fn read_settings(dir: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings {}
+    let ws_text = std.sys.Fs.read(std.path.join(dir, "pnpm-workspace.yaml")) ?? []
+    if !ws_text.is_empty() {
+        let _r: Option<()> = try {
+            let doc = yaml.parse_bytes(ws_text)?
+            if doc.root_id() is .Some(root) {
+                if doc.get(root, "hoist") is .Some(h) { s.hoist = scalar(doc, h) != "false" }
+                if doc.get(root, "shamefullyHoist") is .Some(h) { if scalar(doc, h) == "true" { s.public_hoist_pattern = ["*"] } }
+                if doc.get(root, "hoistPattern") is .Some(h) { s.hoist_pattern = strs(doc, h) }
+                if doc.get(root, "publicHoistPattern") is .Some(h) { s.public_hoist_pattern = strs(doc, h) }
+                if doc.get(root, "nodeLinker") is .Some(h) { s.hoisted_linker = scalar(doc, h) == "hoisted" }
+                if doc.get(root, "virtualStoreDirMaxLength") is .Some(h) {
+                    s.max_dir_len = std.text.parse_u64(scalar(doc, h)) ?? 120
+                }
+                if doc.get(root, "onlyBuiltDependencies") is .Some(h) {
+                    s.has_builds = true
+                    for n in strs(doc, h) { s.builds.push(n.clone()) }
+                }
+                if doc.get(root, "patchedDependencies") is .Some(h) {
+                    for kv in pairs(doc, h) { s.patches.push((kv.0.clone(), scalar(doc, kv.1))) }
+                }
+                if doc.get(root, "allowBuilds") is .Some(h) {
+                    s.has_builds = true
+                    for kv in pairs(doc, h) { if scalar(doc, kv.1) == "true" { s.builds.push(kv.0.clone()) } }
+                }
+            }
+        }
+    }
+    let pj = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+    let _p: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        if c.opt_field("pnpm")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Object {
+                if p.opt_field("onlyBuiltDependencies")? is .Some(o) {
+                    s.has_builds = true
+                    gush.lock.read_strs(o, mut s.builds)?
+                }
+            }
+        }
+    }
+    let rc = std.sys.Fs.read_text(std.path.join(dir, ".npmrc")) ?? ""
+    for raw in rc.lines() {
+        let line = raw.trim()
+        if line == "shamefully-hoist=true" { s.public_hoist_pattern = ["*"] }
+        if line == "hoist=false" { s.hoist = false }
+        if line == "node-linker=hoisted" { s.hoisted_linker = true }
+    }
+    if !s.hoist { s.hoist_pattern = [] }
+    s
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    doc.as_str(id) ?? ""
+}
+
+priv fn strs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            out.push(scalar(doc, x))
+            c = doc.next_child(id, x)
+        }
+    } else if doc.kind(id) == yaml.NodeKind.Scalar {
+        out.push(scalar(doc, id))
+    }
+    out
+}
+
+/// The (key, value) pairs of a mapping, in order.
+priv fn pairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        out.push((scalar(doc, key), val))
+        k = doc.next_child(id, val)
+    }
+    out
+}
+
+priv fn field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str {
+    match doc.get(id, key) {
+        .Some(v) => scalar(doc, v)
+        .None => ""
+    }
+}
+
+/// One installed package (a snapshot).
+priv struct Node {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub children: Vec<(str, str)> = []
+    pub skipped: bool = false
+    pub has_bin: bool = false
+}
+
+pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings, m: Machine) -> PnpmLock needs { std.sys.Fs } fails { PnpmLockError } {
+    if set.hoisted_linker {
+        fail PnpmLockError { message: "this project uses pnpm's nodeLinker: hoisted, which gush doesn't install from pnpm-lock.yaml yet" }
+    }
+    let doc = yaml.parse_all_bytes(text) catch {
+        yaml.Error { line, msg, .. } => fail PnpmLockError { message: "pnpm-lock.yaml is not valid YAML (line $line: $msg)" }
+    }
+    // pnpm 11+ puts its own environment first; the project's lockfile is the last document.
+    let n_docs = doc.doc_count()
+    if n_docs == 0 { fail PnpmLockError { message: "pnpm-lock.yaml is empty" } }
+    let .Some(root) = doc.doc_root(n_docs - 1) else { fail PnpmLockError { message: "pnpm-lock.yaml is empty" } }
+    let version = field(doc, root, "lockfileVersion")
+    if !version.starts_with("9.") {
+        fail PnpmLockError { message: "pnpm-lock.yaml is format \"$version\"; gush reads format 9 (pnpm 9 and newer). Run `pnpm install` with a current pnpm to upgrade it." }
+    }
+    let out = PnpmLock { lock: gush.lock.Lock { version: 3 } }
+
+    // Packages: resolution and platform, by "name@version".
+    let pkg_ids: Map<str, yaml.NodeId> = Map.new()
+    if doc.get(root, "packages") is .Some(pk) {
+        for kv in pairs(doc, pk) { pkg_ids.insert(kv.0.clone(), kv.1) }
+    }
+    // Snapshots: one installed package each, with its resolved dependencies.
+    let nodes: Vec<Node> = []
+    let index: Map<str, u64> = Map.new()
+    if doc.get(root, "snapshots") is .Some(sn) {
+        for kv in pairs(doc, sn) {
+            let id = kv.0.clone()
+            let base = strip_parens(id)
+            let (name, version) = split_key(base)
+            let e = gush.lock.Entry { path: "", name: name.clone(), version: version.clone() }
+            let pid = pkg_ids.lookup(base)
+            let has_bin = false
+            if pid is .Some(p) {
+                read_resolution(doc, p, regs, mut e)?
+                if doc.get(p, "os") is .Some(x) { e.os = strs(doc, x) }
+                if doc.get(p, "cpu") is .Some(x) { e.cpu = strs(doc, x) }
+                if doc.get(p, "libc") is .Some(x) { e.libc = strs(doc, x) }
+                has_bin = field(doc, p, "hasBin") == "true"
+                let real_name = field(doc, p, "name")
+                if !real_name.is_empty() { e.name = real_name }
+                let real_version = field(doc, p, "version")
+                if !real_version.is_empty() { e.version = real_version }
+            } else {
+                fail PnpmLockError { message: "pnpm-lock.yaml: snapshot $id has no entry in packages" }
+            }
+            e.optional = field(doc, kv.1, "optional") == "true"
+            let skipped = !gush.install.allowed(e.os, m.os) || !gush.install.allowed(e.cpu, m.cpu) || (m.os == "linux" && !gush.install.allowed(e.libc, m.libc))
+            let dir = dir_name(id, set.max_dir_len)
+            e.path = "node_modules/.pnpm/$dir/node_modules/${e.name}"
+            e.has_install_script = set.has_builds && set.builds.contains(e.name)
+            let node = Node { id: id.clone(), name: e.name.clone(), path: e.path.clone(), skipped, has_bin }
+            for g in ["dependencies", "optionalDependencies"] {
+                if doc.get(kv.1, g) is .Some(deps) {
+                    for d in pairs(doc, deps) { node.children.push((d.0.clone(), ref_id(scalar(doc, d.1), d.0, ""))) }
+                }
+            }
+            for c in node.children { e.deps.push(c.0.clone()) }
+            index.insert(id.clone(), nodes.len())
+            nodes.push(node)
+            if !skipped { out.lock.entries.push(move e) }
+        }
+    }
+
+    // Projects: direct dependencies linked into each project's node_modules.
+    let direct: Vec<(str, str)> = []
+    let root_aliases: Set<str> = []
+    // Workspace packages (pnpm's hoist-workspace-packages): name -> link:<folder>.
+    let ws_links: Vec<(str, str)> = []
+    if doc.get(root, "importers") is .Some(im) {
+        for kv in pairs(doc, im) {
+            let folder = if kv.0 == "." { "" } else { kv.0.clone() }
+            if !folder.is_empty() {
+                let pj = std.sys.Fs.read(std.path.join(std.path.join(dir, folder), "package.json")) ?? []
+                let name_opt: Option<str> = try {
+                    let c = std.json.Cursor.new(pj)
+                    c.str_or("name", "")?
+                }
+                let name = name_opt ?? ""
+                if !name.is_empty() { ws_links.push((name, "link:$folder")) }
+            }
+            let specs: Map<str, str> = Map.new()
+            for g in ["dependencies", "devDependencies", "optionalDependencies"] {
+                let .Some(deps) = doc.get(kv.1, g) else { continue }
+                for d in pairs(doc, deps) {
+                    let alias = d.0.clone()
+                    specs.insert("$g $alias", field(doc, d.1, "specifier"))
+                    let target = ref_id(field(doc, d.1, "version"), alias, folder)
+                    direct.push((alias.clone(), target.clone()))
+                    if folder.is_empty() { let _ = root_aliases.insert(lower(alias)) }
+                    let p = if folder.is_empty() { "node_modules/$alias" } else { "$folder/node_modules/$alias" }
+                    push_link(mut out.lock.entries, p, alias, target, nodes, index, g == "devDependencies", g == "optionalDependencies", "")
+                }
+            }
+            if folder.is_empty() { out.lock.root_specs = specs.clone() }
+            out.workspace_specs.push((folder, specs))
+        }
+    }
+
+    // Each package's own dependencies, linked beside it.
+    for n in nodes {
+        if n.skipped { continue }
+        let modules = gush.lock.parent_modules_dir(n.path)
+        for c in n.children {
+            if c.0 == n.name { continue }
+            push_link(mut out.lock.entries, "$modules/${c.0}", c.0, c.1, nodes, index, false, false, "${n.path}/node_modules/.bin")
+        }
+    }
+
+    // Hoisting, as pnpm does: the shallowest dependency first, ties by id.
+    if !set.hoist_pattern.is_empty() || !set.public_hoist_pattern.is_empty() {
+        hoist(mut out.lock.entries, nodes, index, ws_links, direct, root_aliases, set)
+    }
+    out
+}
+
+/// Workspace folders hoisted under their package names, found from the link targets.
+priv fn hoist(mut entries: Vec<gush.lock.Entry>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
+    let hoisted: Set<str> = root_aliases.clone()
+    // Depth -1: workspace packages, then the projects' direct dependencies (first alias wins).
+    let first: Vec<(str, str)> = []
+    let seen_alias: Set<str> = []
+    for w in ws_links {
+        if seen_alias.insert(w.0.clone()) { first.push(w.clone()) }
+    }
+    for d in direct {
+        if seen_alias.insert(d.0.clone()) { first.push(d.clone()) }
+    }
+    hoist_children(mut entries, mut hoisted, first, nodes, index, set)
+    // Breadth-first walk from the direct dependencies.
+    let level: Vec<u64> = []
+    let visited: Set<str> = []
+    for d in direct {
+        if index.lookup(d.1) is .Some(i) {
+            if !nodes[i].skipped && visited.insert(d.1.clone()) { level.push(i) }
+        }
+    }
+    while !level.is_empty() {
+        let ids: Vec<str> = []
+        for i in level { ids.push(nodes[i].id.clone()) }
+        ids.sort()
+        let next: Vec<u64> = []
+        for id in ids {
+            let i = index.lookup(id) ?? 0
+            hoist_children(mut entries, mut hoisted, nodes[i].children, nodes, index, set)
+            for c in nodes[i].children {
+                if index.lookup(c.1) is .Some(j) {
+                    if !nodes[j].skipped && visited.insert(c.1.clone()) { next.push(j) }
+                }
+            }
+        }
+        level = next
+    }
+}
+
+priv fn hoist_children(mut entries: Vec<gush.lock.Entry>, mut hoisted: Set<str>, children: [(str, str)], nodes: [Node], index: Map<str, u64>, set: Settings) {
+    for c in children {
+        let public = matches(set.public_hoist_pattern, c.0)
+        if !public && !matches(set.hoist_pattern, c.0) { continue }
+        let low = lower(c.0)
+        if hoisted.contains(low) { continue }
+        if index.lookup(c.1) is .Some(j) { if nodes[j].skipped { continue } }
+        let _ = hoisted.insert(low)
+        let p = if public { "node_modules/${c.0}" } else { "node_modules/.pnpm/node_modules/${c.0}" }
+        push_link(mut entries, p, c.0, c.1, nodes, index, false, false, "")
+    }
+}
+
+/// pnpm's hoist patterns: `*` wildcards, `!` to exclude.
+pub fn matches(patterns: [str], name: str) -> bool {
+    let hit = false
+    for p in patterns {
+        if p.starts_with("!") {
+            let neg: view str = p[1..]
+            if glob(neg.to_owned(), name) { return false }
+        } else if glob(p, name) {
+            hit = true
+        }
+    }
+    hit
+}
+
+priv fn glob(p: str, s: str) -> bool {
+    if p == "*" { return true }
+    let parts: Vec<str> = []
+    for x in p.split("*") { parts.push(x.clone()) }
+    if parts.len() == 1 { return p == s }
+    let first = parts[0].clone()
+    let last = parts[parts.len() - 1].clone()
+    if !s.starts_with(first) || !s.ends_with(last) || s.len() < first.len() + last.len() { return false }
+    let at = first.len()
+    for i in 1..parts.len() - 1 {
+        let rest_view: view str = s[at..]
+        let rest = rest_view.to_owned()
+        let f = rest.find(parts[i]) ?? std.u64.MAX
+        if f == std.u64.MAX { return false }
+        at = at + f + parts[i].len()
+    }
+    at <= s.len() - last.len()
+}
+
+/// A link entry at `path` to the dependency `target` (a snapshot id, or `link:<folder>`).
+priv fn push_link(mut entries: Vec<gush.lock.Entry>, path: str, alias: str, target: str, nodes: [Node], index: Map<str, u64>, dev: bool, optional: bool, bin_dir: str) {
+    let e = gush.lock.Entry { path: path.clone(), name: alias.clone(), link: true, dev, optional, bin_dir: bin_dir.clone() }
+    if target.starts_with("link:") {
+        let folder_view: view str = target[5..]
+        e.resolved = folder_view.to_owned()
+        e.has_bin = true
+        e.bin_from = e.resolved.clone()
+    } else {
+        let .Some(i) = index.lookup(target) else { return }
+        if nodes[i].skipped { return }
+        e.resolved = nodes[i].path.clone()
+        e.has_bin = nodes[i].has_bin
+        if e.has_bin { e.bin_from = nodes[i].path.clone() }
+    }
+    entries.push(move e)
+}
+
+priv fn read_resolution(doc: yaml.Doc, p: yaml.NodeId, regs: gush.registry.Registries, mut e: gush.lock.Entry) fails { PnpmLockError } {
+    let .Some(r) = doc.get(p, "resolution") else { fail PnpmLockError { message: "pnpm-lock.yaml: ${e.name}@${e.version} has no resolution" } }
+    e.integrity = field(doc, r, "integrity")
+    let tarball = field(doc, r, "tarball")
+    let kind = field(doc, r, "type")
+    if kind == "git" {
+        let repo = field(doc, r, "repo")
+        let commit = field(doc, r, "commit")
+        e.resolved = if repo.starts_with("git+") || repo.starts_with("git:") { "$repo#$commit" } else { "git+$repo#$commit" }
+    } else if kind == "directory" {
+        fail PnpmLockError { message: "${e.name} comes from the local folder ${field(doc, r, "directory")}, which gush can't install from pnpm-lock.yaml yet" }
+    } else if !tarball.is_empty() {
+        if tarball.starts_with("file:") { fail PnpmLockError { message: "${e.name} comes from the local tarball $tarball, which gush can't install from pnpm-lock.yaml yet" } }
+        e.resolved = tarball
+    } else {
+        e.resolved = "${regs.base_for(e.name)}${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
+    }
+}
+
+/// pnpm's `refToRelative`: a dependency's reference as a snapshot id, or `link:<folder>`
+/// (relative to the project root) for workspace links.
+pub fn ref_id(reference: str, alias: str, folder: str) -> str {
+    if reference.starts_with("link:") {
+        let rel_view: view str = reference[5..]
+        let rel = rel_view.to_owned()
+        let joined = if folder.is_empty() { rel } else { "$folder/$rel" }
+        return "link:${std.path.normalize(joined)}"
+    }
+    if reference.starts_with("@") { return reference.clone() }
+    let at = reference.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX { return "$alias@$reference" }
+    let colon = reference.find(":") ?? std.u64.MAX
+    let paren = reference.find("(") ?? std.u64.MAX
+    if (colon == std.u64.MAX || at < colon) && (paren == std.u64.MAX || at < paren) { return reference.clone() }
+    "$alias@$reference"
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) }
+    std.text.from_utf8_slice(out) ?? s.clone()
+}
+
+priv fn strip_parens(id: str) -> str {
+    let p = id.find("(") ?? std.u64.MAX
+    if p == std.u64.MAX { return id.clone() }
+    let head: view str = id[..p]
+    head.to_owned()
+}
+
+/// "name@version" -> (name, version); scoped names keep their leading `@`.
+pub fn split_key(key: str) -> (str, str) {
+    let from = if key.starts_with("@") { 1 } else { 0 }
+    let tail_view: view str = key[from..]
+    let tail = tail_view.to_owned()
+    let at = tail.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX { return (key.clone(), "") }
+    let name_view: view str = key[..from + at]
+    let version_view: view str = key[from + at + 1..]
+    (name_view.to_owned(), version_view.to_owned())
+}
+
+/// pnpm's `depPathToFilename`: the folder under node_modules/.pnpm for a snapshot id.
+pub fn dir_name(dep_path: str, max_len: u64) -> str {
+    let s = dep_path.clone()
+    if s.starts_with("file:") {
+        let rest: view str = s[5..]
+        s = "file+${rest.to_owned()}"
+    } else if s.starts_with("/") {
+        let rest: view str = s[1..]
+        s = rest.to_owned()
+    }
+    for ch in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", "#"] { s = s.replace(ch, "+") }
+    if s.contains("(") {
+        if s.ends_with(")") {
+            let head: view str = s[..s.len() - 1]
+            s = head.to_owned()
+        }
+        s = s.replace(")(", "_").replace("(", "_").replace(")", "_")
+    }
+    let upper = false
+    for b in std.bytes.of_str(s) { if b >= 65u8 && b <= 90u8 { upper = true } }
+    if s.len() > max_len || (upper && !s.starts_with("file+")) {
+        let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))[..])
+        let short: view str = h[..32]
+        let head: view str = s[..std.num.min(s.len(), max_len - 33)]
+        return "${head.to_owned()}_${short.to_owned()}"
+    }
+    s
+}
+
+test "names folders like pnpm" {
+    assert dir_name("react@18.2.0", 120) == "react@18.2.0"
+    assert dir_name("@babel/core@7.0.0", 120) == "@babel+core@7.0.0"
+    assert dir_name("react-dom@18.2.0(react@18.2.0)", 120) == "react-dom@18.2.0_react@18.2.0"
+    assert dir_name("a@1.0.0(b@2.0.0)(c@3.0.0)", 120) == "a@1.0.0_b@2.0.0_c@3.0.0"
+}
+
+test "reads references like pnpm" {
+    assert ref_id("18.2.0", "react", "") == "react@18.2.0"
+    assert ref_id("18.2.0(react@18.2.0)", "react-dom", "") == "react-dom@18.2.0(react@18.2.0)"
+    assert ref_id("string-width@4.2.3", "string-width-cjs", "") == "string-width@4.2.3"
+    assert ref_id("@x/y@1.0.0", "z", "") == "@x/y@1.0.0"
+    assert ref_id("link:../../packages/shared", "@vue/shared", "packages/core") == "link:packages/shared"
+    assert split_key("@babel/core@7.0.0").0 == "@babel/core"
+    assert split_key("react@18.2.0").1 == "18.2.0"
+    assert matches(["*eslint*", "!eslint-x"], "@typescript-eslint/parser")
+    assert !matches(["*eslint*", "!eslint-x"], "eslint-x")
+}

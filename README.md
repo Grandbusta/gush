@@ -135,7 +135,19 @@ exactly what `bun.lock` pins, in the same layout Bun uses, and never change it (
 and `trustedDependencies` (only those packages run install scripts) work as in Bun. On OpenCode,
 Gush installs the same 1,700+ packages as Bun with identical file contents, patches included.
 
-`patchedDependencies` (and pnpm's `pnpm.patchedDependencies`) also apply in npm projects.
+## pnpm projects
+
+In a project with `pnpm-lock.yaml` (format 9, from pnpm 9 and newer) and no `package-lock.json`,
+`gush install` and `gush ci` build pnpm's own layout from it: each package once under
+`node_modules/.pnpm`, linked into the projects that depend on it, with pnpm's hoisting into
+`node_modules/.pnpm/node_modules`. Install scripts run only for `allowBuilds` /
+`onlyBuiltDependencies`, and `hoist`, `hoistPattern`, `publicHoistPattern` and
+`shamefullyHoist` are honored. On vuejs/core the result is identical to pnpm's: the same 492
+packages (folder names and file contents), 1,280 links and 154 commands, about 4× faster with a
+warm cache. To change dependencies, use `pnpm add` / `pnpm remove`.
+
+`patchedDependencies` (Bun's, `pnpm.patchedDependencies`, and pnpm-workspace.yaml's) also apply
+in npm projects.
 
 ## Proxies, registries and certificates
 
