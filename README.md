@@ -3,15 +3,15 @@
 **Fast npm installs from a shared store.** Gush installs, adds and removes packages like npm
 and writes the same `package-lock.json`, but downloads each package once per machine, clones
 it into `node_modules` instead of copying, and only touches what changed since the last
-install. With a warm cache it's 14–27× faster than npm, 7–11× faster than pnpm and 3–16×
-faster than bun, and a second project costs about 10 MB of disk instead of 500.
+install. With a warm cache it's 13× faster than npm, 6× faster than pnpm and 3× faster than
+bun, and a second project costs about 10 MB of disk instead of 500.
 
 It's written in [Blood](https://github.com/anomalyco/blood) and ships as a single ~2.8 MB binary.
 It's a community project and not affiliated with Anomaly.
 
 ```console
 $ gush install
-Installed 403 packages in 284ms: 403 from store, 117 skipped for other platforms
+Installed 403 packages in 293ms: 403 from store, 117 skipped for other platforms
 
 $ gush install
 Already up to date: 403 packages (2ms)
@@ -26,16 +26,16 @@ Installing a Next.js app (403 packages):
 
 | | npm | Yarn | pnpm | bun | **Gush** |
 |---|---:|---:|---:|---:|---:|
-| Warm cache | 3.98 s | 3.26 s | 1.90 s | 0.91 s | **0.28 s** |
-| Nothing changed | 0.37 s | 0.16 s | 0.29 s | 0.03 s | **0.02 s** |
-| Cold (download everything) | 82.9 s | 264 s | 53.4 s | 55.3 s | **48.2 s** |
+| Warm cache | 3.94 s | 3.50 s | 1.88 s | 0.89 s | **0.29 s** |
+| Nothing changed | 0.24 s | 0.14 s | 0.25 s | 0.03 s | **0.02 s** |
 | Disk used by 3 projects | 1.6 GB | 1.6 GB | 63 MB | 30 MB | **30 MB** |
 
-**With a warm cache, Gush is 14× faster than npm, 11× faster than Yarn, 7× faster than pnpm
+**With a warm cache, Gush is 13× faster than npm, 12× faster than Yarn, 6× faster than pnpm
 and 3× faster than bun.**
 
-<sub>Apple Silicon Mac, npm 10.8, Yarn 1.22, pnpm 10.20, bun 1.2; each tool with its own cache,
-best of 3 runs (cold: 1 run). Cold times depend mostly on your network.</sub>
+<sub>Apple Silicon Mac, Node 26.15, npm 11.21, Yarn 1.22, pnpm 10.20, bun 1.2; each tool with
+its own cache, best of 3 runs. First-time installs (downloading everything) depend mostly on
+your network and are about even across npm, pnpm, bun and Gush.</sub>
 
 ## Install
 
