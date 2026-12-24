@@ -53,9 +53,10 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
     if n.dev { fields.push("${q("dev")}: true") }
     if n.optional { fields.push("${q("optional")}: true") }
     if n.dev_optional { fields.push("${q("devOptional")}: true") }
+    if n.peer { fields.push("${q("peer")}: true") }
     if n.has_install_script { fields.push("${q("hasInstallScript")}: true") }
     push_map(mut fields, "dependencies", n.deps, depth)
-    push_map(mut fields, "bin", n.bins, depth)
+    push_map(mut fields, "bin", bin_paths(n.bins), depth)
     push_map(mut fields, "optionalDependencies", n.optional_deps, depth)
     push_map(mut fields, "peerDependencies", n.peer_deps, depth)
     if !n.peer_optional.is_empty() {
@@ -67,7 +68,15 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
     }
     if !n.os.is_empty() { fields.push("${q("os")}: ${array(quoted(n.os), depth + 1)}") }
     if !n.cpu.is_empty() { fields.push("${q("cpu")}: ${array(quoted(n.cpu), depth + 1)}") }
+    if !n.libc.is_empty() { fields.push("${q("libc")}: ${array(quoted(n.libc), depth + 1)}") }
     object(fields, depth)
+}
+
+/// Bin paths as npm writes them: normalized, without a leading `./`.
+priv fn bin_paths(bins: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in bins { out.push((b.0.clone(), std.path.normalize(b.1))) }
+    out
 }
 
 priv fn quoted(xs: [str]) -> Vec<str> {

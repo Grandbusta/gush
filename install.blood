@@ -90,6 +90,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let skipped: Vec<str> = []
     let platform = node_platform()
     let arch = node_arch()
+    let libc = node_libc()
     for locked in lock.entries {
         let e = locked.clone()
         if e.in_bundle { continue }
@@ -102,7 +103,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         if o.omit_dev && e.dev { continue }
         if o.omit_optional && e.optional { continue }
         if o.omit_dev && o.omit_optional && e.dev_optional { continue }
-        if !allowed(e.os, platform) || !allowed(e.cpu, arch) {
+        if !allowed(e.os, platform) || !allowed(e.cpu, arch) || (platform == "linux" && !allowed(e.libc, libc)) {
             sum.skipped_platform += 1
             skipped.push(e.path.clone())
             continue
@@ -540,6 +541,19 @@ pub fn node_platform() -> str {
         .Windows => "win32"
         _ => "unknown"
     }
+}
+
+/// The C library on Linux, as npm names it: `musl` when its loader is present, else `glibc`
+/// (empty elsewhere; npm checks `libc` only on Linux).
+pub fn node_libc() -> str needs { std.sys.Fs } {
+    if node_platform() != "linux" { return "" }
+    for dir in ["/lib", "/usr/lib", "/lib64"] {
+        let names = std.sys.Fs.list(dir) ?? []
+        for e in names {
+            if e.name.starts_with("ld-musl-") { return "musl" }
+        }
+    }
+    "glibc"
 }
 
 /// Node's name for this CPU (`process.arch`).

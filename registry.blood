@@ -14,6 +14,8 @@ pub struct Manifest {
     pub bins: Vec<(str, str)> = []
     pub os: Vec<str> = []
     pub cpu: Vec<str> = []
+    /// Linux C library (`glibc`, `musl`).
+    pub libc: Vec<str> = []
     pub has_install_script: bool = false
     pub deprecated: bool = false
 }
@@ -170,6 +172,46 @@ priv fn fresh(path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
     now_ns - st.modified.ns < FRESH_NS
 }
 
+/// The `libc` field of one published version, from its full per-version document (the
+/// abbreviated packument leaves it out). Published versions never change, so the answer is
+/// cached for good.
+pub fn version_libc(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, version: str) -> Vec<str> needs { http.Client, std.sys.Fs } {
+    let path = std.path.join(dir, "${cache_name(name)}@$version.libc")
+    if std.sys.Fs.exists(path) ?? false {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let out: Vec<str> = []
+        for l in text.lines() { if !l.trim().is_empty() { out.push(l.trim()) } }
+        return out
+    }
+    let url = "${regs.packument_url(name)}/$version"
+    let r = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
+    let h = gush.npmrc.header_for(auth, url)
+    let req = if h.is_empty() { r } else {
+        match try r.clone().with_header("authorization", h) {
+            .Ok(a) => a
+            .Err(_) => r
+        }
+    }
+    let got = try http.Client.execute(req)
+    let out: Vec<str> = []
+    match move got {
+        .Ok(resp) => {
+            if resp.status != 200 { return out }
+            let _r: Option<()> = try {
+                let c = std.json.Cursor.new(resp.body)
+                read_list(c, "libc", mut out)?
+            }
+            let _saved: Option<()> = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(std.text.join(out.clone(), "\n")))?
+            }
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
 /// The dist-tags of a packument (`latest`, `next`, ...).
 pub fn Packument.tag(p: Packument, tag: str) -> str {
     let found = try {
@@ -302,6 +344,7 @@ pub fn read_manifest(v: std.json.Cursor, name: str, version: str) -> Manifest fa
     }
     read_list(v, "os", mut m.os)?
     read_list(v, "cpu", mut m.cpu)?
+    read_list(v, "libc", mut m.libc)?
     m.has_install_script = v.bool_or("hasInstallScript", false)?
     if !m.has_install_script {
         // Full package.json documents: install scripts are listed directly.

@@ -35,10 +35,13 @@ pub struct Node {
     pub bins: Vec<(str, str)> = []
     pub os: Vec<str> = []
     pub cpu: Vec<str> = []
+    pub libc: Vec<str> = []
     pub has_install_script: bool = false
     pub dev: bool = false
     pub optional: bool = false
     pub dev_optional: bool = false
+    /// In the tree only through peer dependencies (npm's `peer` flag).
+    pub peer: bool = false
     /// Which override rule set applies to this package's dependencies (index into
     /// `Tree.ov_ctx`).
     pub ov: u64 = 0
@@ -232,8 +235,35 @@ pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.En
             }
         }
     }
+    // npm records `libc` for Linux-only packages; the abbreviated metadata lacks it, so look
+    // it up from the per-version documents, in parallel.
+    fill_libc(mut t, regs, auth)
     compute_flags(mut t)
     t
+}
+
+priv fn fill_libc(mut t: Tree, regs: gush.registry.Registries, auth: gush.npmrc.Auth) needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let want: Vec<u64> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i].clone()
+        if n.source || n.link || !n.libc.is_empty() || !n.os.contains("linux") { continue }
+        if !n.resolved.starts_with("https://") && !n.resolved.starts_with("http://") { continue }
+        want.push(i)
+    }
+    if want.is_empty() { return }
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    for i in want {
+        names.push(t.nodes[i].pkg_name.clone())
+        versions.push(t.nodes[i].version.clone())
+    }
+    let cache = gush.registry.cache_dir()
+    let found = std.tasks.for_n_bounded(want.len(), 24) { k =>
+        gush.registry.version_libc(regs, auth, cache, names[k], versions[k])
+    }
+    for k in 0..want.len() {
+        t.nodes[want[k]].libc = found[k].clone()
+    }
 }
 
 /// npm's processing order: shallower folders first, then by path.
@@ -465,6 +495,7 @@ priv fn place_edge(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str
         bins: m.bins.clone(),
         os: m.os.clone(),
         cpu: m.cpu.clone(),
+        libc: m.libc.clone(),
         has_install_script: m.has_install_script,
     }
     n.path = settle(t, n.peer_deps, loc, from.path, r.name)
@@ -569,7 +600,7 @@ priv fn manifest_node(m: gush.registry.Manifest, path: str, name: str, resolved:
         path: path.clone(), name: name.clone(), pkg_name: m.name.clone(), version: m.version.clone(),
         resolved: resolved.clone(), integrity: integrity.clone(),
         deps: m.deps.clone(), optional_deps: m.optional_deps.clone(), peer_deps: m.peer_deps.clone(),
-        peer_optional: m.peer_optional.clone(), bins: m.bins.clone(), os: m.os.clone(), cpu: m.cpu.clone(),
+        peer_optional: m.peer_optional.clone(), bins: m.bins.clone(), os: m.os.clone(), cpu: m.cpu.clone(), libc: m.libc.clone(),
         has_install_script: m.has_install_script,
     }
 }
@@ -655,6 +686,7 @@ priv fn node_from_entry(e: gush.lock.Entry, path: str, name: str) -> Node {
         bins: e.bins.clone(),
         os: e.os.clone(),
         cpu: e.cpu.clone(),
+        libc: e.libc.clone(),
         has_install_script: e.has_install_script,
     }
 }
@@ -682,6 +714,38 @@ priv fn compute_flags(mut t: Tree) {
         t.nodes[i].optional = flags.1
         t.nodes[i].dev_optional = flags.2
     }
+    // npm's `peer`: reachable only along paths that cross a peer dependency.
+    let direct = reach_without_peers(t)
+    for i in 0..n {
+        if t.nodes[i].source || t.nodes[i].link { continue }
+        t.nodes[i].peer = !direct.contains(i)
+    }
+}
+
+/// Nodes reachable from the project and workspaces without following peer edges.
+priv fn reach_without_peers(t: Tree) -> Set<u64> {
+    let seen: Set<u64> = []
+    let stack: Vec<u64> = []
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for e in t.edges {
+        let regular = e.kind == Kind.Prod || e.kind == Kind.Dev || e.kind == Kind.Optional
+        if !regular { continue }
+        if t.nodes[e.from].source {
+            stack.push(e.to)
+        } else {
+            let list = out.lookup(e.from) ?? []
+            list.push(e.to)
+            out.insert(e.from, list)
+        }
+    }
+    while (try stack.pop()).ok() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if out.get_view(i) is .Some(next) {
+            let nx = next.to_owned()
+            for j in nx { stack.push(j) }
+        }
+    }
+    seen
 }
 
 /// Nodes reachable from the project and workspaces: from their dev edges (`from_dev`) or

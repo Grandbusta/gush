@@ -22,6 +22,7 @@ pub struct Entry {
     pub bins: Vec<(str, str)> = []
     pub os: Vec<str> = []
     pub cpu: Vec<str> = []
+    pub libc: Vec<str> = []
     /// Names this package depends on (regular, optional and peer).
     pub deps: Vec<str> = []
     /// The ranges behind `deps`, per group.
@@ -109,6 +110,9 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
         }
         if v.opt_field("cpu")? is .Some(c) {
             read_strs(c, mut e.cpu)?
+        }
+        if v.opt_field("libc")? is .Some(l) {
+            read_strs(l, mut e.libc)?
         }
         for group in ["dependencies", "optionalDependencies", "peerDependencies"] {
             if v.opt_field(group)? is .Some(d) {
