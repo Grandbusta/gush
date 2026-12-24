@@ -153,7 +153,7 @@ priv fn hardlink_tree(src: str, dst: str) -> bool needs { std.sys.Fs } fails { s
     true
 }
 
-priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst)?
     for e in std.sys.Fs.list(src)? {
         let from = std.path.join(src, e.name)

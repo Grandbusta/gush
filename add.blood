@@ -34,6 +34,16 @@ pub struct Outcome {
 pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
     let out = Outcome {}
     let dir = req.opts.dir.clone()
+    // A Bun project (bun.lock, no package-lock.json): install exactly what bun.lock pins.
+    // Changing it stays Bun's job.
+    let has_npm_lock = std.sys.Fs.exists(std.path.join(dir, "package-lock.json"))?
+    if !has_npm_lock && std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? {
+        if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
+            fail err("this project is locked with bun.lock, which gush installs from but doesn't change yet. Use `bun add` / `bun remove` / `bun update`, then `gush install`.")
+        }
+        out.summary = gush.install.run(req.opts)?
+        return out
+    }
     let manifest_path = std.path.join(dir, "package.json")
     if !std.sys.Fs.exists(manifest_path)? {
         fail gush.install.InstallError { message: "no package.json in $dir (run `npm init -y` to create one)" }
@@ -209,7 +219,18 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 /// Makes sure the store holds the git dependency `resolved` (`<base>#<commit>`), packed the
 /// way npm packs it (running its `prepare` script first, if any), and answers its manifest.
 pub fn git_to_store(resolved: str, store: str, scratch: str) -> gush.registry.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
-    let key = gush.sources.git_key(resolved)
+    git_to_store_as(resolved, store, scratch, false)?
+}
+
+/// The store key of a git dependency; `whole` keeps every file of the repository, as Bun
+/// installs them (npm packs them like a published package).
+pub fn git_store_key(resolved: str, whole: bool) -> str {
+    let k = gush.sources.git_key(resolved)
+    if whole { "$k-whole" } else { k }
+}
+
+pub fn git_to_store_as(resolved: str, store: str, scratch: str, whole: bool) -> gush.registry.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
+    let key = git_store_key(resolved, whole)
     if gush.store.has(store, key) {
         let text = std.sys.Fs.read(std.path.join(gush.store.package_dir(store, key), "package.json")) catch {
             std.sys.IoError { .. } => fail gush.sources.SourceError { message: "store copy of $resolved has no package.json" }
@@ -219,8 +240,12 @@ pub fn git_to_store(resolved: str, store: str, scratch: str) -> gush.registry.Ma
     }
     let (g, sha) = gush.sources.parse_resolved_git(resolved)?
     let raw = gush.sources.git_files(g, sha, scratch)?
-    let files = if gush.sources.has_prepare(raw) { prepare_checkout(raw, scratch, resolved)? } else { raw }
-    let packed = gush.packlist.select(files)
+    let packed = if whole {
+        raw
+    } else {
+        let files = if gush.sources.has_prepare(raw) { prepare_checkout(raw, scratch, resolved)? } else { raw }
+        gush.packlist.select(files)
+    }
     let m = gush.sources.manifest_of(packed, resolved)?
     let stored = try gush.store.put(store, key, packed, std.sys.Clock.now())
     if stored is .Err(_) { fail gush.sources.SourceError { message: "could not write $resolved to the store" } }

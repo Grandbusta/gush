@@ -49,7 +49,13 @@ const STATE_FILE: str = ".gush-state"
 /// One package to place, with its store key.
 priv struct Want {
     pub entry: gush.lock.Entry
+    /// The store key placed: the download's key, or for a patched package a key of its own.
     pub key: str
+    /// The store key of the download (equals `key` unless patched).
+    pub fetch_key: str = ""
+    /// The patch file to apply (absolute), if any.
+    pub patch: str = ""
+    pub patch_rel: str = ""
 }
 
 /// Installs the project at `o.dir` from its `package-lock.json`, like `npm ci`, but
@@ -58,14 +64,36 @@ priv struct Want {
 pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let sum = Summary {}
     let lock_path = std.path.join(o.dir, "package-lock.json")
-    if !std.sys.Fs.exists(lock_path)? {
-        fail InstallError { message: "no package-lock.json in ${o.dir}. gush ci installs from an existing lockfile: run `npm install` once to create it." }
+    let bun_path = std.path.join(o.dir, "bun.lock")
+    let from_bun = false
+    let trusted: Vec<str> = []
+    let has_trusted = false
+    let ws_specs: Vec<(str, Map<str, str>)> = []
+    let bun_roots: Vec<(str, str)> = []
+    let lock = if std.sys.Fs.exists(lock_path)? {
+        let text = std.sys.Fs.read(lock_path)?
+        gush.lock.parse(text) catch {
+            gush.lock.LockError.Unsupported { version } => fail InstallError { message: "package-lock.json is version $version; gush needs version 2 or 3 (npm 7 or newer writes them). Run `npm install --lockfile-version 3` to upgrade it." },
+            gush.lock.LockError.Json { at, expected } => fail InstallError { message: "package-lock.json is not valid JSON (at byte $at, expected $expected)" },
+        }
+    } else if std.sys.Fs.exists(bun_path)? {
+        from_bun = true
+        let bun_text = std.sys.Fs.read(bun_path)?
+        let b = gush.bunlock.parse(bun_text, gush.registry.load_registries(o.dir)) catch {
+            gush.bunlock.BunLockError { message } => fail InstallError { message }
+        }
+        trusted = b.trusted.clone()
+        has_trusted = b.has_trusted
+        ws_specs = b.workspace_specs.clone()
+        bun_roots = b.roots.clone()
+        b.lock.clone()
+    } else if std.sys.Fs.exists(std.path.join(o.dir, "bun.lockb"))? {
+        fail InstallError { message: "this project has Bun's old binary lockfile (bun.lockb). Run `bun install --save-text-lockfile` once to write bun.lock, then run gush again." }
+    } else {
+        fail InstallError { message: "no package-lock.json or bun.lock in ${o.dir}. gush ci installs from an existing lockfile: run `gush install` (or `npm install`) once to create one." }
     }
-    let text = std.sys.Fs.read(lock_path)?
-    let lock = gush.lock.parse(text) catch {
-        gush.lock.LockError.Unsupported { version } => fail InstallError { message: "package-lock.json is version $version; gush needs version 2 or 3 (npm 7 or newer writes them). Run `npm install --lockfile-version 3` to upgrade it." },
-        gush.lock.LockError.Json { at, expected } => fail InstallError { message: "package-lock.json is not valid JSON (at byte $at, expected $expected)" },
-    }
+    let lock_name = if from_bun { "bun.lock" } else { "package-lock.json" }
+    let relock = if from_bun { "bun install" } else { "npm install" }
 
     // npm ci refuses a lockfile that no longer matches package.json; so does gush.
     let manifest_path = std.path.join(o.dir, "package.json")
@@ -81,10 +109,28 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         std.json.Bad { .. } => false
     }
     if !read_ok { fail InstallError { message: "package.json is not valid JSON" } }
-    let drift = gush.lock.spec_mismatch(manifest_specs, lock.root_specs)
-    if !drift.is_empty() {
-        fail InstallError { message: "package.json and package-lock.json are out of sync: $drift.\nRun `npm install` to update the lockfile, then run gush again." }
+    let drift = gush.lock.spec_mismatch(manifest_specs, lock.root_specs).replace("package-lock.json", lock_name)
+    // bun.lock also records each workspace's dependencies; check those too.
+    for ws in ws_specs {
+        if !drift.is_empty() || ws.0.is_empty() { continue }
+        let ws_manifest = std.path.join(std.path.join(o.dir, ws.0), "package.json")
+        let ws_text = std.sys.Fs.read(ws_manifest) catch {
+            std.sys.IoError { .. } => {
+                drift = "${ws.0} is a workspace in bun.lock but has no package.json"
+                continue
+            }
+        }
+        let specs: Map<str, str> = Map.new()
+        let _ok: Option<()> = try gush.lock.read_specs(std.json.Cursor.new(ws_text), mut specs)
+        let d = gush.lock.spec_mismatch(specs, ws.1).replace("package-lock.json", lock_name)
+        if !d.is_empty() { drift = "${ws.0}: $d" }
     }
+    if !drift.is_empty() {
+        fail InstallError { message: "package.json and $lock_name are out of sync: $drift.\nRun `$relock` to update the lockfile, then run gush again." }
+    }
+    // patchedDependencies (Bun) and pnpm.patchedDependencies: "name@version" -> patch file.
+    let patches = read_patches(manifest_text)
+    let used_patches: Set<str> = []
 
     // 1. Decide what belongs in node_modules.
     let wants: Vec<Want> = []
@@ -96,6 +142,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     for locked in lock.entries {
         let e = locked.clone()
         if e.in_bundle { continue }
+        // Bun runs install scripts only for trustedDependencies.
+        if from_bun && has_trusted { e.has_install_script = !e.link && trusted.contains(e.name) }
         if e.resolved.is_empty() && !e.link && !e.version.is_empty() {
             // Some lockfiles leave out `resolved` for registry packages.
             e.resolved = registry_url(e.name, e.version)
@@ -113,7 +161,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let key = if e.link {
             "link:${e.resolved}"
         } else if is_git_resolved(e.resolved) {
-            gush.sources.git_key(e.resolved)
+            gush.add.git_store_key(e.resolved, from_bun)
         } else if !e.integrity.is_empty() {
             let i = gush.integrity.parse(e.integrity) catch {
                 gush.integrity.BadIntegrity { text } => fail InstallError { message: "${e.path}: unreadable integrity \"$text\"" }
@@ -125,12 +173,43 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         } else {
             fail InstallError { message: "${e.path} comes from \"${e.resolved}\", which gush can't install (no integrity hash for a local file)" }
         }
-        desired.insert(e.path.clone(), key.clone())
-        wants.push(Want { entry: e.clone(), key })
+        let fetch_key = key.clone()
+        let final_key = key.clone()
+        let (patch_id, patch_rel) = if e.link { ("", "") } else { patch_for(patches, e.name, e.version) }
+        let patch_abs = ""
+        if !patch_rel.is_empty() {
+            patch_abs = std.path.join(std.sys.Fs.resolve(o.dir) ?? o.dir.clone(), patch_rel)
+            let data = std.sys.Fs.read(patch_abs) catch {
+                std.sys.IoError { .. } => fail InstallError { message: "${e.name}@${e.version}: patch file $patch_rel (from patchedDependencies) is missing" }
+            }
+            let h = std.enc.hex_str(std.crypto.sha256(data)[..])
+            let short: view str = h[..16]
+            final_key = "$key-patch-${short.to_owned()}"
+            let _ = used_patches.insert(patch_id)
+        }
+        desired.insert(e.path.clone(), final_key.clone())
+        wants.push(Want { entry: e.clone(), key: final_key, fetch_key, patch: patch_abs, patch_rel })
+    }
+    for p in patches {
+        if !used_patches.contains(p.0) { sum.warnings.push("patchedDependencies: ${p.0} matches no installed package; ${p.1} was not applied") }
     }
     // Nothing goes inside a package that was skipped, and optional packages that nothing kept
     // depends on go too (they were only there for a package this machine can't use).
-    prune_orphans(mut wants, mut desired, skipped, lock, mut sum)
+    if from_bun {
+        // Like Bun: only what the project and its workspaces reach through packages this
+        // machine installs (bun.lock also lists, e.g., the deps of other platforms' packages).
+        let reached = reachable(wants, desired, bun_roots)
+        let before = wants.len()
+        wants.retain { w => w.entry.link || reached.contains(w.entry.path) }
+        let kept: Set<str> = []
+        for w in wants { let _ = kept.insert(w.entry.path.clone()) }
+        let gone: Vec<str> = []
+        for p in desired.keys_view() { if !kept.contains(p) { gone.push(p.clone()) } }
+        for p in gone { desired.remove(p) }
+        sum.skipped_platform += before - wants.len()
+    } else {
+        prune_orphans(mut wants, mut desired, skipped, lock, mut sum)
+    }
     sum.total = wants.len()
 
     // 2. Compare with what the last install left behind.
@@ -192,10 +271,10 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let scratch = gush.add.scratch_dir()
     let git_done: Set<str> = []
     for w in to_add {
-        if !is_git_resolved(w.entry.resolved) || git_done.contains(w.key) { continue }
-        let _ = git_done.insert(w.key.clone())
-        if gush.store.has(store, w.key) { continue }
-        let _m = gush.add.git_to_store(w.entry.resolved, store, scratch) catch {
+        if !is_git_resolved(w.entry.resolved) || git_done.contains(w.fetch_key) { continue }
+        let _ = git_done.insert(w.fetch_key.clone())
+        if gush.store.has(store, w.fetch_key) { continue }
+        let _m = gush.add.git_to_store_as(w.entry.resolved, store, scratch, from_bun) catch {
             gush.sources.SourceError { message } => {
                 if w.entry.optional {
                     sum.warnings.push("skipped optional ${w.entry.name}: $message")
@@ -220,22 +299,23 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     for wi in 0..to_add.len() {
         let w = to_add[wi].clone()
         if w.entry.link { continue }
-        let fetch_here = !queued.contains(w.key) && !gush.store.has(store, w.key)
-        if fetch_here { queued.insert(w.key.clone()) }
+        let fetch_here = !queued.contains(w.fetch_key) && !gush.store.has(store, w.fetch_key)
+        if fetch_here { queued.insert(w.fetch_key.clone()) }
         let src = if prebuilt.contains(w.entry.path) {
             gush.store.built_dir(store, side_keys.lookup(w.entry.path) ?? "")
         } else {
             gush.store.package_dir(store, w.key)
         }
         let top = w.entry.depth() == 1
-        let in_store = !fetch_here && !queued.contains(w.key)
-        let place_here = top && (fetch_here || in_store)
+        let in_store = !fetch_here && !queued.contains(w.fetch_key)
+        // Patched packages are placed after their patched copy is made (below).
+        let place_here = top && (fetch_here || in_store) && (w.patch.is_empty() || prebuilt.contains(w.entry.path))
         if !fetch_here && !place_here { continue }
         jobs.push(FetchJob {
             url: w.entry.resolved.clone(),
             auth: gush.npmrc.header_for(auth, w.entry.resolved),
             integrity: w.entry.integrity.clone(),
-            key: w.key.clone(),
+            key: w.fetch_key.clone(),
             label: "${w.entry.name}@${w.entry.version}",
             bins: w.entry.bins.clone(),
             store: store.clone(),
@@ -288,6 +368,34 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
+    // 3b. Patched packages: a patched copy of the download, kept in the store under its own
+    //     key (the download stays untouched for projects that don't patch it).
+    let patched_done: Set<str> = []
+    for w in to_add {
+        if w.patch.is_empty() || patched_done.contains(w.key) { continue }
+        let _ = patched_done.insert(w.key.clone())
+        if gush.store.has(store, w.key) || prebuilt.contains(w.entry.path) { continue }
+        let base = gush.store.package_dir(store, w.fetch_key)
+        if !(std.sys.Fs.exists(base) ?? false) { continue }
+        let tmp_root = std.path.join(store, "tmp")
+        std.sys.Fs.make_dir_all(tmp_root)?
+        let tmp = std.path.join(tmp_root, "patch-${w.key}-$salt")
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
+        gush.store.copy_tree(base, tmp)?
+        let problem = apply_patch(tmp, w.patch)
+        if !problem.is_empty() {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            fail InstallError { message: "could not apply ${w.patch_rel} to ${w.entry.name}@${w.entry.version}: $problem" }
+        }
+        let final_dir = gush.store.package_dir(store, w.key)
+        std.sys.Fs.make_dir_all(std.path.parent(final_dir) ?? store.clone())?
+        std.sys.Fs.rename(tmp, final_dir) catch {
+            std.sys.IoError { .. } => {
+                let _ = try std.sys.Fs.remove_tree(tmp)
+            }
+        }
+    }
+
     // 4. Place the rest, parents before children; each depth level in parallel.
     to_add.sort_by { a, b => a.entry.depth().cmp(b.entry.depth()) }
     let idx: u64 = 0
@@ -319,7 +427,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 desired.remove(w.entry.path)
                 continue
             }
-            if !queued.contains(w.key) { sum.reused += 1 }
+            if !queued.contains(w.fetch_key) { sum.reused += 1 }
             level.push(Job { src, dst })
             owners.push(idx - 1)
         }
@@ -347,8 +455,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     for d in bin_dirs.items_view() { remove_path(d)? }
     for w in wants {
         if !desired.contains(w.entry.path) { continue }
+        // Bun links a workspace's commands only when the project depends on it.
+        if from_bun && w.entry.link && !depends_on(lock.root_specs, w.entry.name) { continue }
         for b in w.entry.bins {
-            link_bin(o.dir, w.entry, b.0, b.1)?
+            // Two packages with one command: npm's lockfile order lets the last win, Bun the first.
+            link_bin(o.dir, w.entry, b.0, b.1, from_bun)?
         }
     }
 
@@ -410,6 +521,148 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     std.sys.Fs.make_dir_all(modules)?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
     sum
+}
+
+priv fn depends_on(specs: Map<str, str>, name: str) -> bool {
+    for g in gush.lock.SPEC_GROUPS { if specs.contains("$g $name") { return true } }
+    false
+}
+
+/// Paths reached from `roots` ((folder, name) pairs) through every dependency edge of the
+/// packages in `wants`.
+priv fn reachable(wants: [Want], present: Map<str, str>, roots: [(str, str)]) -> Set<str> {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..wants.len() { by_path.insert(wants[i].entry.path.clone(), i) }
+    let seen: Set<str> = []
+    let queue: Vec<str> = []
+    for r in roots {
+        let p = resolve_path(r.0, r.1, present)
+        if !p.is_empty() && seen.insert(p.clone()) { queue.push(p) }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue[at].clone()
+        at += 1
+        let .Some(i) = by_path.lookup(p) else { continue }
+        for n in wants[i].entry.deps {
+            let t = resolve_path(p, n, present)
+            if !t.is_empty() && seen.insert(t.clone()) { queue.push(t) }
+        }
+    }
+    seen
+}
+
+/// `patchedDependencies` from package.json (Bun's top-level field and pnpm's
+/// `pnpm.patchedDependencies`): (package spec, patch file relative to the project).
+pub fn read_patches(manifest: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let root = std.json.Cursor.new(manifest)
+        let places: Vec<std.json.Cursor> = [root]
+        if root.opt_field("pnpm")? is .Some(p) {
+            if p.kind()? == std.json.Kind.Object { places.push(p) }
+        }
+        for c in places {
+            if c.opt_field("patchedDependencies")? is .Some(m) {
+                if m.kind()? == std.json.Kind.Object {
+                    let it = m
+                    while it.next_field()? is .Some(f) {
+                        if f.value.kind()? == std.json.Kind.Str {
+                            out.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The patch for `name@version`: an exact `name@version` entry first, then a `name@range`
+/// one, then a bare `name`. Returns (matched spec, patch file).
+pub fn patch_for(patches: [(str, str)], name: str, version: str) -> (str, str) {
+    for p in patches { if p.0 == "$name@$version" { return (p.0.clone(), p.1.clone()) } }
+    for p in patches {
+        if !p.0.starts_with("$name@") { continue }
+        let range_view: view str = p.0[name.len() + 1..]
+        let range = range_view.to_owned()
+        if gush.semver.is_range(range) && gush.semver.satisfies_str(range, version) { return (p.0.clone(), p.1.clone()) }
+    }
+    for p in patches { if p.0 == name { return (p.0.clone(), p.1.clone()) } }
+    ("", "")
+}
+
+/// Applies a git-style patch (as `bun patch` and `pnpm patch` write them) inside `dir`.
+/// Returns "" on success, else what went wrong.
+priv fn apply_patch(dir: str, patch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "PATH=$path")
+    // Never look for a repository above the package folder.
+    std.sys.arg(mut cmd, "GIT_CEILING_DIRECTORIES=${std.path.parent(dir) ?? dir.clone()}")
+    // Bun writes some headers as `a/node_modules/<pkg>/file b/file`; git wants both sides alike.
+    let fixed = "$dir.patch"
+    let raw = std.sys.Fs.read_text(patch) ?? ""
+    let wrote = try std.sys.Fs.write_atomic(fixed, std.bytes.of_str(normalize_patch(raw)))
+    if wrote is .Err(_) { return "could not read or stage $patch" }
+    for a in ["git", "apply", "--whitespace=nowarn", "-p1", fixed.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return "could not run git apply (is git installed?)"
+    }
+    let _ = try std.sys.Fs.remove(fixed)
+    if out.status is std.sys.Exit.Code { code: 0 } { return "" }
+    let msg = out.stderr.trim()
+    if msg.is_empty() { "git apply failed" } else { msg }
+}
+
+/// Rewrites `diff --git a/node_modules/x/f b/f` (and its `---` line) to `a/f b/f`.
+pub fn normalize_patch(text: str) -> str {
+    let out = ""
+    let fix_minus = ""
+    for line in text.lines() {
+        let l = line.clone()
+        if l.starts_with("diff --git a/") {
+            fix_minus = ""
+            let sep = std.text.rfind(l, " b/") ?? std.u64.MAX
+            if sep != std.u64.MAX {
+                let a_view: view str = l[13..sep]
+                let b_view: view str = l[sep + 3..]
+                let a = a_view.to_owned()
+                let b = b_view.to_owned()
+                if a != b && a.ends_with("/$b") {
+                    fix_minus = a.clone()
+                    l = "diff --git a/$b b/$b"
+                }
+            }
+        } else if !fix_minus.is_empty() && l == "--- a/$fix_minus" {
+            let sep2 = std.text.rfind(fix_minus, "/") ?? 0
+            let tail: view str = fix_minus[sep2 + 1..]
+            l = "--- a/${tail.to_owned()}"
+        }
+        out.push(l)
+        out.push("\n")
+    }
+    out
+}
+
+test "normalizes Bun patch headers" {
+    let p = normalize_patch("diff --git a/node_modules/pacote/.bun-tag-1 b/.bun-tag-1\nnew file mode 100644\ndiff --git a/lib/git.js b/lib/git.js\n--- a/lib/git.js\n")
+    assert p.starts_with("diff --git a/.bun-tag-1 b/.bun-tag-1\n")
+    assert p.contains("diff --git a/lib/git.js b/lib/git.js\n--- a/lib/git.js\n")
+}
+
+test "matches patchedDependencies like Bun and pnpm" {
+    let pj = std.bytes.of_str(r#"{ "patchedDependencies": { "a@1.2.3": "patches/a.patch" }, "pnpm": { "patchedDependencies": { "b": "patches/b.patch", "c@^2.0.0": "patches/c.patch" } } }"#)
+    let p = read_patches(pj)
+    assert p.len() == 3
+    assert patch_for(p, "a", "1.2.3").1 == "patches/a.patch"
+    assert patch_for(p, "a", "1.2.4").1 == ""
+    assert patch_for(p, "b", "9.0.0").1 == "patches/b.patch"
+    assert patch_for(p, "c", "2.5.0").0 == "c@^2.0.0"
+    assert patch_for(p, "c", "3.0.0").1 == ""
 }
 
 /// Identifies the `node` on PATH (resolved path, size and modification time), so a native
@@ -636,13 +889,15 @@ pub fn clean_rel(p: str) -> str {
     std.path.normalize(p)
 }
 
-priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { std.sys.Fs, gush.store.Sys } fails { std.sys.IoError } {
+priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str, keep_first: bool) needs { std.sys.Fs, gush.store.Sys } fails { std.sys.IoError } {
     if cmd.is_empty() || cmd.contains("/") || cmd == ".." { return }
     let bin_dir = std.path.join(std.path.join(root, gush.lock.parent_modules_dir(e.path)), ".bin")
     std.sys.Fs.make_dir_all(bin_dir)?
     let link = std.path.join(bin_dir, cmd)
+    if keep_first && (std.sys.Fs.exists(link) ?? false) { return }
     remove_path(link)?
-    let rel = "../${e.name}/${clean_rel(target)}"
+    // The folder the package sits in (an alias's folder is not its package name).
+    let rel = "../${gush.lock.name_from_path(e.path)}/${clean_rel(target)}"
     std.sys.Fs.symlink(rel, link)?
     gush.store.make_executable(std.path.join(bin_dir, rel))
 }

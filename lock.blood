@@ -140,7 +140,7 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
     lock
 }
 
-priv fn read_strs(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+pub fn read_strs(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
     if c.kind()? == std.json.Kind.Str {
         out.push(c.as_str()?)
         return
@@ -191,7 +191,7 @@ pub fn spec_mismatch(manifest: Map<str, str>, locked: Map<str, str>) -> str {
     found
 }
 
-priv fn read_spec_pairs(v: std.json.Cursor, key: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+pub fn read_spec_pairs(v: std.json.Cursor, key: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
     let .Some(obj) = v.opt_field(key)? else { return }
     let it = obj
     while it.next_field()? is .Some(f) {
@@ -200,14 +200,14 @@ priv fn read_spec_pairs(v: std.json.Cursor, key: str, mut out: Vec<(str, str)>) 
     }
 }
 
-priv fn read_keys(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+pub fn read_keys(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
     let it = c
     while it.next_field()? is .Some(f) {
         out.push(std.text.from_utf8_slice(f.key_raw) ?? "")
     }
 }
 
-priv fn read_bins(c: std.json.Cursor, pkg_name: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+pub fn read_bins(c: std.json.Cursor, pkg_name: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
     if c.kind()? == std.json.Kind.Str {
         // `"bin": "cli.js"` means a command named after the package (without its scope).
         out.push((bare_name(pkg_name), c.as_str()?))

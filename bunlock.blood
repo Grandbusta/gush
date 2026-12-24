@@ -1,0 +1,337 @@
+namespace gush.bunlock
+
+/// Bun's text lockfile (`bun.lock`), read into the same entries a `package-lock.json` gives,
+/// so Gush installs exactly what Bun pinned. Keys in `packages` describe Bun's hoisted tree:
+/// `a` is `node_modules/a`, `a/b` is `node_modules/a/node_modules/b`, and a key that starts
+/// with a workspace's name is inside that workspace (`@x/app/vite` is
+/// `packages/app/node_modules/vite`).
+pub struct BunLock {
+    pub lock: gush.lock.Lock
+    /// Each workspace folder ("" for the project) with its dependencies as bun.lock recorded
+    /// them ("group name" -> spec), to check package.json against.
+    pub workspace_specs: Vec<(str, Map<str, str>)> = []
+    /// `trustedDependencies`: the only packages whose install scripts Bun runs.
+    pub trusted: Vec<str> = []
+    pub has_trusted: bool = false
+    /// What the project and workspaces depend on, as (folder, package name).
+    pub roots: Vec<(str, str)> = []
+}
+
+@derive(Show)
+pub struct BunLockError {
+    pub message: str
+}
+
+/// Parses `bun.lock` text. `regs` gives tarball URLs for packages from the default registry.
+pub fn parse(text: [u8], regs: gush.registry.Registries) -> BunLock fails { BunLockError } {
+    let clean = strip_trailing_commas(text)
+    try {
+        parse_cursor(clean, regs)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail BunLockError { message: "bun.lock is not valid (at byte $at, expected $expected)" },
+        BunLockError { message } => fail BunLockError { message },
+    }
+}
+
+priv struct Raw {
+    pub key: str
+    pub entry: gush.lock.Entry
+}
+
+priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fails { std.json.Bad, BunLockError } {
+    let root = std.json.Cursor.new(text)
+    let version = root.u64_or("lockfileVersion", 0)?
+    if version > 1 {
+        fail BunLockError { message: "bun.lock is version $version; this Gush reads version 0 and 1. Update Gush." }
+    }
+    let out = BunLock { lock: gush.lock.Lock { version: 3 } }
+    // Workspaces: folder -> name, version, bins, and specs.
+    let ws_by_name: Map<str, str> = Map.new()
+    let ws_version: Map<str, str> = Map.new()
+    let ws_bins: Map<str, Vec<(str, str)>> = Map.new()
+    let ws_deps: Vec<(str, Vec<(str, str, str)>)> = []
+    if root.opt_field("workspaces")? is .Some(w) {
+        let it = w
+        while it.next_field()? is .Some(f) {
+            let path = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let v = f.value
+            let name = v.str_or("name", "")?
+            let specs: Map<str, str> = Map.new()
+            gush.lock.read_specs(v, mut specs)?
+            let deps: Vec<(str, str, str)> = []
+            for g in gush.lock.SPEC_GROUPS {
+                let pairs: Vec<(str, str)> = []
+                gush.lock.read_spec_pairs(v, g, mut pairs)?
+                for p in pairs { deps.push(("$g", p.0.clone(), p.1.clone())) }
+            }
+            if v.opt_field("optionalPeers")? is .Some(op) {
+                let names: Vec<str> = []
+                gush.lock.read_strs(op, mut names)?
+                for d in mut deps {
+                    if d.0 == "peerDependencies" && names.contains(d.1) { d.0 = "optionalDependencies" }
+                }
+            }
+            if path.is_empty() {
+                out.lock.root_name = name.clone()
+                out.lock.root_specs = specs.clone()
+            } else {
+                if !name.is_empty() { ws_by_name.insert(name.clone(), path.clone()) }
+                ws_version.insert(path.clone(), v.str_or("version", "")?)
+                if v.opt_field("bin")? is .Some(b) {
+                    let bins: Vec<(str, str)> = []
+                    gush.lock.read_bins(b, name, mut bins)?
+                    ws_bins.insert(path.clone(), bins)
+                }
+            }
+            out.workspace_specs.push((path.clone(), specs))
+            ws_deps.push((path, deps))
+        }
+    }
+    if root.opt_field("trustedDependencies")? is .Some(t) {
+        out.has_trusted = true
+        gush.lock.read_strs(t, mut out.trusted)?
+    }
+    let .Some(packages) = root.opt_field("packages")? else { return out }
+    let raws: Vec<Raw> = []
+    let pk = packages
+    while pk.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        let names = split_names(key)
+        if names.is_empty() { continue }
+        let path = if names.len() > 1 && ws_by_name.contains(names[0]) {
+            ws_by_name.lookup(names[0]) ?? ""
+        } else {
+            "node_modules/${names[0]}"
+        }
+        for i in 1..names.len() { path = "$path/node_modules/${names[i]}" }
+        let e = gush.lock.Entry { path: path.clone(), name: "" }
+        // 0 registry [ident, registry, info, integrity]; 1 workspace; 2 folder [ident, info];
+        // 3 git [ident, info, tag, integrity]; 4 tarball URL [ident, info, integrity].
+        let mode: u64 = 0
+        let reg = ""
+        let k: u64 = 0
+        let it = f.value
+        while it.next_elem()? is .Some(x) {
+            let idx = k
+            k += 1
+            if idx == 0 {
+                let ident = x.as_str()?
+                let at = std.text.rfind(ident, "@") ?? 0
+                if at == 0 { fail BunLockError { message: "bun.lock: can't read \"$ident\" (key $key)" } }
+                let ident2 = ident.clone()
+                let name_view: view str = ident[..at]
+                e.name = name_view.to_owned()
+                let rest_view: view str = ident2[at + 1..]
+                let rest = rest_view.to_owned()
+                if rest.starts_with("workspace:") {
+                    mode = 1
+                    let target_view: view str = rest[10..]
+                    e.link = true
+                    e.resolved = target_view.to_owned()
+                    e.version = ws_version.lookup(e.resolved) ?? ""
+                    e.bins = ws_bins.lookup(e.resolved) ?? []
+                } else if rest.starts_with("file:") || rest.starts_with("link:") {
+                    mode = 2
+                    let target_view: view str = rest[5..]
+                    let target = target_view.to_owned()
+                    if gush.sources.is_tarball_name(target) {
+                        fail BunLockError { message: "${e.name} comes from the local tarball $target, which Gush can't install from bun.lock yet" }
+                    }
+                    e.link = true
+                    e.resolved = std.path.normalize(target)
+                } else if rest.starts_with("github:") || rest.starts_with("git+") || rest.starts_with("git:") {
+                    mode = 3
+                    e.resolved = rest.clone()
+                } else if rest.starts_with("https://") || rest.starts_with("http://") {
+                    mode = 4
+                    e.resolved = rest.clone()
+                } else {
+                    e.version = rest.clone()
+                }
+                continue
+            }
+            let is_obj = x.kind()? == std.json.Kind.Object
+            let is_str = x.kind()? == std.json.Kind.Str
+            if mode == 0 {
+                if idx == 1 && is_str { reg = x.as_str()? }
+                if idx == 2 && is_obj { read_info(x, mut e)? }
+                if idx == 3 && is_str { e.integrity = x.as_str()? }
+            } else if mode == 2 || mode == 3 || mode == 4 {
+                if idx == 1 && is_obj { read_info(x, mut e)? }
+                if mode == 3 && idx == 3 && is_str { e.integrity = x.as_str()? }
+                if mode == 4 && idx == 2 && is_str { e.integrity = x.as_str()? }
+            }
+        }
+        if e.name.is_empty() { continue }
+        if mode == 0 {
+            let base = if reg.is_empty() { regs.base_for(e.name) } else if reg.ends_with("/") { reg.clone() } else { "$reg/" }
+            e.resolved = "$base${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
+        }
+        raws.push(Raw { key, entry: move e })
+    }
+    for r in raws { out.lock.entries.push(r.entry.clone()) }
+    for w in ws_deps { for d in w.1 { out.roots.push((w.0.clone(), d.1.clone())) } }
+    compute_flags(mut out.lock.entries, ws_deps)
+    out
+}
+
+priv fn read_info(v: std.json.Cursor, mut e: gush.lock.Entry) fails { std.json.Bad } {
+    gush.lock.read_spec_pairs(v, "dependencies", mut e.dependencies)?
+    gush.lock.read_spec_pairs(v, "optionalDependencies", mut e.optional_dependencies)?
+    gush.lock.read_spec_pairs(v, "peerDependencies", mut e.peer_dependencies)?
+    if v.opt_field("optionalPeers")? is .Some(op) { gush.lock.read_strs(op, mut e.peer_optional)? }
+    for g in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        if v.opt_field(g)? is .Some(d) { gush.lock.read_keys(d, mut e.deps)? }
+    }
+    if v.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, e.name, mut e.bins)? }
+    if v.opt_field("os")? is .Some(o) { gush.lock.read_strs(o, mut e.os)? }
+    if v.opt_field("cpu")? is .Some(c) { gush.lock.read_strs(c, mut e.cpu)? }
+    if v.opt_field("libc")? is .Some(l) { gush.lock.read_strs(l, mut e.libc)? }
+    e.in_bundle = v.bool_or("bundled", false)?
+    e.has_install_script = v.bool_or("hasInstallScript", false)?
+}
+
+/// npm's dev / optional / devOptional flags, which bun.lock leaves out: what the project
+/// and its workspaces need, followed through every package's dependencies.
+priv fn compute_flags(mut entries: Vec<gush.lock.Entry>, ws_deps: [(str, Vec<(str, str, str)>)]) {
+    let present: Map<str, str> = Map.new()
+    for i in 0..entries.len() { present.insert(entries[i].path.clone(), "$i") }
+    // Starting points: (from folder, name, group).
+    let prod_req: Vec<(str, str)> = []
+    let prod_opt: Vec<(str, str)> = []
+    let dev: Vec<(str, str)> = []
+    for w in ws_deps {
+        for d in w.1 {
+            let s = (w.0.clone(), d.1.clone())
+            if d.0 == "devDependencies" { dev.push(s) } else if d.0 == "optionalDependencies" { prod_opt.push(s) } else { prod_req.push(s) }
+        }
+    }
+    let all_prod = prod_req.clone()
+    for s in prod_opt { all_prod.push(s.clone()) }
+    let all = all_prod.clone()
+    for s in dev { all.push(s.clone()) }
+    let a = reach(entries, present, prod_req, false)
+    let b = reach(entries, present, all_prod, true)
+    let c = reach(entries, present, dev, false)
+    let d = reach(entries, present, all, true)
+    for e in mut entries {
+        if a.contains(e.path) { continue }
+        if b.contains(e.path) {
+            if c.contains(e.path) { e.dev_optional = true } else { e.optional = true }
+        } else if c.contains(e.path) {
+            e.dev = true
+        } else if d.contains(e.path) {
+            e.dev = true
+            e.optional = true
+        }
+    }
+}
+
+priv fn reach(entries: [gush.lock.Entry], present: Map<str, str>, starts: [(str, str)], optional: bool) -> Set<str> {
+    let seen: Set<str> = []
+    let queue: Vec<str> = []
+    for s in starts {
+        let p = gush.install.resolve_path(s.0, s.1, present)
+        if !p.is_empty() && seen.insert(p.clone()) { queue.push(p) }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue[at].clone()
+        at += 1
+        let i = std.text.parse_u64(present.lookup(p) ?? "") ?? std.u64.MAX
+        if i == std.u64.MAX { continue }
+        let e = entries[i].clone()
+        let names: Vec<str> = []
+        for x in e.dependencies { names.push(x.0.clone()) }
+        for x in e.peer_dependencies { if optional || !e.peer_optional.contains(x.0) { names.push(x.0.clone()) } }
+        if optional { for x in e.optional_dependencies { names.push(x.0.clone()) } }
+        for n in names {
+            let t = gush.install.resolve_path(e.path, n, present)
+            if !t.is_empty() && seen.insert(t.clone()) { queue.push(t) }
+        }
+    }
+    seen
+}
+
+/// `@a/b/c/@d/e` -> ["@a/b", "c", "@d/e"].
+pub fn split_names(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = []
+    for p in key.split("/") { parts.push(p.clone()) }
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i].starts_with("@") && i + 1 < parts.len() {
+            out.push("${parts[i]}/${parts[i + 1]}")
+            i += 2
+        } else {
+            out.push(parts[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// bun.lock is JSON with trailing commas allowed; drop them.
+pub fn strip_trailing_commas(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if in_str {
+            out.push(c)
+            if esc {
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+            continue
+        }
+        if c == 34u8 { in_str = true }
+        if c == 44u8 {
+            let j = i
+            while j < text.len() && (text[j] == 32u8 || text[j] == 10u8 || text[j] == 13u8 || text[j] == 9u8) { j += 1 }
+            if j < text.len() && (text[j] == 125u8 || text[j] == 93u8) { continue }
+        }
+        out.push(c)
+    }
+    out
+}
+
+test "reads a bun.lock" {
+    let text = std.bytes.of_str(r#"{
+      "lockfileVersion": 1,
+      "workspaces": {
+        "": { "name": "demo", "dependencies": { "a": "^1.0.0", "@x/app": "workspace:*" }, "devDependencies": { "d": "2.0.0" }, },
+        "packages/app": { "name": "@x/app", "version": "0.1.0", "bin": { "app": "cli.js" }, "dependencies": { "b": "^3.0.0" }, },
+      },
+      "trustedDependencies": ["a"],
+      "packages": {
+        "@x/app": ["@x/app@workspace:packages/app"],
+        "@x/app/b": ["b@3.1.0", "", { "optionalDependencies": { "c": "1" } }, "sha512-bbb"],
+        "a": ["a@1.2.0", "", { "bin": "./bin/a.js", "os": "darwin", "hasInstallScript": true }, "sha512-aaa"],
+        "c": ["c@1.0.0", "", {}, "sha512-ccc"],
+        "d": ["d@2.0.0", "https://npm.example.com", {}, "sha512-ddd"],
+        "string-width-cjs": ["string-width@4.2.3", "", {}, "sha512-sss"],
+      },
+    }"#)
+    let b = parse(text, gush.registry.Registries {})?
+    let l = b.lock
+    assert l.root_name == "demo"
+    assert (l.root_specs.lookup("dependencies a") ?? "") == "^1.0.0"
+    assert b.has_trusted && b.trusted[0] == "a"
+    assert l.entries.len() == 6
+    assert l.entries[0].path == "node_modules/@x/app" && l.entries[0].link && l.entries[0].resolved == "packages/app"
+    assert l.entries[0].bins[0].0 == "app"
+    assert l.entries[1].path == "packages/app/node_modules/b"
+    assert l.entries[1].resolved == "https://registry.npmjs.org/b/-/b-3.1.0.tgz"
+    assert l.entries[2].os[0] == "darwin" && l.entries[2].bins[0].0 == "a" && l.entries[2].has_install_script
+    assert l.entries[3].optional && !l.entries[3].dev
+    assert l.entries[4].dev && l.entries[4].resolved == "https://npm.example.com/d/-/d-2.0.0.tgz"
+    assert l.entries[5].path == "node_modules/string-width-cjs" && l.entries[5].name == "string-width"
+    assert split_names("@a/b/c/@d/e").len() == 3
+}

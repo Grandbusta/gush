@@ -127,6 +127,16 @@ only inside one package's tree (`"debug": { "ms": "2.1.3" }`), only for some ver
 npm, an override that contradicts one of the project's direct dependencies is refused, and the
 lockfile keeps each package's declared ranges while the tree uses the overridden versions.
 
+## Bun projects
+
+In a project with `bun.lock` and no `package-lock.json`, `gush install` and `gush ci` install
+exactly what `bun.lock` pins, in the same layout Bun uses, and never change it (use `bun add` /
+`bun remove` to change dependencies). `catalog:` and `workspace:` versions, `patchedDependencies`
+and `trustedDependencies` (only those packages run install scripts) work as in Bun. On OpenCode,
+Gush installs the same 1,700+ packages as Bun with identical file contents, patches included.
+
+`patchedDependencies` (and pnpm's `pnpm.patchedDependencies`) also apply in npm projects.
+
 ## Proxies, registries and certificates
 
 Gush reads the same settings as npm, from the project's `.npmrc`, then `~/.npmrc`, then the
