@@ -1,0 +1,336 @@
+namespace gush.migrate
+
+// `gush import`: writes a package-lock.json for a project locked by Yarn (v1 or 2+), pnpm or
+// Bun. The project is resolved with Gush's npm resolver (so the tree is the one npm would
+// build), preferring for every package the version the other lockfile had, so the move to
+// npm keeps the same versions wherever the ranges allow. The other lockfile stays.
+
+/// How an import went.
+pub struct Report {
+    pub source: str = ""
+    /// Packages in the new tree.
+    pub total: u64 = 0
+    /// ... at a version the other lockfile had.
+    pub kept: u64 = 0
+    /// ... at a version it didn't have, though it had the package.
+    pub changed: u64 = 0
+    /// ... it didn't have at all (npm installs peers and platform packages others leave out).
+    pub added: u64 = 0
+    /// name@version pairs of the other lockfile the tree doesn't use.
+    pub unused: u64 = 0
+    pub changed_names: Vec<str> = []
+    pub warnings: Vec<str> = []
+    pub metadata_requests: u64 = 0
+}
+
+/// `gush import`, with its report printed. Answers the exit status.
+pub fn command(o: gush.install.Options, npm: gush.npmcompat.SaveOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } {
+    let r = run(o, npm) catch {
+        gush.install.InstallError { message } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            return 1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("gush: file error at $path")
+            return 1
+        }
+    }
+    for w in r.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    let _ = try std.sys.Stdio.write_out(describe(r))
+    0
+}
+
+/// The report as printed.
+pub fn describe(r: Report) -> str {
+    let out = "Wrote package-lock.json from ${r.source}: ${r.total} packages, ${r.kept} at the version ${r.source} had, ${r.changed} at another version, ${r.added} new (${r.metadata_requests} looked up)\n"
+    if r.unused > 0 { out.push("${r.unused} versions locked in ${r.source} aren't in the npm tree\n") }
+    if !r.changed_names.is_empty() {
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(r.changed_names.len(), 12) { shown.push(r.changed_names[i].clone()) }
+        let more = if r.changed_names.len() > 12 { ", ..." } else { "" }
+        out.push("Changed: ${std.text.join(shown, ", ")}$more\n")
+    }
+    out
+}
+
+/// Reads the other lockfile, resolves the project for npm pinned to its versions, and
+/// writes package-lock.json.
+pub fn run(o: gush.install.Options, npm: gush.npmcompat.SaveOptions) -> Report needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
+    let dir = o.dir.clone()
+    let target = std.path.join(dir, "package-lock.json")
+    if std.sys.Fs.exists(target)? || std.sys.Fs.exists(std.path.join(dir, "npm-shrinkwrap.json"))? {
+        fail err("this project already has an npm lockfile; delete it first to import from another one")
+    }
+    let rep = Report {}
+    let (source, pins) = read_pins(dir, mut rep)?
+    rep.source = source
+    let pj = std.path.join(dir, "package.json")
+    if !std.sys.Fs.exists(pj)? { fail err("no package.json in $dir") }
+    let bytes = std.sys.Fs.read(pj)?
+    let root = gush.project.read_node(bytes, "") catch {
+        gush.project.ProjectError { message } => fail err(message)
+    }
+    if root.name.is_empty() { root.name = std.path.file_name(std.sys.Fs.resolve(dir) ?? dir.clone()) ?? "project" }
+    // pnpm keeps workspaces and catalogs in pnpm-workspace.yaml.
+    let cats = gush.project.catalogs(bytes)
+    let globs = gush.project.workspace_globs(bytes)
+    let ws_yaml = std.sys.Fs.read(std.path.join(dir, "pnpm-workspace.yaml")) ?? []
+    if !ws_yaml.is_empty() {
+        let (yglobs, ycats) = pnpm_workspace(ws_yaml)
+        if globs.is_empty() && !yglobs.is_empty() {
+            globs = yglobs
+            rep.warnings.push("workspaces come from pnpm-workspace.yaml; add \"workspaces\": [${quoted_list(globs)}] to package.json for npm")
+        }
+        for c in ycats { cats.entries.push(c.clone()) }
+    }
+    let expanded = try gush.project.expand_node(mut root, cats)
+    if expanded is .Err(e) { fail err(e.message) }
+    let ws_nodes: Vec<gush.resolve.Node> = []
+    for ws in gush.project.expand_workspaces(dir, globs) {
+        let ws_text = std.sys.Fs.read(std.path.join(std.path.join(dir, ws), "package.json"))?
+        let n = gush.project.read_node(ws_text, ws) catch {
+            gush.project.ProjectError { message } => fail err(message)
+        }
+        if n.name.is_empty() { n.name = std.path.file_name(ws) ?? ws.clone() }
+        let ws_expanded = try gush.project.expand_node(mut n, cats)
+        if ws_expanded is .Err(e) { fail err("$ws: ${e.message}") }
+        ws_nodes.push(n)
+    }
+    let root_specs: Vec<(str, str)> = []
+    for d in root.deps { root_specs.push(d.clone()) }
+    for d in root.dev_deps { root_specs.push(d.clone()) }
+    for d in root.optional_deps { root_specs.push(d.clone()) }
+    for d in root.peer_deps { root_specs.push(d.clone()) }
+    let overrides = gush.overrides.parse(bytes, root_specs, cats) catch {
+        gush.overrides.OverrideError { message } => fail err(message)
+    }
+    if has_field(bytes, "resolutions") || has_pnpm_overrides(bytes, ws_yaml) {
+        rep.warnings.push("Yarn resolutions / pnpm overrides are not npm overrides; versions they forced outside the ranges are not kept (add them to \"overrides\" for npm)")
+    }
+    let tree = gush.resolve.resolve(gush.resolve.Input {
+        dir: dir.clone(), root, workspace_nodes: ws_nodes, workspace_globs: globs, overrides, pins: pins.clone(),
+        strategy: npm.strategy.clone(),
+    }) catch {
+        gush.resolve.ResolveError { message } => fail err(message)
+    }
+    tally(tree, pins, mut rep)
+    rep.metadata_requests = tree.fetched
+    rep.warnings.append_move(tree.warnings.clone())
+    std.sys.Fs.write_atomic(target, std.bytes.of_str(gush.lockwrite.render(tree)))?
+    rep
+}
+
+/// Counts how the npm tree's versions compare with the other lockfile's.
+pub fn tally(t: gush.resolve.Tree, pins: Map<str, Vec<str>>, mut r: Report) {
+    let used: Set<str> = []
+    for n in t.nodes {
+        if n.source || n.link || n.resolved.is_empty() { continue }
+        r.total += 1
+        let _ = used.insert("${n.pkg_name}@${n.version}")
+        match pins.get_view(n.pkg_name) {
+            .Some(vs) => {
+                if vs.contains(n.version) {
+                    r.kept += 1
+                } else {
+                    r.changed += 1
+                    r.changed_names.push("${n.pkg_name}@${n.version}")
+                }
+            }
+            .None => r.added += 1
+        }
+    }
+    pins.for_each { name, vs =>
+        for v in vs { if !used.contains("$name@$v") { r.unused += 1 } }
+    }
+}
+
+/// The versions locked by the project's other lockfile, by package name, and its file name.
+priv fn read_pins(dir: str, mut rep: Report) -> (str, Map<str, Vec<str>>) needs { std.sys.Fs, std.sys.Env } fails { gush.install.InstallError, std.sys.IoError } {
+    let pins: Map<str, Vec<str>> = Map.new()
+    let regs = gush.registry.load_registries(dir)
+    let yarn = std.path.join(dir, "yarn.lock")
+    let pnpm = std.path.join(dir, "pnpm-lock.yaml")
+    let bun = std.path.join(dir, "bun.lock")
+    if std.sys.Fs.exists(yarn)? {
+        let text = std.sys.Fs.read_text(yarn) ?? ""
+        if text.contains("__metadata:") {
+            let b = gush.berrylock.parse(std.bytes.of_str(text)) catch {
+                gush.berrylock.BerryError { message } => fail err(message)
+            }
+            for p in b.pkgs {
+                if p.version.is_empty() || p.reference.starts_with("workspace:") || p.soft { continue }
+                pin(mut pins, p.name, p.version)
+            }
+            return ("yarn.lock", pins)
+        }
+        let y = gush.yarnlock.parse(text) catch {
+            gush.yarnlock.YarnLockError { message } => fail err(message)
+        }
+        for p in y.pkgs { pin(mut pins, p.name, p.version) }
+        return ("yarn.lock", pins)
+    }
+    if std.sys.Fs.exists(pnpm)? {
+        // Every platform's packages count (the npm lockfile lists them all), so this reads
+        // the `packages:` keys (`name@version`) directly.
+        let text = std.sys.Fs.read(pnpm)?
+        for kv in pnpm_packages(text) { pin(mut pins, kv.0, kv.1) }
+        return ("pnpm-lock.yaml", pins)
+    }
+    if std.sys.Fs.exists(bun)? {
+        let text = std.sys.Fs.read(bun)?
+        let b = gush.bunlock.parse(text, regs) catch {
+            gush.bunlock.BunLockError { message } => fail err(message)
+        }
+        for e in b.lock.entries { if !e.link && !e.version.is_empty() { pin(mut pins, e.name, e.version) } }
+        return ("bun.lock", pins)
+    }
+    if std.sys.Fs.exists(std.path.join(dir, "bun.lockb"))? {
+        fail err("bun.lockb is Bun's old binary lockfile; run `bun install --save-text-lockfile` to write bun.lock, then import")
+    }
+    fail err("no yarn.lock, pnpm-lock.yaml or bun.lock to import in $dir")
+}
+
+priv fn pin(mut pins: Map<str, Vec<str>>, name: str, version: str) {
+    if name.is_empty() || version.is_empty() { return }
+    let list = pins.lookup(name) ?? []
+    if !list.contains(version) { list.push(version.clone()) }
+    pins.insert(name.clone(), list)
+}
+
+/// The (name, version) of every registry package in a pnpm-lock.yaml `packages:` map.
+pub fn pnpm_packages(text: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        // pnpm 11+ writes its own environment as a first document; the lockfile is the last.
+        let doc = yaml.parse_all_bytes(text)?
+        let n = doc.doc_count()
+        if n == 0 { return out }
+        let .Some(root) = doc.doc_root(n - 1) else { return out }
+        let .Some(pk) = doc.get(root, "packages") else { return out }
+        if doc.kind(pk) != yaml.NodeKind.Map { return out }
+        let k = doc.first_child(pk)
+        while k is .Some(key) {
+            let .Some(val) = doc.next_child(pk, key) else { break }
+            let id = doc.as_str(key) ?? ""
+            let at = std.text.rfind(id, "@") ?? 0
+            if at > 0 {
+                let n: view str = id[..at]
+                let name = n.to_owned()
+                let id2 = id.clone()
+                let v: view str = id2[at + 1..]
+                let version = v.to_owned()
+                if !version.is_empty() && version.byte(0) >= '0' && version.byte(0) <= '9' { out.push((name, version)) }
+            }
+            k = doc.next_child(pk, val)
+        }
+    }
+    out
+}
+
+/// `packages` globs and catalogs of a pnpm-workspace.yaml.
+pub fn pnpm_workspace(text: [u8]) -> (Vec<str>, Vec<(str, str, str)>) {
+    let globs: Vec<str> = []
+    let cats: Vec<(str, str, str)> = []
+    let _r: Option<()> = try {
+        let doc = yaml.parse_bytes(text)?
+        if doc.root_id() is .Some(root) {
+            if doc.get(root, "packages") is .Some(p) {
+                if doc.kind(p) == yaml.NodeKind.Seq {
+                    let c = doc.first_child(p)
+                    while c is .Some(x) {
+                        let g = doc.as_str(x) ?? ""
+                        // npm has no negated workspace globs.
+                        if !g.is_empty() && !g.starts_with("!") { globs.push(g) }
+                        c = doc.next_child(p, x)
+                    }
+                }
+            }
+            if doc.get(root, "catalog") is .Some(def) { read_cat(doc, def, "", mut cats) }
+            if doc.get(root, "catalogs") is .Some(named) {
+                if doc.kind(named) == yaml.NodeKind.Map {
+                    let k = doc.first_child(named)
+                    while k is .Some(key) {
+                        let .Some(val) = doc.next_child(named, key) else { break }
+                        read_cat(doc, val, doc.as_str(key) ?? "", mut cats)
+                        k = doc.next_child(named, val)
+                    }
+                }
+            }
+        }
+    }
+    (globs, cats)
+}
+
+priv fn read_cat(doc: yaml.Doc, id: yaml.NodeId, name: str, mut out: Vec<(str, str, str)>) {
+    if doc.kind(id) != yaml.NodeKind.Map { return }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        out.push((name.clone(), doc.as_str(key) ?? "", doc.as_str(val) ?? ""))
+        k = doc.next_child(id, val)
+    }
+}
+
+priv fn quoted_list(xs: [str]) -> str {
+    let items: Vec<str> = []
+    for x in xs { items.push(gush.lockwrite.q(x)) }
+    std.text.join(items, ", ")
+}
+
+priv fn has_field(manifest: [u8], key: str) -> bool {
+    let found = try {
+        let c = std.json.Cursor.new(manifest)
+        (c.opt_field(key)?).is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    found
+}
+
+priv fn has_pnpm_overrides(manifest: [u8], ws_yaml: [u8]) -> bool {
+    let in_yaml = std.text.from_utf8_slice(ws_yaml) ?? ""
+    if in_yaml.contains("\noverrides:") || in_yaml.starts_with("overrides:") { return true }
+    let found = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(p) = c.opt_field("pnpm")? else { return false }
+        if p.kind()? != std.json.Kind.Object { return false }
+        (p.opt_field("overrides")?).is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    found
+}
+
+priv fn err(message: str) -> gush.install.InstallError {
+    gush.install.InstallError { message: message.clone() }
+}
+
+test "reads pnpm-workspace.yaml" {
+    let (g, c) = pnpm_workspace(std.bytes.of_str("packages:\n  - 'packages/*'\n  - '!**/test/**'\n\ncatalog:\n  'vite': ^8.0.0\n  entities: '^7.0.1'\ncatalogs:\n  react18:\n    react: ^18.2.0\n"))
+    assert g == ["packages/*"]
+    assert c.len() == 3
+    assert c[0].0 == "" && c[0].1 == "vite" && c[0].2 == "^8.0.0"
+    assert c[2].0 == "react18" && c[2].1 == "react"
+}
+
+test "reads pnpm-lock.yaml package keys" {
+    let got = pnpm_packages(std.bytes.of_str("---\nlockfileVersion: '9.0'\npackages:\n  '@pnpm/exe@12.0.0':\n    resolution: {integrity: sha512-z}\n---\nlockfileVersion: '9.0'\npackages:\n  '@babel/parser@7.29.12':\n    resolution: {integrity: sha512-x}\n  ansi-regex@5.0.1:\n    resolution: {integrity: sha512-y}\n  local@file:pkgs/local:\n    resolution: {directory: pkgs/local}\nsnapshots:\n  ansi-regex@5.0.1: {}\n"))
+    assert got.len() == 2
+    assert got[0].0 == "@babel/parser" && got[0].1 == "7.29.12"
+    assert got[1].0 == "ansi-regex"
+}
+
+test "tallies kept and changed versions" {
+    let t = gush.resolve.Tree {}
+    let _ = t.add(gush.resolve.Node { path: "", name: "p", pkg_name: "p", version: "1.0.0", source: true })
+    let _ = t.add(gush.resolve.Node { path: "node_modules/a", name: "a", pkg_name: "a", version: "1.0.0", resolved: "x" })
+    let _ = t.add(gush.resolve.Node { path: "node_modules/b", name: "b", pkg_name: "b", version: "2.0.0", resolved: "x" })
+    let _ = t.add(gush.resolve.Node { path: "node_modules/c", name: "c", pkg_name: "c", version: "1.0.0", resolved: "x" })
+    let pins: Map<str, Vec<str>> = Map.new()
+    pins.insert("a", ["1.0.0"])
+    pins.insert("b", ["1.0.0"])
+    pins.insert("z", ["9.0.0"])
+    let r = Report {}
+    tally(t, pins, mut r)
+    assert r.total == 3 && r.kept == 1 && r.changed == 1 && r.added == 1 && r.unused == 2
+}

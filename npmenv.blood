@@ -1,0 +1,357 @@
+namespace gush.npmenv
+
+// The environment npm gives scripts (`npm run`, and lifecycle scripts during install):
+// npm_package_*, npm_lifecycle_*, npm_config_*, npm_command, npm_execpath, npm_node_execpath,
+// NODE, INIT_CWD, COLOR, EDITOR, and a PATH with every ancestor's node_modules/.bin plus npm's
+// node-gyp shim. Dumped from npm 11.21 and reproduced here.
+
+/// How scripts run, from the command line.
+pub struct ScriptOptions {
+    /// npm_command: `run`, `install`, `ci`, `exec`...
+    pub command: str = "install"
+    /// `--script-shell`: the shell for scripts (default `script-shell` config, else /bin/sh).
+    pub shell: str = ""
+    /// `--foreground-scripts`: show dependencies' install script output as it runs.
+    pub foreground: bool = false
+}
+
+/// What every script of one gush invocation shares.
+pub struct Ctx {
+    pub command: str = "run"
+    pub init_cwd: str = ""
+    pub local_prefix: str = ""
+    pub node: str = ""
+    pub node_gyp: str = ""
+    pub node_gyp_bin: str = ""
+    pub exec_path: str = ""
+    pub user_agent: str = ""
+    /// `npm_config_*` variables (name without the prefix, value).
+    pub config: Vec<(str, str)> = []
+    pub shell: str = "/bin/sh"
+    pub color: str = "0"
+    pub editor: str = "vi"
+}
+
+/// The shared script environment for a project, read once per command.
+pub fn context(project_dir: str, o: ScriptOptions) -> Ctx needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let local = std.sys.Fs.resolve(project_dir) ?? project_dir.clone()
+    let c = Ctx {
+        command: o.command.clone(),
+        init_cwd: std.sys.Env.var("INIT_CWD") ?? "",
+        local_prefix: local.clone(),
+        node: which("node"),
+        exec_path: self_path(),
+        color: if std.sys.Stdio.is_tty(1) { "1" } else { "0" },
+    }
+    // A script that runs gush keeps the first INIT_CWD, as nested npm does.
+    if c.init_cwd.is_empty() { c.init_cwd = std.sys.Fs.resolve(".") ?? local.clone() }
+    let ed = std.sys.Env.var("VISUAL") ?? ""
+    if ed.is_empty() { ed = std.sys.Env.var("EDITOR") ?? "" }
+    if !ed.is_empty() { c.editor = ed }
+    // npm's own files: node-gyp, and the shim folder npm puts on PATH for it.
+    let npm_cli = which("npm")
+    if !npm_cli.is_empty() {
+        let real = std.sys.Fs.resolve(npm_cli) ?? ""
+        let npm_root = std.path.parent(std.path.parent(real) ?? "") ?? ""
+        let gyp = std.path.join(npm_root, "node_modules/node-gyp/bin/node-gyp.js")
+        if !npm_root.is_empty() && (std.sys.Fs.exists(gyp) ?? false) {
+            c.node_gyp = gyp
+            let shim = std.path.join(npm_root, "node_modules/@npmcli/run-script/lib/node-gyp-bin")
+            let old_shim = std.path.join(npm_root, "bin/node-gyp-bin")
+            c.node_gyp_bin = if std.sys.Fs.exists(shim) ?? false { shim } else if std.sys.Fs.exists(old_shim) ?? false { old_shim } else { "" }
+        }
+    }
+    let global_prefix = if c.node.is_empty() { "/usr/local" } else { std.path.parent(std.path.parent(std.sys.Fs.resolve(c.node) ?? c.node.clone()) ?? "") ?? "/usr/local" }
+    let node_version = version_in_path(std.sys.Fs.resolve(c.node) ?? c.node.clone())
+    let ua = "gush/${gush.VERSION}"
+    if !node_version.is_empty() { ua.push(" node/v$node_version") }
+    ua.push(" ${gush.install.node_platform()} ${gush.install.node_arch()} workspaces/false")
+    c.user_agent = ua.clone()
+    // .npmrc settings: project, then user, then global (earlier wins), exported like npm.
+    let userconfig = std.sys.Env.var("NPM_CONFIG_USERCONFIG") ?? std.path.join(home, ".npmrc")
+    let globalconfig = std.sys.Env.var("NPM_CONFIG_GLOBALCONFIG") ?? std.path.join(global_prefix, "etc/npmrc")
+    let rc: Vec<(str, str)> = []
+    for f in [std.path.join(local, ".npmrc"), userconfig.clone(), globalconfig.clone()] {
+        for kv in npmrc_settings(std.sys.Fs.read_text(f) ?? "") {
+            if !has_key(rc, kv.0) { rc.push(kv.clone()) }
+        }
+    }
+    let fixed: Vec<(str, str)> = [
+        ("cache", std.path.join(home, ".npm")),
+        ("global_prefix", global_prefix.clone()),
+        ("globalconfig", globalconfig),
+        ("init_module", std.path.join(home, ".npm-init.js")),
+        ("local_prefix", local.clone()),
+        ("noproxy", ""),
+        ("prefix", global_prefix.clone()),
+        ("user_agent", ua.clone()),
+        ("userconfig", userconfig),
+    ]
+    if !c.node_gyp.is_empty() { fixed.push(("node_gyp", c.node_gyp.clone())) }
+    for kv in rc { if !has_key(fixed, kv.0) { fixed.push(kv.clone()) } }
+    if o.foreground { set_key(mut fixed, "foreground_scripts", "true") }
+    if !o.shell.is_empty() { set_key(mut fixed, "script_shell", o.shell) }
+    // The caller's own npm_config_* variables pass through untouched (they're inherited).
+    let shell = o.shell.clone()
+    if shell.is_empty() { shell = std.sys.Env.var("npm_config_script_shell") ?? "" }
+    if shell.is_empty() { shell = lookup(fixed, "script_shell") }
+    if !shell.is_empty() { c.shell = shell }
+    c.config = fixed
+    c
+}
+
+priv fn has_key(list: [(str, str)], k: str) -> bool {
+    for p in list { if p.0 == k { return true } }
+    false
+}
+
+priv fn lookup(list: [(str, str)], k: str) -> str {
+    for p in list { if p.0 == k { return p.1.clone() } }
+    ""
+}
+
+priv fn set_key(mut list: Vec<(str, str)>, k: str, v: str) {
+    for p in mut list {
+        if p.0 == k {
+            p.1 = v.clone()
+            return
+        }
+    }
+    list.push((k.clone(), v.clone()))
+}
+
+/// The settings of one .npmrc text that npm exports to scripts as `npm_config_<key>`, with
+/// `-` turned into `_`: plain keys only (no `//registry/:token`, `@scope:registry` or `_auth`
+/// lines), and `false` exported as empty.
+pub fn npmrc_settings(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let k_view: view str = line[..eq]
+        let key = k_view.to_owned().trim()
+        let v_view: view str = line[eq + 1..]
+        let value = v_view.to_owned().trim()
+        if key.is_empty() || key.starts_with("/") || key.starts_with("_") || key.starts_with("@") || key.contains(":") || key.ends_with("[]") { continue }
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            let inner: view str = value[1..value.len() - 1]
+            value = inner.to_owned()
+        }
+        if value == "false" { value = "" }
+        out.push((std.text.ascii_lower_str(key.replace("-", "_")), value))
+    }
+    out
+}
+
+/// A version number (`v26.15.1`, `26.1.0`) among the folders of a path, as nvm, fnm, volta,
+/// asdf and Homebrew lay node out; empty when there is none.
+pub fn version_in_path(path: str) -> str {
+    for part in path.split("/") {
+        let p = if part.starts_with("v") { let tail: view str = part[1..]
+            tail.to_owned() } else { part.clone() }
+        let pieces = p.split(".")
+        if pieces.len() != 3 { continue }
+        let ok = true
+        for piece in pieces {
+            if piece.is_empty() { ok = false }
+            for i in 0..piece.len() {
+                let ch = piece.byte(i)
+                if ch < '0' || ch > '9' { ok = false }
+            }
+        }
+        if ok { return p }
+    }
+    ""
+}
+
+/// The full path of `name` on PATH, or empty.
+pub fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    }
+    ""
+}
+
+/// Where this gush binary is (for npm_execpath).
+priv fn self_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+    let a0 = std.text.from_utf8_slice(raw.view_of()) ?? ""
+    if a0.is_empty() { return "gush" }
+    if a0.contains("/") { return std.sys.Fs.resolve(a0) ?? a0.clone() }
+    let found = which(a0)
+    if found.is_empty() { a0.clone() } else { std.sys.Fs.resolve(found) ?? found }
+}
+
+/// The `npm_package_*` variables npm sets from a package.json (npm RFC 183): name, version,
+/// and everything under config, engines and bin, flattened with `_`.
+pub fn package_vars(manifest: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        for key in ["name", "version", "config", "engines", "bin"] {
+            if c.opt_field(key)? is .Some(v) { flatten(v, key, mut out)? }
+        }
+    }
+    out
+}
+
+priv fn flatten(v: std.json.Cursor, prefix: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    match v.kind()? {
+        .Object => {
+            let it = v
+            while it.next_field()? is .Some(f) {
+                flatten(f.value, "${prefix}_${std.text.from_utf8_slice(f.key_raw) ?? ""}", mut out)?
+            }
+        }
+        .Array => {
+            let it = v
+            let i: u64 = 0
+            while it.next_elem()? is .Some(x) {
+                flatten(x, "${prefix}_$i", mut out)?
+                i += 1
+            }
+        }
+        .Str => out.push((prefix.clone(), v.as_str()?))
+        .Null => out.push((prefix.clone(), ""))
+        .Bool => out.push((prefix.clone(), if (std.text.from_utf8_slice(v.raw()?) ?? "") == "true" { "true" } else { "" }))
+        _ => out.push((prefix.clone(), std.text.from_utf8_slice(v.raw()?) ?? ""))
+    }
+}
+
+/// The extra `npm_package_*` variables npm sets for a dependency's install scripts.
+pub fn dep_vars(e: gush.lock.Entry, root: str) -> Vec<(str, str)> {
+    // npm shows local tarballs by absolute path.
+    let resolved = if e.resolved.starts_with("file:") && !e.resolved.starts_with("file:/") {
+        let rel: view str = e.resolved[5..]
+        "file:${std.path.normalize(std.path.join(root, rel.to_owned()))}"
+    } else {
+        e.resolved.clone()
+    }
+    [
+        ("resolved", resolved),
+        ("integrity", e.integrity.clone()),
+        ("dev", flag(e.dev)),
+        ("optional", flag(e.optional)),
+        ("dev_optional", flag(e.dev_optional)),
+        ("peer", ""),
+    ]
+}
+
+priv fn flag(b: bool) -> str { if b { "true" } else { "" } }
+
+/// npm's PATH for a script of the package in `pkg_dir`: node_modules/.bin of that folder and
+/// every folder above it, npm's node-gyp shim, then the caller's PATH.
+pub fn path_for(c: Ctx, pkg_dir: str, extra: [str]) -> str needs { std.sys.Env } {
+    let parts: Vec<str> = []
+    for e in extra { parts.push(e.clone()) }
+    for b in gush.run.bin_dirs(pkg_dir) { parts.push(b.clone()) }
+    if !c.node_gyp_bin.is_empty() { parts.push(c.node_gyp_bin.clone()) }
+    parts.push(std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    std.text.join(parts, ":")
+}
+
+/// Every `KEY=VALUE` a script gets on top of the caller's environment (PATH aside).
+pub fn vars(c: Ctx, pkg_dir: str, manifest: [u8], extra_pkg: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("npm_command=${c.command}")
+    out.push("npm_execpath=${c.exec_path}")
+    if !c.node.is_empty() {
+        out.push("npm_node_execpath=${c.node}")
+        out.push("NODE=${c.node}")
+    }
+    out.push("INIT_CWD=${c.init_cwd}")
+    out.push("COLOR=${c.color}")
+    out.push("EDITOR=${c.editor}")
+    for kv in c.config { out.push("npm_config_${kv.0}=${kv.1}") }
+    out.push("npm_package_json=${std.path.join(pkg_dir, "package.json")}")
+    for kv in package_vars(manifest) { out.push("npm_package_${kv.0}=${kv.1}") }
+    for kv in extra_pkg { out.push("npm_package_${kv.0}=${kv.1}") }
+    out
+}
+
+/// One `/usr/bin/env ... <shell> -c` command running `steps` ((event, script) pairs) in order
+/// for the package in `pkg_dir`, stopping at the first failure. With the default shell they
+/// share one /bin/sh; a `script-shell` runs each step on its own, as npm does.
+pub fn lifecycle_command(c: Ctx, pkg_dir: str, steps: [(str, str)], extra_pkg: [(str, str)], extra_path: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let manifest = std.sys.Fs.read(std.path.join(pkg_dir, "package.json")) ?? []
+    let script = "set -e\n"
+    for st in steps {
+        script.push("export npm_lifecycle_event=${std.os.shell_quote(st.0)}\nexport npm_lifecycle_script=${std.os.shell_quote(st.1)}\n")
+        if c.shell == "/bin/sh" || c.shell == "sh" {
+            script.push("${st.1}\n")
+        } else {
+            script.push("${std.os.shell_quote(c.shell)} -c ${std.os.shell_quote(st.1)}\n")
+        }
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "PATH=${path_for(c, pkg_dir, extra_path)}")
+    for v in vars(c, pkg_dir, manifest, extra_pkg) { std.sys.arg(mut cmd, v) }
+    std.sys.arg(mut cmd, "/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.cwd = pkg_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd
+}
+
+/// argv for running one script attached to the terminal (`gush run`): /usr/bin/env with
+/// npm's variables, then the script shell.
+pub fn run_argv(c: Ctx, pkg_dir: str, manifest: [u8], event: str, script: str) -> Vec<str> needs { std.sys.Env } {
+    let words: Vec<str> = ["/usr/bin/env", "PATH=${path_for(c, pkg_dir, [])}"]
+    for v in vars(c, pkg_dir, manifest, []) { words.push(v.clone()) }
+    words.push("npm_lifecycle_event=$event")
+    words.push("npm_lifecycle_script=$script")
+    words.push(c.shell.clone())
+    words.push("-c")
+    words.push(script.clone())
+    words
+}
+
+test "package variables follow npm's RFC 183" {
+    let pj = std.bytes.of_str(r#"{ "name": "x", "version": "1.2.3", "description": "no", "config": { "port": "8080", "deep": { "on": true, "off": false } }, "engines": { "node": ">=18" }, "bin": { "x-cli": "cli.js" }, "files": ["a"] }"#)
+    let v = package_vars(pj)
+    assert lookup(v, "name") == "x"
+    assert lookup(v, "version") == "1.2.3"
+    assert lookup(v, "config_port") == "8080"
+    assert lookup(v, "config_deep_on") == "true"
+    assert has_key(v, "config_deep_off") && lookup(v, "config_deep_off") == ""
+    assert lookup(v, "engines_node") == ">=18"
+    assert lookup(v, "bin_x-cli") == "cli.js"
+    assert !has_key(v, "description") && !has_key(v, "files_0")
+}
+
+test "exports .npmrc settings like npm" {
+    let s = npmrc_settings("legacy-peer-deps=true\n@foo:registry=https://x/\n//registry.npmjs.org/:_authToken=abc\n_auth=zz\nfoo-bar = baz\nfund=false\n# c\nscript-shell=\"/bin/bash\"\n")
+    assert s.len() == 4
+    assert lookup(s, "legacy_peer_deps") == "true"
+    assert lookup(s, "foo_bar") == "baz"
+    assert has_key(s, "fund") && lookup(s, "fund") == ""
+    assert lookup(s, "script_shell") == "/bin/bash"
+}
+
+test "node versions from install paths" {
+    assert version_in_path("/Users/u/.nvm/versions/node/v26.15.1/bin/node") == "26.15.1"
+    assert version_in_path("/opt/homebrew/Cellar/node/24.1.0/bin/node") == "24.1.0"
+    assert version_in_path("/usr/bin/node") == ""
+}
+
+test "script environment" {
+    let c = Ctx { command: "run", init_cwd: "/w", exec_path: "/bin/gush", node: "/n/bin/node", config: [("user_agent", "gush/x")] }
+    let v = vars(c, "/p", std.bytes.of_str(r#"{"name":"p","version":"1.0.0"}"#), dep_vars(gush.lock.Entry { path: "node_modules/p", name: "p", dev: true, resolved: "file:../t.tgz" }, "/w/app"))
+    assert v.contains("npm_command=run")
+    assert v.contains("npm_execpath=/bin/gush")
+    assert v.contains("NODE=/n/bin/node")
+    assert v.contains("npm_config_user_agent=gush/x")
+    assert v.contains("npm_package_json=/p/package.json")
+    assert v.contains("npm_package_name=p")
+    assert v.contains("npm_package_dev=true")
+    assert v.contains("npm_package_optional=")
+    assert v.contains("npm_package_resolved=file:/w/t.tgz")
+}

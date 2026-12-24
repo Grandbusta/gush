@@ -42,6 +42,8 @@ pub struct Node {
     pub dev_optional: bool = false
     /// In the tree only through peer dependencies (npm's `peer` flag).
     pub peer: bool = false
+    /// Shipped inside its parent's tarball (npm's `inBundle`).
+    pub in_bundle: bool = false
     /// Which override rule set applies to this package's dependencies (index into
     /// `Tree.ov_ctx`).
     pub ov: u64 = 0
@@ -73,6 +75,10 @@ pub struct Tree {
     pub scratch: str = ""
     /// Override rule sets: 0 is the project's top-level `overrides`.
     pub ov_ctx: Vec<Vec<gush.overrides.Rule>> = []
+    /// npm compatibility knobs, copied from [[Input]].
+    pub pins: Map<str, Vec<str>> = Map.new()
+    pub prefer_dedupe: bool = false
+    pub strategy: str = ""
 }
 
 /// A resolution that cannot complete.
@@ -161,6 +167,13 @@ pub struct Input {
     pub old: Vec<gush.lock.Entry> = []
     /// package.json `overrides`.
     pub overrides: Vec<gush.overrides.Rule> = []
+    /// Versions to prefer by registry name when nothing locked fits (`gush import`: the
+    /// versions another package manager's lockfile had).
+    pub pins: Map<str, Vec<str>> = Map.new()
+    /// `--prefer-dedupe`: pick a version already in the tree when it satisfies the range.
+    pub prefer_dedupe: bool = false
+    /// npm's `install-strategy`: "" / "hoisted", "nested" or "shallow".
+    pub strategy: str = ""
 }
 
 /// Builds the dependency tree npm would build: each package as high in node_modules as it
@@ -169,6 +182,9 @@ pub struct Input {
 pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
     let t = Tree { workspaces: input.workspace_globs.clone(), dir: input.dir.clone(), store: gush.store.root(), scratch: gush.add.scratch_dir() }
     t.ov_ctx.push(input.overrides.clone())
+    t.pins = input.pins.clone()
+    t.prefer_dedupe = input.prefer_dedupe
+    t.strategy = input.strategy.clone()
     let regs = gush.registry.load_registries(input.dir)
     let auth = gush.npmrc.load(input.dir)
     let packs: Map<str, gush.registry.Packument> = Map.new()
@@ -419,6 +435,7 @@ priv fn place_edge(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str
         .None => ""
         .Some(j) => conflict_loc(t, j, from.path, r.name)
     }
+    let loc = gush.npmcompat.strategy_loc(t, loc, from, r.name, r.kind == Kind.Peer || r.kind == Kind.PeerOptional)
     let path = child_path(loc, r.name)
     if t.by_path.contains(path) {
         t.warnings.push("${from.name}: needs ${r.name}@${r.spec}, but $path already holds an incompatible version")
@@ -478,7 +495,7 @@ priv fn place_edge(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str
         }
         fail ResolveError { message: why }
     }
-    let version = p.pick(range)
+    let version = gush.npmcompat.preferred(t, p, real, range)
     if version.is_empty() {
         if r.kind == Kind.Optional {
             t.warnings.push("skipped optional ${r.name}: no version matches ${r.spec}")
@@ -701,7 +718,7 @@ priv fn node_from_entry(e: gush.lock.Entry, path: str, name: str) -> Node {
 
 /// npm's `dev` / `optional` / `devOptional` flags: what a production or optional-less
 /// install may leave out.
-priv fn compute_flags(mut t: Tree) {
+pub fn compute_flags(mut t: Tree) {
     let n = t.nodes.len()
     let prod_req = reach(t, false, false)
     let prod_any = reach(t, false, true)

@@ -24,6 +24,10 @@ pub struct Options {
     pub focus: Vec<str> = []
     /// Bun projects: "hoisted" or "isolated" (`--linker`); empty lets bunfig and bun.lock decide.
     pub linker: str = ""
+    /// Install from this lockfile text instead of the file (`--no-save`, `--no-package-lock`).
+    pub lock_text: str = ""
+    /// npm_command, script-shell and foreground-scripts for lifecycle scripts.
+    pub scripts: gush.npmenv.ScriptOptions = gush.npmenv.ScriptOptions {}
 }
 
 /// What an install did.
@@ -82,7 +86,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let scripts_asked = !o.ignore_scripts
     let o = o.clone()
     if !cross.is_empty() { o.ignore_scripts = true }
-    let lock_path = std.path.join(o.dir, "package-lock.json")
+    // npm-shrinkwrap.json, when present, wins over package-lock.json (same format).
+    let lock_path = gush.npmcompat.lock_path(o.dir)
     let bun_path = std.path.join(o.dir, "bun.lock")
     let from_bun = false
     let trusted: Vec<str> = []
@@ -96,12 +101,15 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let pnpm_path = std.path.join(o.dir, "pnpm-lock.yaml")
     let pnpm_layout = gush.pnpmmodules.Layout {}
     let pnpm_lock_text = ""
-    let lock = if std.sys.Fs.exists(lock_path)? {
-        let text = std.sys.Fs.read(lock_path)?
-        gush.lock.parse(text) catch {
-            gush.lock.LockError.Unsupported { version } => fail InstallError { message: "package-lock.json is version $version; gush needs version 2 or 3 (npm 7 or newer writes them). Run `npm install --lockfile-version 3` to upgrade it." },
+    let lock = if !o.lock_text.is_empty() || std.sys.Fs.exists(lock_path)? {
+        let text = if o.lock_text.is_empty() { std.sys.Fs.read(lock_path)? } else { std.bytes.of_str(o.lock_text) }
+        let parsed = gush.lock.parse(text) catch {
+            gush.lock.LockError.Unsupported { version } => fail InstallError { message: "package-lock.json is version $version; gush reads versions 1 to 3." },
             gush.lock.LockError.Json { at, expected } => fail InstallError { message: "package-lock.json is not valid JSON (at byte $at, expected $expected)" },
         }
+        // Version 1 (npm 5/6) leaves out commands, platforms and scripts: fill them in.
+        if parsed.version == 1 { sum.warnings.append_move(gush.lockv1.fill(mut parsed, o.dir)) }
+        parsed
     } else if std.sys.Fs.exists(bun_path)? {
         from_bun = true
         let bun_text = std.sys.Fs.read(bun_path)?
@@ -142,7 +150,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     } else {
         fail InstallError { message: "no package-lock.json or bun.lock in ${o.dir}. gush ci installs from an existing lockfile: run `gush install` (or `npm install`) once to create one." }
     }
-    let lock_name = if from_bun { "bun.lock" } else if from_pnpm { "pnpm-lock.yaml" } else if from_yarn1 { "yarn.lock" } else { "package-lock.json" }
+    let lock_name = if from_bun { "bun.lock" } else if from_pnpm { "pnpm-lock.yaml" } else if from_yarn1 { "yarn.lock" } else { std.path.file_name(lock_path) ?? "package-lock.json" }
     let relock = if from_bun { "bun install" } else if from_pnpm { "pnpm install" } else if from_yarn1 { "yarn install" } else { "npm install" }
 
     // npm ci refuses a lockfile that no longer matches package.json; so does gush.
@@ -160,7 +168,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     if !read_ok { fail InstallError { message: "package.json is not valid JSON" } }
     // pnpm doesn't record peer dependencies of projects.
-    let root_locked = if from_pnpm { peers_as_deps(manifest_specs, lock.root_specs) } else { lock.root_specs.clone() }
+    let root_locked = if from_pnpm { peers_as_deps(manifest_specs, lock.root_specs) } else if lock.version == 1 { gush.lockv1.root_specs(manifest_specs, lock) } else { lock.root_specs.clone() }
     if from_pnpm { manifest_specs = without_peers(manifest_specs) }
     let drift = gush.lock.spec_mismatch(manifest_specs, root_locked).replace("package-lock.json", lock_name)
     // bun.lock also records each workspace's dependencies; check those too.
@@ -180,6 +188,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let d = gush.lock.spec_mismatch(specs, ws_locked).replace("package-lock.json", lock_name)
         if !d.is_empty() { drift = "${ws.0}: $d" }
     }
+    // --no-save / --no-package-lock: the lock was resolved in memory and package.json may
+    // not list what it holds.
+    if !o.lock_text.is_empty() { drift = "" }
     if !drift.is_empty() {
         fail InstallError { message: "package.json and $lock_name are out of sync: $drift.\nRun `$relock` to update the lockfile, then run gush again." }
     }
@@ -599,6 +610,12 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             link_bin(o.dir, w.entry, b.0, b.1, from_bun)?
         }
     }
+    // Packages bundled inside their parent's tarball get command links too, as npm makes them.
+    if !from_bun && !from_pnpm && !from_yarn1 {
+        for e in gush.lockv1.bundled_bins(o.dir, lock.entries) {
+            for b in e.bins { link_bin(o.dir, e, b.0, b.1, false)? }
+        }
+    }
 
     for af in lock.after_files {
         let f = std.path.join(o.dir, af.0)
@@ -611,6 +628,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     if scripts_asked && !cross.is_empty() { sum.warnings.push("install scripts were not run: $cross") }
     if !o.ignore_scripts {
         let extra_path = npm_gyp_dir()
+        let ctx = gush.npmenv.context(o.dir, o.scripts)
         let scripted: Vec<Want> = []
         for w in to_add {
             if w.entry.has_install_script && desired.contains(w.entry.path) && !prebuilt.contains(w.entry.path) { scripted.push(w.clone()) }
@@ -627,12 +645,17 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
                 let pkg_dir = std.path.join(o.dir, w.entry.path)
                 let plan = lifecycle_plan(pkg_dir, ["preinstall", "install", "postinstall"], true)
                 if plan.is_empty() { continue }
-                cmds.push(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone(), node_options: lock.node_options.clone() }, plan))
+                let cmd = script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: pkg_dir.clone(), name: w.entry.name.clone(), version: w.entry.version.clone(), extra_path: extra_path.clone(), ctx: ctx.clone(), extra: with_node_options(gush.npmenv.dep_vars(w.entry, ctx.local_prefix), lock.node_options) }, plan)
+                if o.scripts.foreground {
+                    cmd.stdout = std.sys.Stream.Inherit
+                    cmd.stderr = std.sys.Stream.Inherit
+                }
+                cmds.push(cmd)
                 who.push(at - 1)
                 sum.scripts += plan.len()
             }
             if cmds.is_empty() { continue }
-            let outs = std.sys.run_batch(cmds, 8)?
+            let outs = std.sys.run_batch(cmds, if o.scripts.foreground { 1 } else { 8 })?
             for k in 0..outs.len() {
                 let w = scripted[who[k]].clone()
                 if outs[k].status is std.sys.Exit.Code { code: 0 } {
@@ -653,7 +676,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let root_plan = if o.rebuild { [] } else { lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false) }
         if !root_plan.is_empty() && (!o.partial || o.focus.contains("")) {
-            let out = std.sys.Process.run_status(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: o.dir.clone(), name: lock.root_name.clone(), extra_path: extra_path.clone() }, root_plan))?
+            let out = std.sys.Process.run_status(script_command(ScriptEnv { root: o.dir.clone(), pkg_dir: o.dir.clone(), name: lock.root_name.clone(), extra_path: extra_path.clone(), ctx: ctx.clone(), extra: with_node_options([], lock.node_options) }, root_plan))?
             sum.scripts += root_plan.len()
             if !(out.status is std.sys.Exit.Code { code: 0 }) {
                 fail InstallError { message: "the project's own install script failed\n${out.stdout}" }
@@ -1581,33 +1604,26 @@ priv struct ScriptEnv {
     pub version: str = ""
     /// More PATH entries (npm's bundled node-gyp), or empty.
     pub extra_path: str = ""
-    pub node_options: str = ""
+    /// npm's script environment, and the dependency's extra npm_package_* variables.
+    pub ctx: gush.npmenv.Ctx = gush.npmenv.Ctx {}
+    pub extra: Vec<(str, str)> = []
 }
 
 /// One shell command that runs a package's lifecycle scripts in order, stopping at the
 /// first failure, with npm's environment variables set.
-priv fn script_command(env: ScriptEnv, plan: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
-    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    let bins = "${std.path.join(env.pkg_dir, "node_modules/.bin")}:${std.path.join(env.root, "node_modules/.bin")}"
-    if !env.extra_path.is_empty() { bins.push(":${env.extra_path}") }
-    let script = "set -e\n"
-    for step in plan {
-        script.push("export npm_lifecycle_event=${step.0}\n${step.1}\n")
-    }
-    let cmd = std.sys.command("/usr/bin/env")
-    std.sys.arg(mut cmd, "PATH=$bins:$path")
-    std.sys.arg(mut cmd, "npm_package_name=${env.name}")
-    std.sys.arg(mut cmd, "npm_package_version=${env.version}")
-    std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
-    std.sys.arg(mut cmd, "INIT_CWD=${env.root}")
-    if !env.node_options.is_empty() { std.sys.arg(mut cmd, "NODE_OPTIONS=${env.node_options}") }
-    std.sys.arg(mut cmd, "/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    cmd.cwd = env.pkg_dir.clone()
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.MergeStdout
-    cmd
+priv fn script_command(env: ScriptEnv, plan: [(str, str)]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let pkg_dir = std.sys.Fs.resolve(env.pkg_dir) ?? env.pkg_dir.clone()
+    let extra: Vec<str> = []
+    // npm's node-gyp shim, when the script context didn't find one.
+    if env.ctx.node_gyp_bin.is_empty() && !env.extra_path.is_empty() { extra.push(env.extra_path.clone()) }
+    gush.npmenv.lifecycle_command(env.ctx, pkg_dir, plan, env.extra, extra)
+}
+
+/// Yarn's Plug'n'Play needs its hook loaded in install scripts (NODE_OPTIONS=--require .pnp.cjs).
+priv fn with_node_options(vars: Vec<(str, str)>, node_options: str) -> Vec<(str, str)> {
+    let out = vars.clone()
+    if !node_options.is_empty() { out.push(("NODE_OPTIONS", node_options.clone())) }
+    out
 }
 
 /// npm puts its bundled node-gyp on the PATH of install scripts, so native addons build

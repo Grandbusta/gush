@@ -19,6 +19,9 @@ pub struct Request {
     /// Edit these workspaces' package.json (folders relative to `opts.dir`) instead of the
     /// root's (`-w <workspace>`).
     pub workspaces: Vec<str> = []
+    /// npm compatibility: `gush dedupe`, `--prefer-dedupe`, `--no-save`,
+    /// `--no-package-lock`, `--save-bundle`, `--install-strategy`.
+    pub npm: gush.npmcompat.SaveOptions = gush.npmcompat.SaveOptions {}
 }
 
 /// What happened, for the report.
@@ -29,7 +32,7 @@ pub struct Outcome {
     pub resolved_count: u64 = 0
     pub metadata_requests: u64 = 0
     pub lock_written: bool = false
-    /// The lockfile resolved and written.
+    /// The lockfile written: package-lock.json, or npm-shrinkwrap.json when the project has one.
     pub lock_file: str = "package-lock.json"
     /// `name@version` of each package added to package.json.
     pub added: Vec<str> = []
@@ -43,7 +46,7 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let dir = req.opts.dir.clone()
     // A Bun project (bun.lock, no package-lock.json): install exactly what bun.lock pins.
     // Changing it stays Bun's job.
-    let has_npm_lock = std.sys.Fs.exists(std.path.join(dir, "package-lock.json"))?
+    let has_npm_lock = std.sys.Fs.exists(gush.npmcompat.lock_path(dir))?
     let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else if std.sys.Fs.exists(std.path.join(dir, "yarn.lock"))? { "yarn" } else { "" }
     // A project without a lockfile whose package.json names Bun as its package manager gets a
     // bun.lock too.
@@ -140,7 +143,11 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         let edited = gush.project.edit(text, changes) catch {
             gush.project.ProjectError { message } => fail err(message)
         }
-        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))?
+        // --save-bundle and --save-peer --save-optional touch more of package.json.
+        edited = gush.npmcompat.save_extras(text, edited, changes, req.group, req.npm) catch {
+            gush.project.ProjectError { message } => fail err(message)
+        }
+        if req.npm.save { std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))? }
         text = edited
     }
 
@@ -167,10 +174,11 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     if pnpm_mode { return gush.pnpmproject.finish(req, move out)? }
 
     // 2. Is the lockfile still good?
-    let lock_path = std.path.join(dir, "package-lock.json")
+    let lock_path = gush.npmcompat.lock_path(dir)
+    out.lock_file = std.path.file_name(lock_path) ?? "package-lock.json"
     let old: Vec<gush.lock.Entry> = []
     let in_sync = false
-    if std.sys.Fs.exists(lock_path)? {
+    if req.npm.package_lock && std.sys.Fs.exists(lock_path)? {
         let lock_bytes = std.sys.Fs.read(lock_path)?
         let parsed = try gush.lock.parse(lock_bytes)
         if parsed is .Ok(lock) {
@@ -184,13 +192,40 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             if !ok { fail err("package.json is not valid JSON") }
             in_sync = gush.lock.spec_mismatch(specs, lock.root_specs).is_empty()
             old = lock.entries.clone()
+            // An npm 5/6 lockfile: fill it in, re-resolve and write it as version 3 (npm 7+
+            // upgrades it the same way).
+            if lock.version == 1 {
+                let v1 = lock.clone()
+                out.summary.warnings.append_move(gush.lockv1.fill(mut v1, dir))
+                in_sync = false
+                // A tree whose every dependency is still satisfied stays as it is (npm 7+
+                // loads the old tree and finds nothing to fix): only the file is rewritten.
+                if changes.is_empty() && !req.update && !req.npm.dedupe && req.npm.save {
+                    if gush.lockv1.upgrade(v1, std.bytes.of_str(text)) is .Some(rendered) {
+                        std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(rendered))?
+                        out.lock_written = true
+                        out.resolved = true
+                        in_sync = true
+                    }
+                }
+                old = v1.entries
+            }
         }
     }
+    // `gush dedupe`: names locked more than once are resolved afresh, preferring versions
+    // already in the tree (npm's dedupe).
+    if req.npm.dedupe {
+        let dups = gush.npmcompat.duplicated(old)
+        old.retain { e => !dups.contains(e.name) }
+    }
+    let force = req.npm.dedupe || !req.npm.package_lock || !req.npm.save
 
     // 3. Resolve when package.json changed, the lock is missing or stale, or asked to update.
     //    npm doesn't record overrides in the lockfile, so with overrides the tree is always
     //    rechecked (cheap: everything that still fits comes from the lockfile, offline).
-    if req.update || !in_sync || ws_edited || has_overrides(std.bytes.of_str(text)) {
+    let lock_text = ""
+    let tree_entries: Vec<gush.lock.Entry> = []
+    if force || req.update || !in_sync || ws_edited || has_overrides(std.bytes.of_str(text)) {
         if req.update {
             if req.targets.is_empty() {
                 old = []
@@ -237,13 +272,19 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             workspace_globs: globs,
             old,
             overrides,
+            prefer_dedupe: req.npm.prefer_dedupe || req.npm.dedupe,
+            strategy: req.npm.strategy.clone(),
         }) catch {
             gush.resolve.ResolveError { message } => fail err(message)
         }
         if req.opts.progress { show("") }
         let rendered = gush.lockwrite.render(tree)
         let previous = std.sys.Fs.read_text(lock_path) ?? ""
-        if rendered != previous {
+        tree_entries = gush.npmcompat.tree_entries(tree)
+        if !req.npm.save || !req.npm.package_lock {
+            // Install what was resolved without writing package-lock.json.
+            lock_text = rendered.clone()
+        } else if rendered != previous {
             std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(rendered))?
             out.lock_written = true
         }
@@ -255,7 +296,10 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 
     // 4. Install from the lockfile.
     if req.opts.lockfile_only { return out }
-    let s = gush.install.run(req.opts)?
+    let iopts = req.opts.clone()
+    iopts.lock_text = lock_text
+    let s = gush.install.run(iopts)?
+    out.summary.warnings.append_move(gush.npmcompat.shipped_shrinkwraps(dir, tree_entries))
     let warnings = std.mem.replace(mut out.summary.warnings, [])
     out.summary = s
     out.summary.warnings.append_move(warnings)

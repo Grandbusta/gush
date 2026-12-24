@@ -1,0 +1,376 @@
+namespace gush.npmcompat
+
+// npm behaviors around the lockfile: npm-shrinkwrap.json, dedupe, shrinkwraps shipped
+// inside dependencies, and the package.json edits behind npm's save flags.
+
+/// The project's npm lockfile: `npm-shrinkwrap.json` when present (it wins over
+/// `package-lock.json`, as in npm), else `package-lock.json` (which may not exist yet).
+pub fn lock_path(dir: str) -> str needs { std.sys.Fs } {
+    let shrink = std.path.join(dir, "npm-shrinkwrap.json")
+    if std.sys.Fs.exists(shrink) ?? false { return shrink }
+    std.path.join(dir, "package-lock.json")
+}
+
+/// Names that appear more than once in a lockfile: what `npm dedupe` re-resolves.
+pub fn duplicated(entries: [gush.lock.Entry]) -> Vec<str> {
+    let count: Map<str, u64> = Map.new()
+    let order: Vec<str> = []
+    for e in entries {
+        if e.link || e.in_bundle { continue }
+        let n = count.lookup(e.name) ?? 0
+        if n == 0 { order.push(e.name.clone()) }
+        count.insert(e.name.clone(), n + 1)
+    }
+    let out: Vec<str> = []
+    for n in order { if (count.lookup(n) ?? 0) > 1 { out.push(n.clone()) } }
+    out
+}
+
+/// Installed packages that ship their own `npm-shrinkwrap.json`. npm 7+ installs such a
+/// package's dependencies exactly as its shrinkwrap says; Gush resolves them like any other
+/// dependency, so it warns about each one.
+pub fn shipped_shrinkwraps(dir: str, entries: [gush.lock.Entry]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in entries {
+        if e.link || e.in_bundle { continue }
+        let f = std.path.join(std.path.join(dir, e.path), "npm-shrinkwrap.json")
+        if std.sys.Fs.exists(f) ?? false {
+            out.push("${e.name}@${e.version} ships an npm-shrinkwrap.json; gush resolved its dependencies from package.json ranges instead of that file")
+        }
+    }
+    out
+}
+
+/// Where npm's `install-strategy` lets a new package go, given where hoisting would put it
+/// (`loc`, a folder whose node_modules gets it) and its dependent: `nested` keeps every
+/// package under its dependent, `shallow` (`--global-style`) keeps everything below the
+/// project's direct dependencies inside their folders, `hoisted` (default) is unchanged.
+/// A peer goes beside its dependent instead, and never inside a folder whose package has a
+/// peer dependency on it (npm walks up past those).
+pub fn strategy_loc(t: gush.resolve.Tree, loc: str, from: gush.resolve.Node, name: str, peer: bool) -> str {
+    if t.strategy != "nested" && t.strategy != "shallow" { return loc.clone() }
+    let base = if peer && !from.source { gush.resolve.parent_loc(from.path) } else { from.path.clone() }
+    if peer {
+        loop {
+            if base.is_empty() { break }
+            let .Some(i) = t.by_path.lookup(base) else { break }
+            let has_peer = false
+            for p in t.nodes[i].peer_deps { if p.0 == name { has_peer = true } }
+            if !has_peer || t.nodes[i].source { break }
+            base = gush.resolve.parent_loc(base)
+        }
+    }
+    let floor = if t.strategy == "nested" || (from.source && !peer) { base } else { top_folder(base) }
+    if loc.len() < floor.len() { floor } else { loc.clone() }
+}
+
+/// `node_modules/a/node_modules/b` -> `node_modules/a` (`node_modules/@s/a` for scopes).
+pub fn top_folder(path: str) -> str {
+    let marker = "node_modules/"
+    if !path.starts_with(marker) { return path.clone() }
+    let rest_view: view str = path[marker.len()..]
+    let rest = rest_view.to_owned()
+    let slash = rest.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return path.clone() }
+    let end = if rest.starts_with("@") {
+        let second = rest.find_from("/", slash + 1) ?? std.u64.MAX
+        if second == std.u64.MAX { return path.clone() }
+        second
+    } else {
+        slash
+    }
+    let head: view str = path[..marker.len() + end]
+    head.to_owned()
+}
+
+/// The version to install for `real@range` from packument `p`: the highest pinned version
+/// (`gush import`) or, with `--prefer-dedupe`, the highest version already in the tree that
+/// satisfies the range and exists in the registry; else npm's usual pick.
+pub fn preferred(t: gush.resolve.Tree, p: gush.registry.Packument, real: str, range: str) -> str {
+    let cands: Vec<str> = []
+    for v in t.pins.lookup(real) ?? [] { cands.push(v.clone()) }
+    if t.prefer_dedupe {
+        for n in t.nodes {
+            if !n.source && !n.link && n.pkg_name == real && !n.resolved.is_empty() { cands.push(n.version.clone()) }
+        }
+    }
+    if cands.is_empty() { return p.pick(range) }
+    let r = range.trim()
+    let tag = !r.is_empty() && !gush.semver.is_range(r)
+    let best = ""
+    let best_v: Option<gush.semver.Version> = .None
+    for c in cands {
+        let .Some(v) = (try gush.semver.parse(c)).ok() else { continue }
+        // A dist-tag (`latest`, `next`) was resolved by the other tool to the pinned version.
+        if !tag && !gush.semver.satisfies_str(r, c) { continue }
+        let higher = match best_v {
+            .Some(b) => gush.semver.compare(v, b) == Ordering.Greater
+            .None => true
+        }
+        if higher {
+            best = c.clone()
+            best_v = .Some(v)
+        }
+    }
+    if !best.is_empty() && p.pick(best) == best { return best }
+    p.pick(range)
+}
+
+/// npm's install/save flags that Gush honors beyond its own.
+pub struct SaveOptions {
+    /// `--no-save`: leave package.json and package-lock.json alone.
+    pub save: bool = true
+    /// `--no-package-lock` / `--package-lock=false`: ignore package-lock.json, don't write it.
+    pub package_lock: bool = true
+    /// `gush dedupe`.
+    pub dedupe: bool = false
+    /// `--prefer-dedupe`.
+    pub prefer_dedupe: bool = false
+    /// `--save-bundle`: also list added packages in bundleDependencies.
+    pub save_bundle: bool = false
+    /// `--save-peer --save-optional`: mark added peers optional in peerDependenciesMeta.
+    pub peer_optional: bool = false
+    /// `--install-strategy` (`--global-style` is `shallow`, `--legacy-bundling` `nested`).
+    pub strategy: str = ""
+    /// `--save-peer`.
+    pub save_peer: bool = false
+    /// `--install-links`. npm 11 still links a project's own `file:` folders with it (it
+    /// only packs `file:` dependencies of other packages, whose dependencies Gush leaves
+    /// alone), so it is accepted and changes nothing.
+    pub install_links: bool = false
+}
+
+/// Reads one of npm's flags that Gush takes on top of its own; false when `t` isn't one.
+/// A bad value sets `error`.
+pub fn parse_flag(t: str, mut o: SaveOptions, mut so: gush.npmenv.ScriptOptions, mut error: str) -> bool {
+    if t == "--no-save" || t == "--save=false" {
+        o.save = false
+    } else if t == "--save" || t == "-S" || t == "--save=true" {
+        o.save = true
+    } else if t == "--no-package-lock" || t == "--package-lock=false" {
+        o.package_lock = false
+    } else if t == "--package-lock" || t == "--package-lock=true" {
+        o.package_lock = true
+    } else if t == "--prefer-dedupe" || t == "--prefer-dedupe=true" {
+        o.prefer_dedupe = true
+    } else if t == "--save-bundle" || t == "-B" {
+        o.save_bundle = true
+    } else if t == "--save-peer" {
+        o.save_peer = true
+    } else if t == "--global-style" {
+        o.strategy = "shallow"
+    } else if t == "--legacy-bundling" {
+        o.strategy = "nested"
+    } else if t.starts_with("--install-strategy=") {
+        let v_view: view str = t[19..]
+        let v = v_view.to_owned()
+        if v == "hoisted" || v == "nested" || v == "shallow" {
+            o.strategy = v
+        } else if v == "linked" {
+            error = "--install-strategy=linked isn't supported (use hoisted, nested or shallow)"
+        } else {
+            error = "unknown install strategy \"$v\" (use hoisted, nested or shallow)"
+        }
+    } else if t == "--install-links" || t == "--install-links=true" {
+        o.install_links = true
+    } else if t == "--no-install-links" || t == "--install-links=false" {
+        o.install_links = false
+    } else if t == "--foreground-scripts" || t == "--foreground-scripts=true" {
+        so.foreground = true
+    } else if t == "--foreground-scripts=false" || t == "--no-foreground-scripts" {
+        so.foreground = false
+    } else if t.starts_with("--script-shell=") {
+        let v_view: view str = t[15..]
+        so.shell = v_view.to_owned()
+    } else {
+        return false
+    }
+    true
+}
+
+/// The rest of npm's package.json edits for added packages: `--save-peer` keeps a
+/// devDependencies entry beside the peer (updated to the same spec) and sets
+/// peerDependenciesMeta; `--save-bundle` adds the names to bundleDependencies (sorted).
+pub fn save_extras(before: str, edited: str, changes: [gush.project.Change], group: str, o: SaveOptions) -> str fails { gush.project.ProjectError } {
+    let adds: Vec<gush.project.Change> = []
+    for c in changes { if !c.group.is_empty() { adds.push(c.clone()) } }
+    if adds.is_empty() { return edited.clone() }
+    let out = edited.clone()
+    if group == "peerDependencies" {
+        let had_dev = names_in(before, "devDependencies")
+        let dev: Vec<gush.project.Change> = []
+        for c in adds {
+            if had_dev.contains(c.name) { dev.push(gush.project.Change { group: "devDependencies", name: c.name.clone(), spec: c.spec.clone() }) }
+        }
+        if !dev.is_empty() { out = gush.project.edit(out, dev)? }
+        let meta = raw_members(out, "peerDependenciesMeta")
+        let touched = false
+        for c in adds {
+            let had: Option<u64> = .None
+            for i in 0..meta.len() { if meta[i].0 == c.name { had = .Some(i) } }
+            if o.peer_optional {
+                if had is .Some(i) { let _ = try meta.remove(i) }
+                meta.push((c.name.clone(), "{\"optional\":true}"))
+                touched = true
+            } else if had is .Some(i) {
+                if meta[i].1.contains("true") {
+                    meta[i].1 = "{\"optional\":false}"
+                    touched = true
+                }
+            }
+        }
+        if touched {
+            let items: Vec<str> = []
+            for m in meta { items.push("${gush.lockwrite.q(m.0)}:${m.1}") }
+            out = set_field(out, "peerDependenciesMeta", "{${std.text.join(items, ",")}}")?
+        }
+    } else if o.save_bundle {
+        let names = string_items(out, "bundleDependencies")
+        if names.is_empty() { names = string_items(out, "bundledDependencies") }
+        for c in adds { if !names.contains(c.name) { names.push(c.name.clone()) } }
+        names.sort_by { a, b => a.cmp(b) }
+        let items: Vec<str> = []
+        for n in names { items.push(gush.lockwrite.q(n)) }
+        out = set_field(out, "bundleDependencies", "[${std.text.join(items, ",")}]")?
+    }
+    out
+}
+
+/// The keys of a top-level object field of a JSON text.
+priv fn names_in(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in raw_members(text, key) { out.push(m.0.clone()) }
+    out
+}
+
+/// The members of a top-level object field, each value as raw JSON.
+priv fn raw_members(text: str, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if c.opt_field(key)? is .Some(obj) {
+            if obj.kind()? == std.json.Kind.Object {
+                let it = obj
+                while it.next_field()? is .Some(f) {
+                    out.push((std.text.from_utf8_slice(f.key_raw) ?? "", std.text.from_utf8_slice(f.value.raw()?) ?? "null"))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The strings of a top-level array field.
+priv fn string_items(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if c.opt_field(key)? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array { gush.lock.read_strs(arr, mut out)? }
+        }
+    }
+    out
+}
+
+/// Sets top-level field `key` of a JSON object text to the raw JSON `value` (in place, or
+/// appended), keeping the file's indentation.
+pub fn set_field(text: str, key: str, value: str) -> str fails { gush.project.ProjectError } {
+    let out = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let compact = "{"
+        let first = true
+        let done = false
+        let it = c
+        while it.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let v = if k == key {
+                done = true
+                value.clone()
+            } else {
+                std.text.from_utf8_slice(f.value.raw()?) ?? "null"
+            }
+            if !first { compact.push(",") }
+            first = false
+            compact.push("${gush.lockwrite.q(k)}:$v")
+        }
+        if !done {
+            if !first { compact.push(",") }
+            compact.push("${gush.lockwrite.q(key)}:$value")
+        }
+        compact.push("}")
+        std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: gush.project.indent_of(text) })?
+    } catch {
+        std.json.Bad { at, .. } => fail gush.project.ProjectError { message: "package.json is not valid JSON (at byte $at)" }
+    }
+    if out.ends_with("\n") { out } else { "$out\n" }
+}
+
+/// The installed packages of a resolved tree, as lock entries (path, name, version).
+pub fn tree_entries(t: gush.resolve.Tree) -> Vec<gush.lock.Entry> {
+    let out: Vec<gush.lock.Entry> = []
+    for n in t.nodes {
+        if n.source || n.link { continue }
+        out.push(gush.lock.Entry { path: n.path.clone(), name: n.pkg_name.clone(), version: n.version.clone() })
+    }
+    out
+}
+
+test "finds duplicated names" {
+    let es: Vec<gush.lock.Entry> = [
+        gush.lock.Entry { path: "node_modules/a", name: "a", version: "1.0.0" },
+        gush.lock.Entry { path: "node_modules/b", name: "b", version: "1.0.0" },
+        gush.lock.Entry { path: "node_modules/b/node_modules/a", name: "a", version: "2.0.0" },
+        gush.lock.Entry { path: "node_modules/w", name: "w", link: true },
+    ]
+    assert duplicated(es) == ["a"]
+}
+
+test "install strategies" {
+    assert top_folder("node_modules/a/node_modules/b") == "node_modules/a"
+    assert top_folder("node_modules/@s/a/node_modules/b") == "node_modules/@s/a"
+    assert top_folder("node_modules/a") == "node_modules/a"
+    let t = gush.resolve.Tree {}
+    let _ = t.add(gush.resolve.Node { path: "", name: "p", pkg_name: "p", version: "1.0.0", source: true })
+    let _ = t.add(gush.resolve.Node { path: "node_modules/a", name: "a", pkg_name: "a", version: "1.0.0", peer_deps: [("ts", "*")] })
+    let b = gush.resolve.Node { path: "node_modules/a/node_modules/b", name: "b", pkg_name: "b", version: "1.0.0", peer_deps: [("ts", "*")] }
+    let _ = t.add(b.clone())
+    assert strategy_loc(t, "", b, "c", false) == ""
+    t.strategy = "nested"
+    assert strategy_loc(t, "", b, "c", false) == "node_modules/a/node_modules/b"
+    // A peer goes beside its dependent, and past `a`, which peers on it too.
+    assert strategy_loc(t, "", b, "ts", true) == ""
+    t.strategy = "shallow"
+    assert strategy_loc(t, "", b, "c", false) == "node_modules/a"
+    assert strategy_loc(t, "node_modules/a/node_modules/b", b, "c", false) == "node_modules/a/node_modules/b"
+    assert strategy_loc(t, "", t.nodes[0], "c", false) == ""
+}
+
+test "save flags edit package.json like npm" {
+    let before = "{\n  \"name\": \"x\",\n  \"devDependencies\": {\n    \"react\": \"^17.0.0\"\n  }\n}\n"
+    let ch: Vec<gush.project.Change> = [gush.project.Change { group: "peerDependencies", name: "react", spec: "^18.0.0" }]
+    let edited = gush.project.edit(before, ch)?
+    let o = SaveOptions { peer_optional: true }
+    let out = save_extras(before, edited, ch, "peerDependencies", o)?
+    assert out.contains("\"peerDependencies\": {\n    \"react\": \"^18.0.0\"")
+    assert out.contains("\"devDependencies\": {\n    \"react\": \"^18.0.0\"")
+    assert out.contains("\"peerDependenciesMeta\": {\n    \"react\": {\n      \"optional\": true")
+    let b: Vec<gush.project.Change> = [gush.project.Change { group: "dependencies", name: "b", spec: "^1.0.0" }, gush.project.Change { group: "dependencies", name: "a", spec: "^1.0.0" }]
+    let e2 = gush.project.edit("{\"name\":\"x\"}", b)?
+    let out2 = save_extras("{}", e2, b, "dependencies", SaveOptions { save_bundle: true })?
+    assert out2.contains("\"bundleDependencies\": [\n    \"a\",\n    \"b\"\n  ]")
+}
+
+test "npm flags" {
+    let o = SaveOptions {}
+    let so = gush.npmenv.ScriptOptions {}
+    let e = ""
+    assert parse_flag("--no-save", mut o, mut so, mut e) && !o.save
+    assert parse_flag("--package-lock=false", mut o, mut so, mut e) && !o.package_lock
+    assert parse_flag("--global-style", mut o, mut so, mut e) && o.strategy == "shallow"
+    assert parse_flag("--install-strategy=nested", mut o, mut so, mut e) && o.strategy == "nested"
+    assert parse_flag("--script-shell=/bin/bash", mut o, mut so, mut e) && so.shell == "/bin/bash"
+    assert parse_flag("--foreground-scripts", mut o, mut so, mut e) && so.foreground
+    assert e.is_empty()
+    assert parse_flag("--install-strategy=linked", mut o, mut so, mut e) && !e.is_empty()
+    assert !parse_flag("--frobnicate", mut o, mut so, mut e)
+}
