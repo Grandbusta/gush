@@ -41,7 +41,7 @@ pub struct InstallError {
 }
 
 const STATE_FILE: str = ".gush-state"
-const BATCH: u64 = 256
+const BATCH: u64 = 64
 
 /// One package to place, with its store key.
 priv struct Want {
@@ -52,7 +52,7 @@ priv struct Want {
 /// Installs the project at `o.dir` from its `package-lock.json`, like `npm ci`, but
 /// incrementally: packages already in place stay, and packages already in the store are
 /// cloned instead of downloaded.
-pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, gush.store.Sys } fails { InstallError, std.sys.IoError } {
+pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let sum = Summary {}
     let lock_path = std.path.join(o.dir, "package-lock.json")
     if !std.sys.Fs.exists(lock_path)? {
@@ -182,33 +182,66 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         start = end
     }
 
-    // 4. Place packages, parents before children.
+    // Packages whose install scripts already ran once in this exact setting come from the
+    // store pre-built, and their scripts are skipped.
+    let side_keys: Map<str, str> = Map.new()
+    let prebuilt: Set<str> = []
+    if !o.ignore_scripts {
+        let node_id = node_identity()
+        for w in to_add {
+            if !w.entry.has_install_script || w.entry.link { continue }
+            let sk = side_key(w, desired, node_id)
+            if std.sys.Fs.exists(gush.store.built_dir(store, sk)) ?? false {
+                prebuilt.insert(w.entry.path.clone())
+            }
+            side_keys.insert(w.entry.path.clone(), sk)
+        }
+    }
+
+    // 4. Place packages, parents before children; each depth level in parallel.
     to_add.sort_by { a, b => a.entry.depth().cmp(b.entry.depth()) }
-    for w in to_add {
-        let dst = std.path.join(o.dir, w.entry.path)
-        if std.sys.Fs.exists(dst) ?? false { remove_path(dst)? }
-        if w.entry.link {
-            let parent = std.path.parent(dst) ?? o.dir.clone()
-            std.sys.Fs.make_dir_all(parent)?
-            let target = std.path.relative(parent, std.path.join(o.dir, w.entry.resolved))
-            std.sys.Fs.symlink(target, dst)?
+    let idx: u64 = 0
+    while idx < to_add.len() {
+        let d = to_add[idx].entry.depth()
+        let jobs: Vec<Job> = []
+        let owners: Vec<u64> = []
+        while idx < to_add.len() && to_add[idx].entry.depth() == d {
+            let w = to_add[idx].clone()
+            idx += 1
+            let dst = std.path.join(o.dir, w.entry.path)
+            if w.entry.link {
+                if std.sys.Fs.exists(dst) ?? false { remove_path(dst)? }
+                let parent = std.path.parent(dst) ?? o.dir.clone()
+                std.sys.Fs.make_dir_all(parent)?
+                let target = std.path.relative(parent, std.path.join(o.dir, w.entry.resolved))
+                std.sys.Fs.symlink(target, dst)?
+                sum.added += 1
+                continue
+            }
+            let src = if prebuilt.contains(w.entry.path) {
+                gush.store.built_dir(store, side_keys.lookup(w.entry.path) ?? "")
+            } else {
+                gush.store.package_dir(store, w.key)
+            }
+            if !(std.sys.Fs.exists(src) ?? false) {
+                // An optional package whose download failed.
+                desired.remove(w.entry.path)
+                continue
+            }
+            if !queued.contains(w.key) { sum.reused += 1 }
+            jobs.push(Job { src, dst })
+            owners.push(idx - 1)
+        }
+        let codes = std.tasks.par_map_dynamic(jobs, 4) { j => place(j) }
+        for k in 0..codes.len() {
+            match codes[k] {
+                0 => sum.cloned += 1
+                1 => sum.hardlinked += 1
+                2 => sum.copied += 1
+                _ => fail InstallError { message: "could not place ${to_add[owners[k]].entry.path} in node_modules" }
+            }
             sum.added += 1
-            continue
         }
-        let src = gush.store.package_dir(store, w.key)
-        if !(std.sys.Fs.exists(src) ?? false) {
-            // An optional package whose download failed.
-            desired.remove(w.entry.path)
-            continue
-        }
-        let how = gush.store.link_tree(src, dst)?
-        match how {
-            .Clone => sum.cloned += 1
-            .Hardlink => sum.hardlinked += 1
-            .Copy => sum.copied += 1
-        }
-        if !queued.contains(w.key) { sum.reused += 1 }
-        sum.added += 1
     }
 
     // 5. Command shortcuts in node_modules/.bin.
@@ -219,37 +252,105 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
-    // 6. Install scripts, deepest packages first, then the project's own.
+    // 6. Install scripts: deepest packages first, packages at one depth side by side,
+    //    then the project's own.
     if !o.ignore_scripts {
         let scripted: Vec<Want> = []
         for w in to_add {
-            if w.entry.has_install_script && desired.contains(w.entry.path) { scripted.push(w.clone()) }
+            if w.entry.has_install_script && desired.contains(w.entry.path) && !prebuilt.contains(w.entry.path) { scripted.push(w.clone()) }
         }
         scripted.sort_by { a, b => b.entry.depth().cmp(a.entry.depth()) }
-        for w in scripted {
-            let pkg_dir = std.path.join(o.dir, w.entry.path)
-            let ran = run_lifecycle(o.dir, pkg_dir, w.entry.name, w.entry.version, ["preinstall", "install", "postinstall"], true) catch {
-                InstallError { message } => {
-                    if w.entry.optional {
-                        sum.warnings.push("optional ${w.entry.name} failed to build and was skipped: $message")
-                        remove_path(pkg_dir)?
-                        desired.remove(w.entry.path)
-                        0
-                    } else {
-                        fail InstallError { message }
-                    }
-                }
-                _ => ?
+        let at: u64 = 0
+        while at < scripted.len() {
+            let d = scripted[at].entry.depth()
+            let cmds: Vec<std.sys.Command> = []
+            let who: Vec<u64> = []
+            while at < scripted.len() && scripted[at].entry.depth() == d {
+                let w = scripted[at].clone()
+                at += 1
+                let pkg_dir = std.path.join(o.dir, w.entry.path)
+                let plan = lifecycle_plan(pkg_dir, ["preinstall", "install", "postinstall"], true)
+                if plan.is_empty() { continue }
+                cmds.push(script_command(o.dir, pkg_dir, w.entry.name, w.entry.version, plan))
+                who.push(at - 1)
+                sum.scripts += plan.len()
             }
-            sum.scripts += ran
+            if cmds.is_empty() { continue }
+            let outs = std.sys.run_batch(cmds, 8)?
+            for k in 0..outs.len() {
+                let w = scripted[who[k]].clone()
+                if outs[k].status is std.sys.Exit.Code { code: 0 } {
+                    if side_keys.lookup(w.entry.path) is .Some(sk) {
+                        gush.store.snapshot(store, sk, std.path.join(o.dir, w.entry.path), salt + k)
+                    }
+                    continue
+                }
+                let message = "${w.entry.name}: install script failed\n${outs[k].stdout}"
+                if w.entry.optional {
+                    sum.warnings.push("optional ${w.entry.name} failed to build and was skipped")
+                    remove_path(std.path.join(o.dir, w.entry.path))?
+                    desired.remove(w.entry.path)
+                } else {
+                    fail InstallError { message }
+                }
+            }
         }
-        sum.scripts += run_lifecycle(o.dir, o.dir, lock.root_name, "", ["preinstall", "install", "postinstall", "prepare"], false)?
+        let root_plan = lifecycle_plan(o.dir, ["preinstall", "install", "postinstall", "prepare"], false)
+        if !root_plan.is_empty() {
+            let out = std.sys.Process.run_status(script_command(o.dir, o.dir, lock.root_name, "", root_plan))?
+            sum.scripts += root_plan.len()
+            if !(out.status is std.sys.Exit.Code { code: 0 }) {
+                fail InstallError { message: "the project's own install script failed\n${out.stdout}" }
+            }
+        }
     }
 
     // 7. Remember what is installed, for the next run.
     std.sys.Fs.make_dir_all(modules)?
     std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
     sum
+}
+
+/// Identifies the `node` on PATH (resolved path, size and modification time), so a native
+/// build is never reused under a different Node.
+priv fn node_identity() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, "node")
+        let real = std.sys.Fs.resolve(candidate) ?? ""
+        if real.is_empty() { continue }
+        let st = std.sys.Fs.stat(real) catch {
+            std.sys.IoError { .. } => continue
+        }
+        return "$real:${st.len}:${st.modified.ns}"
+    }
+    "no-node"
+}
+
+/// The store key of the package `name` as Node would resolve it from `path`: the nearest
+/// `node_modules/<name>` walking up from the package.
+pub fn resolve_dep(path: str, name: str, desired: Map<str, str>) -> str {
+    let base = path.clone()
+    loop {
+        let candidate = "$base/node_modules/$name"
+        if desired.lookup(candidate) is .Some(k) { return k }
+        let at = std.text.rfind(base, "/node_modules/") ?? std.u64.MAX
+        if at == std.u64.MAX { break }
+        let head: view str = base[..at]
+        base = head.to_owned()
+    }
+    desired.lookup("node_modules/$name") ?? "-"
+}
+
+/// What a package's install scripts depend on: the package itself, the platform, the Node
+/// binary, and the exact packages it resolves as dependencies.
+priv fn side_key(w: Want, desired: Map<str, str>, node_id: str) -> str {
+    let text = "gush-side-1|${w.key}|${node_platform()}|${node_arch()}|$node_id"
+    for d in w.entry.deps {
+        text.push("|$d=${resolve_dep(w.entry.path, d, desired)}")
+    }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))[..])
 }
 
 /// Node's name for this OS (`process.platform`).
@@ -334,27 +435,24 @@ priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { s
     std.sys.Fs.symlink(rel, link)?
 }
 
-/// Runs the named scripts from `pkg_dir/package.json`, in order. Returns how many ran.
-priv fn run_lifecycle(root: str, pkg_dir: str, name: str, version: str, events: [str], gyp_fallback: bool) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { InstallError, std.sys.IoError } {
-    let manifest = std.path.join(pkg_dir, "package.json")
-    let text = std.sys.Fs.read(manifest) catch {
-        std.sys.IoError { .. } => return 0
+/// The (event, script) pairs to run for a package, in order, from its package.json.
+priv fn lifecycle_plan(pkg_dir: str, events: [str], gyp_fallback: bool) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let plan: Vec<(str, str)> = []
+    let text = std.sys.Fs.read(std.path.join(pkg_dir, "package.json")) catch {
+        std.sys.IoError { .. } => return plan
     }
-    let ran: u64 = 0
     let found_install = false
     for ev in events {
         let script = script_for(text, ev)
         if script.is_empty() { continue }
         if ev == "install" || ev == "preinstall" { found_install = true }
-        run_script(root, pkg_dir, name, version, ev, script)?
-        ran += 1
+        plan.push((ev.clone(), script))
     }
     // npm builds native addons with node-gyp when a package has binding.gyp and no install script.
     if gyp_fallback && !found_install && (std.sys.Fs.exists(std.path.join(pkg_dir, "binding.gyp")) ?? false) {
-        run_script(root, pkg_dir, name, version, "install", "node-gyp rebuild")?
-        ran += 1
+        plan.push(("install", "node-gyp rebuild"))
     }
-    ran
+    plan
 }
 
 /// The text of `scripts.<event>` in a package.json, or empty.
@@ -369,12 +467,17 @@ pub fn script_for(manifest: [u8], event: str) -> str {
     found
 }
 
-priv fn run_script(root: str, pkg_dir: str, name: str, version: str, event: str, script: str) needs { std.sys.Env, std.sys.Process } fails { InstallError, std.sys.IoError } {
+/// One shell command that runs a package's lifecycle scripts in order, stopping at the
+/// first failure, with npm's environment variables set.
+priv fn script_command(root: str, pkg_dir: str, name: str, version: str, plan: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
     let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
     let bins = "${std.path.join(pkg_dir, "node_modules/.bin")}:${std.path.join(root, "node_modules/.bin")}"
+    let script = "set -e\n"
+    for step in plan {
+        script.push("export npm_lifecycle_event=${step.0}\n${step.1}\n")
+    }
     let cmd = std.sys.command("/usr/bin/env")
     std.sys.arg(mut cmd, "PATH=$bins:$path")
-    std.sys.arg(mut cmd, "npm_lifecycle_event=$event")
     std.sys.arg(mut cmd, "npm_package_name=$name")
     std.sys.arg(mut cmd, "npm_package_version=$version")
     std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
@@ -385,12 +488,29 @@ priv fn run_script(root: str, pkg_dir: str, name: str, version: str, event: str,
     cmd.cwd = pkg_dir.clone()
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.MergeStdout
-    let out = std.sys.Process.run_status(cmd)?
-    let ok = out.status is std.sys.Exit.Code { code: 0 }
-    if !ok {
-        let label = if name.is_empty() { "the project" } else { name.clone() }
-        fail InstallError { message: "$label: `$event` script failed: $script\n${out.stdout}" }
+    cmd
+}
+
+/// One package to clone into place.
+priv struct Job {
+    pub src: str
+    pub dst: str
+}
+
+/// Places one package; answers 0 clone, 1 hardlink, 2 copy, 255 failure.
+priv fn place(j: Job) -> u8 needs { std.sys.Fs, gush.store.Sys } {
+    let code = try {
+        if std.sys.Fs.exists(j.dst) ?? false { remove_path(j.dst)? }
+        let how = gush.store.link_tree(j.src, j.dst)?
+        match how {
+            .Clone => 0
+            .Hardlink => 1
+            .Copy => 2
+        }
+    } catch {
+        std.sys.IoError { .. } => 255
     }
+    code
 }
 
 priv fn read_state(text: str) -> Map<str, str> {
@@ -409,6 +529,17 @@ priv fn write_state(m: Map<str, str>) -> str {
     let out = "gush-state 1\n"
     m.for_each { k, v => out.push("$k\t$v\n") }
     out
+}
+
+test "dependencies resolve like Node" {
+    let m: Map<str, str> = Map.new()
+    m.insert("node_modules/a", "A")
+    m.insert("node_modules/b", "B1")
+    m.insert("node_modules/a/node_modules/b", "B2")
+    assert resolve_dep("node_modules/a", "b", m) == "B2"
+    assert resolve_dep("node_modules/c", "b", m) == "B1"
+    assert resolve_dep("node_modules/a/node_modules/x", "b", m) == "B2"
+    assert resolve_dep("node_modules/a", "zzz", m) == "-"
 }
 
 test "os and cpu rules follow npm" {

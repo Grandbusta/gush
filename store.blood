@@ -1,7 +1,7 @@
 namespace gush.store
 
 /// The operating-system calls Gush makes directly.
-extern service Sys {
+shareable extern service Sys {
     /// macOS `clonefile(2)`: a copy-on-write clone of a file or a whole folder tree.
     fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
 }
@@ -28,6 +28,34 @@ pub fn package_dir(store: str, key: str) -> str {
     let head: view str = key[..n]
     let shard = head.to_owned()
     "$store/$shard/$key"
+}
+
+/// The folder holding a package as its install scripts left it, by its side-effects key.
+pub fn built_dir(store: str, side_key: str) -> str {
+    "$store/built/$side_key"
+}
+
+/// Saves `pkg_dir` (without its own node_modules) as the built form of a package, so later
+/// installs can clone it and skip the install scripts. Best effort: a failure only means the
+/// scripts run again next time.
+pub fn snapshot(store: str, side_key: str, pkg_dir: str, salt: u64) needs { std.sys.Fs, Sys } {
+    let _ = try {
+        let final_dir = built_dir(store, side_key)
+        if std.sys.Fs.exists(final_dir)? { return }
+        let tmp_root = std.path.join(store, "tmp")
+        std.sys.Fs.make_dir_all(tmp_root)?
+        let tmp = std.path.join(tmp_root, "built-$side_key-$salt")
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
+        let _ = link_tree(pkg_dir, tmp)?
+        let nested = std.path.join(tmp, "node_modules")
+        if std.sys.Fs.exists(nested)? { std.sys.Fs.remove_tree(nested)? }
+        std.sys.Fs.make_dir_all(std.path.join(store, "built"))?
+        std.sys.Fs.rename(tmp, final_dir) catch {
+            std.sys.IoError { .. } => {
+                let _ = try std.sys.Fs.remove_tree(tmp)
+            }
+        }
+    }
 }
 
 /// True when the package is already unpacked in the store.

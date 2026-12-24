@@ -10,37 +10,93 @@ pub struct FetchError {
 /// The most one tarball may weigh (1 GiB).
 const MAX_TARBALL: u64 = 1_073_741_824
 
-/// Downloads every URL, keeping up to `max_in_flight` requests open at once. Results come
+/// How many times a failed download is tried in all.
+const ATTEMPTS: u64 = 4
+
+/// No overall deadline (big packages on slow links take a while), but give up on a
+/// connection that can't open or that stalls.
+priv fn timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 20_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 }
+}
+
+/// Downloads every URL, keeping up to `max_in_flight` requests open at once, and retries
+/// failures that may be temporary (timeouts, dropped connections, 5xx, 429). Results come
 /// back in the same order as `urls`.
 pub fn get_all(urls: [str], max_in_flight: u64) -> Vec<Result<Vec<u8>, FetchError>> needs { http.Client } {
-    let reqs: Vec<http.ClientRequest> = []
-    for u in urls {
-        let r = http.ClientRequest.get(u).with_max_response_bytes(MAX_TARBALL)
-        reqs.push(r)
-    }
-    let replies = http.Client.execute_all(reqs, max_in_flight)
     let out: Vec<Result<Vec<u8>, FetchError>> = []
-    let i: u64 = 0
-    for rep in move replies {
-        let url = urls[i].clone()
-        i += 1
-        match move rep {
-            .Ok(resp) => {
-                if resp.status == 200 {
-                    out.push(.Ok(resp.body))
-                } else {
-                    out.push(.Err(FetchError { url, reason: "HTTP ${resp.status}" }))
+    for u in urls { out.push(.Err(FetchError { url: u.clone(), reason: "not attempted" })) }
+    let pending: Vec<u64> = []
+    for i in 0..urls.len() { pending.push(i) }
+    let attempt: u64 = 0
+    while !pending.is_empty() && attempt < ATTEMPTS {
+        attempt += 1
+        // Later rounds go gentler: fewer at once, so slow links finish what they start.
+        let width = if attempt == 1 { max_in_flight } else { std.num.max(max_in_flight / (attempt * 2), 2) }
+        let reqs: Vec<http.ClientRequest> = []
+        for i in pending {
+            let r = http.ClientRequest.get(urls[i])
+                .with_max_response_bytes(MAX_TARBALL)
+                .with_timeout(timeout())
+            reqs.push(r)
+        }
+        let replies = http.Client.execute_all(reqs, width)
+        let again: Vec<u64> = []
+        let n: u64 = 0
+        for rep in move replies {
+            let idx = pending[n]
+            n += 1
+            match move rep {
+                .Ok(resp) => {
+                    if resp.status == 200 {
+                        std.mem.replace(mut out[idx], .Ok(resp.body))
+                    } else {
+                        if retryable_status(resp.status) { again.push(idx) }
+                        std.mem.replace(mut out[idx], .Err(FetchError { url: urls[idx].clone(), reason: "HTTP ${resp.status}" }))
+                    }
+                }
+                .Err(e) => {
+                    let (reason, retry) = describe(e)
+                    if retry { again.push(idx) }
+                    std.mem.replace(mut out[idx], .Err(FetchError { url: urls[idx].clone(), reason }))
                 }
             }
-            .Err(e) => out.push(.Err(FetchError { url, reason: describe(e) }))
         }
+        pending = again
     }
     out
 }
 
-priv fn describe(e: http.ClientError) -> str {
+/// Statuses worth asking again for.
+pub fn retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+/// A readable reason, and whether trying again might help.
+priv fn describe(e: http.ClientError) -> (str, bool) {
     match e {
-        http.ClientError.Request { .. } => "request failed"
-        http.ClientError.Response { status, .. } => "HTTP $status"
+        http.ClientError.Request { kind, .. } => {
+            match kind {
+                http.RequestError.Timeout { phase } => ("timed out (${phase})", true)
+                http.RequestError.Connect { detail } => ("could not connect: $detail", true)
+                http.RequestError.Dns { host, detail } => ("could not look up $host: $detail", true)
+                http.RequestError.Transport { detail } => ("connection dropped: $detail", true)
+                http.RequestError.BodyRead { detail } => ("download interrupted: $detail", true)
+                http.RequestError.Tls { detail, .. } => ("TLS failed: $detail", false)
+                other => ("${other}", false)
+            }
+        }
+        http.ClientError.Response { status, kind, .. } => {
+            match kind {
+                http.ResponseError.BodyTooLarge { seen, max } => ("too large ($seen bytes, limit $max)", true)
+                other => ("HTTP $status: ${other}", retryable_status(status))
+            }
+        }
     }
+}
+
+test "retries the right statuses" {
+    assert retryable_status(503)
+    assert retryable_status(429)
+    assert !retryable_status(404)
+    assert !retryable_status(403)
 }

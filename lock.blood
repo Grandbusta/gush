@@ -22,6 +22,8 @@ pub struct Entry {
     pub bins: Vec<(str, str)> = []
     pub os: Vec<str> = []
     pub cpu: Vec<str> = []
+    /// Names this package depends on (regular, optional and peer).
+    pub deps: Vec<str> = []
 }
 
 /// A parsed lockfile.
@@ -93,6 +95,11 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
         if v.opt_field("cpu")? is .Some(c) {
             read_strs(c, mut e.cpu)?
         }
+        for group in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            if v.opt_field(group)? is .Some(d) {
+                read_keys(d, mut e.deps)?
+            }
+        }
         lock.entries.push(move e)
     }
     lock
@@ -106,6 +113,13 @@ priv fn read_strs(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } 
     let it = c
     while it.next_elem()? is .Some(x) {
         out.push(x.as_str()?)
+    }
+}
+
+priv fn read_keys(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    let it = c
+    while it.next_field()? is .Some(f) {
+        out.push(std.text.from_utf8_slice(f.key_raw) ?? "")
     }
 }
 
@@ -174,7 +188,9 @@ test "parses a v3 lockfile" {
               "version": "1.0.0",
               "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
               "integrity": "sha512-abc",
-              "bin": { "a-cli": "bin/cli.js" }
+              "bin": { "a-cli": "bin/cli.js" },
+              "dependencies": { "@s/b": "^2.0.0" },
+              "peerDependencies": { "react": "*" }
             },
             "node_modules/a/node_modules/@s/b": {
               "version": "2.0.0",
@@ -197,6 +213,8 @@ test "parses a v3 lockfile" {
     assert a.bins.len() == 1
     assert a.bins[0].0 == "a-cli"
     assert a.depth() == 1
+    assert a.deps.len() == 2
+    assert a.deps[0] == "@s/b"
     let b = lock.entries[1]
     assert b.name == "@s/b"
     assert b.dev && b.optional
