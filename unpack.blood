@@ -1,0 +1,177 @@
+namespace gush.unpack
+
+/// An npm tarball Gush refuses to unpack.
+@derive(Show)
+pub struct UnpackError {
+    pub reason: str
+}
+
+/// The most a single package may unpack to (2 GiB).
+const MAX_UNPACKED: u64 = 2_147_483_648
+
+/// One file inside a package tarball, after stripping the leading folder.
+pub struct File {
+    pub path: str
+    pub executable: bool
+    pub data: Vec<u8>
+}
+
+/// Decodes an npm `.tgz` into its files. Like npm, the first path component (usually
+/// `package/`) is dropped, links and special entries are skipped, and paths that escape the
+/// package are refused.
+pub fn read_tgz(tgz: [u8]) -> Vec<File> fails { UnpackError } {
+    let tar_bytes = std.compress.gzip.decompress(tgz, MAX_UNPACKED) catch {
+        e => fail UnpackError { reason: "gzip: ${show_gzip_error(e)}" }
+    }
+    read_tar(tar_bytes)?
+}
+
+/// Decodes an uncompressed tar archive (see [[read_tgz]]).
+pub fn read_tar(tar_bytes: [u8]) -> Vec<File> fails { UnpackError } {
+    let opts = tar.Options { validate_paths: false, skip_root_entry: false }
+    let r = tar.Reader.with_options(opts)
+    r.push(tar_bytes)
+    r.finish()
+    let files: Vec<File> = []
+    let active = false
+    let cur_path = ""
+    let cur_exec = false
+    let data = std.bytes.Bytes.new()
+    loop {
+        let step = r.next() catch {
+            e => fail UnpackError { reason: "tar: ${show_tar_error(e)}" }
+        }
+        match step {
+            tar.Step.Entry { header } => {
+                active = false
+                if header.kind == tar.Kind.Regular {
+                    let rel = strip_first(header.path)
+                    if !rel.is_empty() {
+                        if !is_safe(rel) { fail UnpackError { reason: "unsafe path ${header.path}" } }
+                        active = true
+                        cur_path = rel
+                        cur_exec = (header.mode & 0o111) != 0
+                        data = std.bytes.Bytes.with_capacity(header.size)
+                    }
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if active {
+                    let buf = r.buffer()
+                    data.push_bytes(buf[at..at + len])
+                }
+            }
+            tar.Step.EntryEnd => {
+                if active {
+                    active = false
+                    let done = std.mem.replace(mut data, std.bytes.Bytes.new())
+                    files.push(File {
+                        path: std.mem.replace(mut cur_path, ""),
+                        executable: cur_exec,
+                        data: std.bytes.Bytes.into_vec(move done),
+                    })
+                }
+            }
+            tar.Step.End => break
+            tar.Step.NeedMore => fail UnpackError { reason: "tar: truncated archive" }
+        }
+    }
+    files
+}
+
+priv fn show_gzip_error(e: std.compress.gzip.Error) -> str {
+    match e {
+        .BadMagic => "not a gzip file"
+        .Corrupt => "corrupt data"
+        .Truncated => "truncated"
+        .ChecksumMismatch => "checksum mismatch"
+        .OutputTooLarge => "unpacks to more than 2 GiB"
+    }
+}
+
+priv fn show_tar_error(e: tar.Error) -> str {
+    match e {
+        tar.Error.Truncated { at } => "truncated at $at"
+        tar.Error.Checksum { at } => "bad checksum at $at"
+        tar.Error.BadMagic { at } => "bad magic at $at"
+        tar.Error.UnsupportedType { at, flag } => "unsupported entry type $flag at $at"
+        tar.Error.PathRejected { at, .. } => "path rejected at $at"
+        tar.Error.LinkRejected { at, .. } => "link rejected at $at"
+        _ => "malformed archive"
+    }
+}
+
+/// `package/lib/a.js` -> `lib/a.js`; `package` -> ``.
+pub fn strip_first(path: str) -> str {
+    // Some tarballs prefix entries with "./".
+    let from: u64 = 0
+    while path.len() >= from + 2 && path.byte(from) == '.' && path.byte(from + 1) == '/' {
+        from += 2
+    }
+    let slash = path.find_from("/", from) ?? std.u64.MAX
+    if slash == std.u64.MAX { return "" }
+    let rest: view str = path[slash + 1..]
+    rest.to_owned()
+}
+
+/// A relative path that stays inside its folder: no `..` segment, no absolute or empty parts.
+pub fn is_safe(rel: str) -> bool {
+    if rel.starts_with("/") || rel.contains("\\") || rel.contains("\0") { return false }
+    for seg in rel.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+/// Writes `files` under `dest`, creating folders as needed. Executables get mode 0755,
+/// everything else 0644, as npm normalizes them.
+pub fn write_files(files: [File], dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Set<str> = []
+    std.sys.Fs.make_dir_all(dest)?
+    made.insert(dest.clone())
+    for f in files {
+        let full = std.path.join(dest, f.path)
+        let dir = std.path.parent(full) ?? dest.clone()
+        if !made.contains(dir) {
+            std.sys.Fs.make_dir_all(dir)?
+            made.insert(dir)
+        }
+        let mode: u32 = if f.executable { 0o755 } else { 0o644 }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(full), std.sys.OpenHow.Truncate, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, f.data)?
+    }
+}
+
+test "strips the package folder" {
+    assert strip_first("package/lib/a.js") == "lib/a.js"
+    assert strip_first("./package/a.js") == "a.js"
+    assert strip_first("node/x") == "x"
+    assert strip_first("package") == ""
+}
+
+test "refuses paths that escape" {
+    assert is_safe("lib/a.js")
+    assert !is_safe("../evil")
+    assert !is_safe("lib/../../evil")
+    assert !is_safe("/etc/passwd")
+}
+
+test "round-trips a small tarball" {
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let out: Vec<u8> = []
+    let body = std.bytes.of_str("console.log(1)\n")
+    w.write_entry(tar.Header.file("package/index.js", body.len()), body, mut out)?
+    let h = tar.Header { path: "package/bin/cli.js", size: 2, mode: 0o755 }
+    w.write_entry(h, std.bytes.of_str("#!"), mut out)?
+    let empty: Vec<u8> = []
+    w.write_entry(tar.Header.symlink("package/link", "../x"), empty, mut out)?
+    w.finish(mut out)?
+    let tgz = std.compress.gzip.compress(out)
+    let files = read_tgz(tgz)?
+    assert files.len() == 2
+    assert files[0].path == "index.js"
+    assert !files[0].executable
+    assert files[1].path == "bin/cli.js"
+    assert files[1].executable
+}

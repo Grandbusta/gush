@@ -1,0 +1,226 @@
+namespace gush.lock
+
+/// One package to install, read from a `package-lock.json` (v2 or v3) `packages` entry.
+pub struct Entry {
+    /// Where it goes, relative to the project: `node_modules/a/node_modules/b`.
+    pub path: str
+    /// The package name, e.g. `@scope/name`.
+    pub name: str
+    pub version: str = ""
+    /// The tarball URL.
+    pub resolved: str = ""
+    pub integrity: str = ""
+    pub dev: bool = false
+    pub optional: bool = false
+    pub dev_optional: bool = false
+    /// A workspace symlink: `resolved` is the target folder.
+    pub link: bool = false
+    /// Shipped inside its parent's tarball; nothing to fetch.
+    pub in_bundle: bool = false
+    pub has_install_script: bool = false
+    /// Executables: (command name, path inside the package).
+    pub bins: Vec<(str, str)> = []
+    pub os: Vec<str> = []
+    pub cpu: Vec<str> = []
+}
+
+/// A parsed lockfile.
+pub struct Lock {
+    pub version: u64
+    pub root_name: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+/// Why a lockfile could not be used.
+@derive(Show)
+pub enum LockError {
+    Json { at: u64, expected: str }
+    Unsupported { version: u64 }
+}
+
+/// Parses `package-lock.json` text.
+pub fn parse(text: [u8]) -> Lock fails { LockError } {
+    try {
+        parse_cursor(text)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail LockError.Json { at, expected },
+        LockError.Unsupported { version } => fail LockError.Unsupported { version },
+        LockError.Json { at, expected } => fail LockError.Json { at, expected },
+    }
+}
+
+priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
+    let root = std.json.Cursor.new(text)
+    let version = root.u64_or("lockfileVersion", 1)?
+    let .Some(packages) = root.opt_field("packages")? else {
+        fail LockError.Unsupported { version }
+    }
+    let lock = Lock { version }
+    let pk = packages
+    while pk.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        let v = f.value
+        if key.is_empty() {
+            lock.root_name = v.str_or("name", "")?
+            continue
+        }
+        // Workspace sources ("packages/a") are already on disk; only node_modules paths install.
+        if !key.starts_with("node_modules/") && !key.contains("/node_modules/") {
+            continue
+        }
+        let e = Entry {
+            path: key.clone(),
+            name: v.str_or("name", "")?,
+            version: v.str_or("version", "")?,
+            resolved: v.str_or("resolved", "")?,
+            integrity: v.str_or("integrity", "")?,
+            dev: v.bool_or("dev", false)?,
+            optional: v.bool_or("optional", false)?,
+            dev_optional: v.bool_or("devOptional", false)?,
+            link: v.bool_or("link", false)?,
+            in_bundle: v.bool_or("inBundle", false)?,
+            has_install_script: v.bool_or("hasInstallScript", false)?,
+        }
+        if e.name.is_empty() {
+            e.name = name_from_path(key)
+        }
+        if v.opt_field("bin")? is .Some(b) {
+            read_bins(b, e.name, mut e.bins)?
+        }
+        if v.opt_field("os")? is .Some(o) {
+            read_strs(o, mut e.os)?
+        }
+        if v.opt_field("cpu")? is .Some(c) {
+            read_strs(c, mut e.cpu)?
+        }
+        lock.entries.push(move e)
+    }
+    lock
+}
+
+priv fn read_strs(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Str {
+        out.push(c.as_str()?)
+        return
+    }
+    let it = c
+    while it.next_elem()? is .Some(x) {
+        out.push(x.as_str()?)
+    }
+}
+
+priv fn read_bins(c: std.json.Cursor, pkg_name: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Str {
+        // `"bin": "cli.js"` means a command named after the package (without its scope).
+        out.push((bare_name(pkg_name), c.as_str()?))
+        return
+    }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+        out.push((name, f.value.as_str()?))
+    }
+}
+
+/// `node_modules/a/node_modules/@s/b` -> `@s/b`.
+pub fn name_from_path(path: str) -> str {
+    let marker = "node_modules/"
+    let at = std.text.rfind(path, marker) ?? std.u64.MAX
+    if at == std.u64.MAX { return path.clone() }
+    let tail: view str = path[at + marker.len()..]
+    tail.to_owned()
+}
+
+/// `@scope/name` -> `name`.
+pub fn bare_name(name: str) -> str {
+    if name.starts_with("@") {
+        let slash = name.find("/") ?? std.u64.MAX
+        if slash != std.u64.MAX {
+            let tail: view str = name[slash + 1..]
+            return tail.to_owned()
+        }
+    }
+    name.clone()
+}
+
+/// The folder an entry's parent `node_modules` lives in: `node_modules/a/node_modules/b`
+/// -> `node_modules/a/node_modules`.
+pub fn parent_modules_dir(path: str) -> str {
+    let marker = "node_modules/"
+    let at = std.text.rfind(path, marker) ?? 0
+    let head: view str = path[..at + marker.len() - 1]
+    head.to_owned()
+}
+
+/// How many `node_modules` levels deep an entry sits (top level is 1).
+pub fn Entry.depth(e: Entry) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    loop (from: u64 = 0, n: u64 = 0) {
+        let at = e.path.find_from("node_modules/", from) ?? std.u64.MAX
+        if at == std.u64.MAX { break n }
+        continue(at + 1, n + 1)
+    }
+}
+
+test "parses a v3 lockfile" {
+    let text = std.bytes.of_str("""
+        {
+          "name": "demo",
+          "lockfileVersion": 3,
+          "packages": {
+            "": { "name": "demo", "dependencies": { "a": "^1.0.0" } },
+            "node_modules/a": {
+              "version": "1.0.0",
+              "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+              "integrity": "sha512-abc",
+              "bin": { "a-cli": "bin/cli.js" }
+            },
+            "node_modules/a/node_modules/@s/b": {
+              "version": "2.0.0",
+              "dev": true,
+              "optional": true,
+              "os": ["darwin"],
+              "cpu": ["arm64"]
+            },
+            "packages/ws": { "version": "0.0.0" }
+          }
+        }
+        """)
+    let lock = parse(text)?
+    assert lock.version == 3
+    assert lock.root_name == "demo"
+    assert lock.entries.len() == 2
+    let a = lock.entries[0]
+    assert a.name == "a"
+    assert a.resolved == "https://registry.npmjs.org/a/-/a-1.0.0.tgz"
+    assert a.bins.len() == 1
+    assert a.bins[0].0 == "a-cli"
+    assert a.depth() == 1
+    let b = lock.entries[1]
+    assert b.name == "@s/b"
+    assert b.dev && b.optional
+    assert b.os[0] == "darwin"
+    assert b.cpu[0] == "arm64"
+    assert b.depth() == 2
+}
+
+test "v1 lockfiles are reported as unsupported" {
+    let text = std.bytes.of_str(r#"{ "lockfileVersion": 1, "dependencies": {} }"#)
+    let v = try {
+        let _ = parse(text)?
+        0
+    } catch {
+        LockError.Unsupported { version } => version,
+        LockError.Json { .. } => 99,
+    }
+    assert v == 1
+}
+
+test "path helpers" {
+    assert name_from_path("node_modules/a/node_modules/@s/b") == "@s/b"
+    assert bare_name("@s/b") == "b"
+    assert bare_name("plain") == "plain"
+    assert parent_modules_dir("node_modules/a/node_modules/b") == "node_modules/a/node_modules"
+    assert parent_modules_dir("node_modules/a") == "node_modules"
+}

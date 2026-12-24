@@ -1,0 +1,103 @@
+namespace gush.integrity
+
+/// The hash algorithms npm lockfiles use, strongest first.
+@derive(Copy, Eq, Show)
+pub enum Algo {
+    Sha512
+    Sha1
+}
+
+/// A parsed Subresource Integrity value such as `sha512-<base64>`.
+pub struct Integrity {
+    pub algo: Algo
+    pub digest: Vec<u8>
+}
+
+/// Why an integrity string could not be used.
+@derive(Show)
+pub struct BadIntegrity {
+    pub text: str
+}
+
+/// Parses an SRI string. npm may list several space-separated hashes; the strongest
+/// supported one wins (sha512, else sha1).
+pub fn parse(text: str) -> Integrity fails { BadIntegrity } {
+    let best: Option<Integrity> = .None
+    for part in text.trim().split(" ") {
+        let p = part.trim()
+        if p.starts_with("sha512-") {
+            let raw: view str = p[7..]
+            let digest = std.enc.base64_decode_vec(std.bytes.of_str(raw), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => fail BadIntegrity { text: text.clone() }
+            }
+            if digest.len() != 64 { fail BadIntegrity { text: text.clone() } }
+            return Integrity { algo: .Sha512, digest }
+        }
+        if p.starts_with("sha1-") && best.is_none() {
+            let raw: view str = p[5..]
+            let digest = std.enc.base64_decode_vec(std.bytes.of_str(raw), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => fail BadIntegrity { text: text.clone() }
+            }
+            if digest.len() != 20 { fail BadIntegrity { text: text.clone() } }
+            best = .Some(Integrity { algo: .Sha1, digest })
+        }
+    }
+    let .Some(found) = best else { fail BadIntegrity { text: text.clone() } }
+    found
+}
+
+/// True when `data` hashes to the digest in `want`.
+pub fn matches(want: Integrity, data: [u8]) -> bool {
+    match want.algo {
+        .Sha512 => {
+            let got = std.crypto.sha512(data)
+            std.slice.eq(got[..], want.digest.view_of())
+        }
+        .Sha1 => {
+            let got = std.crypto.sha1(data)
+            std.slice.eq(got[..], want.digest.view_of())
+        }
+    }
+}
+
+/// A stable, filesystem-safe key for the store: `<algo>-<hex digest>`.
+pub fn Integrity.store_key(i: Integrity) -> str {
+    let prefix = match i.algo {
+        .Sha512 => "sha512"
+        .Sha1 => "sha1"
+    }
+    "$prefix-${std.enc.hex_str(i.digest.view_of())}"
+}
+
+test "parses sha512 integrity" {
+    // sha512 of the empty string.
+    let i = parse("sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==")?
+    assert i.algo == Algo.Sha512
+    assert i.digest.len() == 64
+    let empty: Vec<u8> = []
+    assert matches(i, empty)
+    assert !matches(i, std.bytes.of_str("x"))
+}
+
+test "prefers sha512 when several hashes are listed" {
+    let i = parse("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk= sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==")?
+    assert i.algo == Algo.Sha512
+}
+
+test "falls back to sha1" {
+    let i = parse("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=")?
+    assert i.algo == Algo.Sha1
+    let empty: Vec<u8> = []
+    assert matches(i, empty)
+    assert i.store_key().starts_with("sha1-da39a3ee")
+}
+
+test "rejects junk" {
+    let bad = try {
+        let _ = parse("md5-abc")?
+        false
+    } catch {
+        BadIntegrity { .. } => true
+    }
+    assert bad
+}

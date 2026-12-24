@@ -1,0 +1,46 @@
+namespace gush.fetch
+
+/// A download that did not produce a usable tarball.
+@derive(Show)
+pub struct FetchError {
+    pub url: str
+    pub reason: str
+}
+
+/// The most one tarball may weigh (1 GiB).
+const MAX_TARBALL: u64 = 1_073_741_824
+
+/// Downloads every URL, keeping up to `max_in_flight` requests open at once. Results come
+/// back in the same order as `urls`.
+pub fn get_all(urls: [str], max_in_flight: u64) -> Vec<Result<Vec<u8>, FetchError>> needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = []
+    for u in urls {
+        let r = http.ClientRequest.get(u).with_max_response_bytes(MAX_TARBALL)
+        reqs.push(r)
+    }
+    let replies = http.Client.execute_all(reqs, max_in_flight)
+    let out: Vec<Result<Vec<u8>, FetchError>> = []
+    let i: u64 = 0
+    for rep in move replies {
+        let url = urls[i].clone()
+        i += 1
+        match move rep {
+            .Ok(resp) => {
+                if resp.status == 200 {
+                    out.push(.Ok(resp.body))
+                } else {
+                    out.push(.Err(FetchError { url, reason: "HTTP ${resp.status}" }))
+                }
+            }
+            .Err(e) => out.push(.Err(FetchError { url, reason: describe(e) }))
+        }
+    }
+    out
+}
+
+priv fn describe(e: http.ClientError) -> str {
+    match e {
+        http.ClientError.Request { .. } => "request failed"
+        http.ClientError.Response { status, .. } => "HTTP $status"
+    }
+}

@@ -1,0 +1,127 @@
+namespace gush.store
+
+/// The operating-system calls Gush makes directly.
+extern service Sys {
+    /// macOS `clonefile(2)`: a copy-on-write clone of a file or a whole folder tree.
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
+}
+
+/// How a package got from the store into a project.
+@derive(Copy, Eq, Show)
+pub enum LinkMethod {
+    Clone
+    Hardlink
+    Copy
+}
+
+/// Where the shared store lives: `$GUSH_HOME/store/v1`, default `~/.gush/store/v1`.
+pub fn root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("GUSH_HOME") ?? ""
+    if !home.is_empty() { return std.path.join(home, "store/v1") }
+    let user = std.sys.Env.var("HOME") ?? "."
+    std.path.join(user, ".gush/store/v1")
+}
+
+/// The folder holding one unpacked package, by its integrity key.
+pub fn package_dir(store: str, key: str) -> str {
+    let n = std.num.min(key.len(), 9)
+    let head: view str = key[..n]
+    let shard = head.to_owned()
+    "$store/$shard/$key"
+}
+
+/// True when the package is already unpacked in the store.
+pub fn has(store: str, key: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(package_dir(store, key)) ?? false
+}
+
+/// Unpacks `files` into the store under `key`, atomically: a reader never sees half a package.
+pub fn put(store: str, key: str, files: [gush.unpack.File], salt: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let final_dir = package_dir(store, key)
+    if std.sys.Fs.exists(final_dir)? { return }
+    let tmp_root = std.path.join(store, "tmp")
+    std.sys.Fs.make_dir_all(tmp_root)?
+    let tmp = std.path.join(tmp_root, "$key-$salt")
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove_tree(tmp)? }
+    gush.unpack.write_files(files, tmp)?
+    let parent = std.path.parent(final_dir) ?? store.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.rename(tmp, final_dir) catch {
+        std.sys.IoError { kind, path } => {
+            // Another Gush finished the same package first: keep theirs.
+            if std.sys.Fs.exists(final_dir)? {
+                std.sys.Fs.remove_tree(tmp)?
+                return
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+/// Places the stored package `src` at `dst` (which must not exist yet), using the cheapest
+/// method the filesystem allows: a clone, else hard links, else a copy.
+pub fn link_tree(src: str, dst: str) -> LinkMethod needs { std.sys.Fs, Sys } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        if try_clone(src, dst) { return LinkMethod.Clone }
+    }
+    let parent = std.path.parent(dst) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let hard = hardlink_tree(src, dst) catch {
+        std.sys.IoError { .. } => false
+    }
+    if hard { return LinkMethod.Hardlink }
+    if std.sys.Fs.exists(dst)? { std.sys.Fs.remove_tree(dst)? }
+    copy_tree(src, dst)?
+    LinkMethod.Copy
+}
+
+priv fn try_clone(src: str, dst: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let ok = try {
+            let s = std.ffi.CStr.from_str(src)?
+            let d = std.ffi.CStr.from_str(dst)?
+            let _ = Sys.clonefile(s, d, 0)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        ok
+    }
+}
+
+priv fn hardlink_tree(src: str, dst: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for e in std.sys.Fs.list(src)? {
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => {
+                if !hardlink_tree(from, to)? { return false }
+            }
+            .File => std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for e in std.sys.Fs.list(src)? {
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => copy_tree(from, to)?
+            .File => {
+                let _ = std.sys.Fs.copy_file(from, to)?
+            }
+            _ => {}
+        }
+    }
+}
+
+test "package dirs are sharded by key prefix" {
+    let d = package_dir("/s", "sha512-abcdef0123")
+    assert d == "/s/sha512-ab/sha512-abcdef0123"
+}

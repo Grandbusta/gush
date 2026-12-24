@@ -1,0 +1,441 @@
+namespace gush.install
+
+/// What `gush ci` should install.
+pub struct Options {
+    /// The project folder (where `package-lock.json` lives).
+    pub dir: str = "."
+    pub omit_dev: bool = false
+    pub omit_optional: bool = false
+    pub ignore_scripts: bool = false
+    /// Downloads kept open at once.
+    pub jobs: u64 = 48
+}
+
+/// What an install did.
+pub struct Summary {
+    /// Packages in the finished tree.
+    pub total: u64 = 0
+    /// Packages placed in node_modules this run.
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    /// Tarballs fetched from the registry this run.
+    pub downloaded: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    /// Packages placed straight from the store, with no download.
+    pub reused: u64 = 0
+    /// Packages skipped because they are for another OS or CPU.
+    pub skipped_platform: u64 = 0
+    pub cloned: u64 = 0
+    pub hardlinked: u64 = 0
+    pub copied: u64 = 0
+    pub scripts: u64 = 0
+    /// Nothing differed from the last install.
+    pub up_to_date: bool = false
+    pub warnings: Vec<str> = []
+}
+
+/// An install that cannot go ahead, with a message for the user.
+@derive(Show)
+pub struct InstallError {
+    pub message: str
+}
+
+const STATE_FILE: str = ".gush-state"
+const BATCH: u64 = 256
+
+/// One package to place, with its store key.
+priv struct Want {
+    pub entry: gush.lock.Entry
+    pub key: str
+}
+
+/// Installs the project at `o.dir` from its `package-lock.json`, like `npm ci`, but
+/// incrementally: packages already in place stay, and packages already in the store are
+/// cloned instead of downloaded.
+pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, gush.store.Sys } fails { InstallError, std.sys.IoError } {
+    let sum = Summary {}
+    let lock_path = std.path.join(o.dir, "package-lock.json")
+    if !std.sys.Fs.exists(lock_path)? {
+        fail InstallError { message: "no package-lock.json in ${o.dir}. gush ci installs from an existing lockfile: run `npm install` once to create it." }
+    }
+    let text = std.sys.Fs.read(lock_path)?
+    let lock = gush.lock.parse(text) catch {
+        gush.lock.LockError.Unsupported { version } => fail InstallError { message: "package-lock.json is version $version; gush needs version 2 or 3 (npm 7 or newer writes them). Run `npm install --lockfile-version 3` to upgrade it." },
+        gush.lock.LockError.Json { at, expected } => fail InstallError { message: "package-lock.json is not valid JSON (at byte $at, expected $expected)" },
+    }
+
+    // 1. Decide what belongs in node_modules.
+    let wants: Vec<Want> = []
+    let desired: Map<str, str> = Map.new()
+    let platform = node_platform()
+    let arch = node_arch()
+    for e in lock.entries {
+        if e.in_bundle { continue }
+        if o.omit_dev && e.dev { continue }
+        if o.omit_optional && (e.optional || e.dev_optional) && !(e.dev_optional && !o.omit_dev && !e.optional) { continue }
+        if !allowed(e.os, platform) || !allowed(e.cpu, arch) {
+            sum.skipped_platform += 1
+            continue
+        }
+        let key = if e.link {
+            "link:${e.resolved}"
+        } else if !e.integrity.is_empty() {
+            let i = gush.integrity.parse(e.integrity) catch {
+                gush.integrity.BadIntegrity { text } => fail InstallError { message: "${e.path}: unreadable integrity \"$text\"" }
+            }
+            i.store_key()
+        } else if e.resolved.starts_with("https://") || e.resolved.starts_with("http://") {
+            sum.warnings.push("${e.path} has no integrity hash in the lockfile; it is not verified")
+            "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(e.resolved))[..])}"
+        } else {
+            fail InstallError { message: "${e.path} comes from \"${e.resolved}\", which gush can't install yet (only registry tarballs and workspace links)" }
+        }
+        desired.insert(e.path.clone(), key.clone())
+        wants.push(Want { entry: e.clone(), key })
+    }
+    sum.total = wants.len()
+
+    // 2. Compare with what the last install left behind.
+    let modules = std.path.join(o.dir, "node_modules")
+    let state_path = std.path.join(modules, STATE_FILE)
+    let old: Map<str, str> = Map.new()
+    if std.sys.Fs.exists(state_path)? {
+        old = read_state(std.sys.Fs.read_text(state_path) ?? "")
+    } else if std.sys.Fs.exists(modules)? {
+        // Installed by something else: start clean, as npm ci does.
+        std.sys.Fs.remove_tree(modules)?
+    }
+    let removed_paths: Vec<str> = []
+    for k in old.keys_view() {
+        let keep = (desired.lookup(k) ?? "") == (old.lookup(k) ?? "-")
+        if !keep {
+            let full = std.path.join(o.dir, k)
+            remove_path(full)?
+            removed_paths.push(k.clone())
+        }
+    }
+    sum.removed = removed_paths.len()
+
+    let to_add: Vec<Want> = []
+    for w in wants {
+        let same = (old.lookup(w.entry.path) ?? "") == w.key
+        if same && !under_any(w.entry.path, removed_paths) && std.sys.Fs.exists(std.path.join(o.dir, w.entry.path))? {
+            continue
+        }
+        to_add.push(w.clone())
+    }
+    if to_add.is_empty() && sum.removed == 0 {
+        sum.up_to_date = true
+        return sum
+    }
+
+    // 3. Fetch what the store lacks.
+    let store = gush.store.root()
+    std.sys.Fs.make_dir_all(store)?
+    let fetch: Vec<Want> = []
+    let queued: Set<str> = []
+    for w in to_add {
+        if w.entry.link { continue }
+        if queued.contains(w.key) { continue }
+        if gush.store.has(store, w.key) { continue }
+        queued.insert(w.key.clone())
+        fetch.push(w.clone())
+    }
+    let salt = std.sys.Clock.now()
+    let start: u64 = 0
+    while start < fetch.len() {
+        let end = std.num.min(start + BATCH, fetch.len())
+        let urls: Vec<str> = []
+        for i in start..end { urls.push(fetch[i].entry.resolved.clone()) }
+        let got = gush.fetch.get_all(urls, o.jobs)
+        let i = start
+        for r in move got {
+            let w = fetch[i].clone()
+            i += 1
+            match move r {
+                .Ok(body) => {
+                    if !w.entry.integrity.is_empty() {
+                        let want = gush.integrity.parse(w.entry.integrity) catch {
+                            gush.integrity.BadIntegrity { .. } => fail InstallError { message: "${w.entry.path}: unreadable integrity" }
+                        }
+                        if !gush.integrity.matches(want, body) {
+                            fail InstallError { message: "${w.entry.name}@${w.entry.version}: the download does not match the integrity hash in package-lock.json (tampered or corrupt). Nothing was installed for it." }
+                        }
+                    }
+                    let files = gush.unpack.read_tgz(body) catch {
+                        gush.unpack.UnpackError { reason } => fail InstallError { message: "${w.entry.name}@${w.entry.version}: $reason" }
+                    }
+                    mark_bins(mut files, w.entry.bins)
+                    gush.store.put(store, w.key, files, salt + i)?
+                    sum.downloaded += 1
+                    sum.downloaded_bytes += body.len()
+                }
+                .Err(e) => {
+                    if w.entry.optional {
+                        sum.warnings.push("skipped optional ${w.entry.name}: ${e.reason}")
+                    } else {
+                        fail InstallError { message: "could not download ${w.entry.name}@${w.entry.version} from ${e.url}: ${e.reason}" }
+                    }
+                }
+            }
+        }
+        start = end
+    }
+
+    // 4. Place packages, parents before children.
+    to_add.sort_by { a, b => a.entry.depth().cmp(b.entry.depth()) }
+    for w in to_add {
+        let dst = std.path.join(o.dir, w.entry.path)
+        if std.sys.Fs.exists(dst) ?? false { remove_path(dst)? }
+        if w.entry.link {
+            let parent = std.path.parent(dst) ?? o.dir.clone()
+            std.sys.Fs.make_dir_all(parent)?
+            let target = std.path.relative(parent, std.path.join(o.dir, w.entry.resolved))
+            std.sys.Fs.symlink(target, dst)?
+            sum.added += 1
+            continue
+        }
+        let src = gush.store.package_dir(store, w.key)
+        if !(std.sys.Fs.exists(src) ?? false) {
+            // An optional package whose download failed.
+            desired.remove(w.entry.path)
+            continue
+        }
+        let how = gush.store.link_tree(src, dst)?
+        match how {
+            .Clone => sum.cloned += 1
+            .Hardlink => sum.hardlinked += 1
+            .Copy => sum.copied += 1
+        }
+        if !queued.contains(w.key) { sum.reused += 1 }
+        sum.added += 1
+    }
+
+    // 5. Command shortcuts in node_modules/.bin.
+    for w in wants {
+        if !desired.contains(w.entry.path) { continue }
+        for b in w.entry.bins {
+            link_bin(o.dir, w.entry, b.0, b.1)?
+        }
+    }
+
+    // 6. Install scripts, deepest packages first, then the project's own.
+    if !o.ignore_scripts {
+        let scripted: Vec<Want> = []
+        for w in to_add {
+            if w.entry.has_install_script && desired.contains(w.entry.path) { scripted.push(w.clone()) }
+        }
+        scripted.sort_by { a, b => b.entry.depth().cmp(a.entry.depth()) }
+        for w in scripted {
+            let pkg_dir = std.path.join(o.dir, w.entry.path)
+            let ran = run_lifecycle(o.dir, pkg_dir, w.entry.name, w.entry.version, ["preinstall", "install", "postinstall"], true) catch {
+                InstallError { message } => {
+                    if w.entry.optional {
+                        sum.warnings.push("optional ${w.entry.name} failed to build and was skipped: $message")
+                        remove_path(pkg_dir)?
+                        desired.remove(w.entry.path)
+                        0
+                    } else {
+                        fail InstallError { message }
+                    }
+                }
+                _ => ?
+            }
+            sum.scripts += ran
+        }
+        sum.scripts += run_lifecycle(o.dir, o.dir, lock.root_name, "", ["preinstall", "install", "postinstall", "prepare"], false)?
+    }
+
+    // 7. Remember what is installed, for the next run.
+    std.sys.Fs.make_dir_all(modules)?
+    std.sys.Fs.write_atomic(state_path, std.bytes.of_str(write_state(desired)))?
+    sum
+}
+
+/// Node's name for this OS (`process.platform`).
+pub fn node_platform() -> str {
+    match std.os.target() {
+        .MacOs => "darwin"
+        .Linux => "linux"
+        .Windows => "win32"
+        _ => "unknown"
+    }
+}
+
+/// Node's name for this CPU (`process.arch`).
+pub fn node_arch() -> str {
+    match std.os.host_cpu() {
+        .Aarch64 => "arm64"
+        .X86_64 => "x64"
+    }
+}
+
+/// npm's `os`/`cpu` rule: an empty list allows everything, `!x` excludes x, and a list of
+/// plain names allows only those.
+pub fn allowed(list: [str], current: str) -> bool {
+    if list.is_empty() { return true }
+    let has_positive = false
+    for item in list {
+        if item.starts_with("!") {
+            let neg: view str = item[1..]
+            if neg == current { return false }
+        } else {
+            has_positive = true
+            if item == current { return true }
+        }
+    }
+    !has_positive
+}
+
+/// `a/b` is under `a`.
+priv fn under_any(path: str, roots: [str]) -> bool {
+    for r in roots {
+        if path.starts_with("$r/") { return true }
+    }
+    false
+}
+
+priv fn remove_path(p: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(p) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if st.kind is .Dir {
+        std.sys.Fs.remove_tree(p)?
+    } else {
+        std.sys.Fs.remove(p)?
+    }
+}
+
+/// Makes the files a package lists under `bin` executable, as npm does.
+priv fn mark_bins(mut files: Vec<gush.unpack.File>, bins: [(str, str)]) {
+    if bins.is_empty() { return }
+    for f in mut files {
+        for b in bins {
+            if f.path == clean_rel(b.1) { f.executable = true }
+        }
+    }
+}
+
+/// `./bin/cli.js` -> `bin/cli.js`.
+pub fn clean_rel(p: str) -> str {
+    std.path.normalize(p)
+}
+
+priv fn link_bin(root: str, e: gush.lock.Entry, cmd: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cmd.is_empty() || cmd.contains("/") || cmd == ".." { return }
+    let bin_dir = std.path.join(std.path.join(root, gush.lock.parent_modules_dir(e.path)), ".bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let link = std.path.join(bin_dir, cmd)
+    remove_path(link)?
+    let rel = "../${e.name}/${clean_rel(target)}"
+    std.sys.Fs.symlink(rel, link)?
+}
+
+/// Runs the named scripts from `pkg_dir/package.json`, in order. Returns how many ran.
+priv fn run_lifecycle(root: str, pkg_dir: str, name: str, version: str, events: [str], gyp_fallback: bool) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { InstallError, std.sys.IoError } {
+    let manifest = std.path.join(pkg_dir, "package.json")
+    let text = std.sys.Fs.read(manifest) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    let ran: u64 = 0
+    let found_install = false
+    for ev in events {
+        let script = script_for(text, ev)
+        if script.is_empty() { continue }
+        if ev == "install" || ev == "preinstall" { found_install = true }
+        run_script(root, pkg_dir, name, version, ev, script)?
+        ran += 1
+    }
+    // npm builds native addons with node-gyp when a package has binding.gyp and no install script.
+    if gyp_fallback && !found_install && (std.sys.Fs.exists(std.path.join(pkg_dir, "binding.gyp")) ?? false) {
+        run_script(root, pkg_dir, name, version, "install", "node-gyp rebuild")?
+        ran += 1
+    }
+    ran
+}
+
+/// The text of `scripts.<event>` in a package.json, or empty.
+pub fn script_for(manifest: [u8], event: str) -> str {
+    let c = std.json.Cursor.new(manifest)
+    let found = try {
+        let .Some(scripts) = c.opt_field("scripts")? else { return "" }
+        scripts.opt_str(event)? ?? ""
+    } catch {
+        std.json.Bad { .. } => ""
+    }
+    found
+}
+
+priv fn run_script(root: str, pkg_dir: str, name: str, version: str, event: str, script: str) needs { std.sys.Env, std.sys.Process } fails { InstallError, std.sys.IoError } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let bins = "${std.path.join(pkg_dir, "node_modules/.bin")}:${std.path.join(root, "node_modules/.bin")}"
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "PATH=$bins:$path")
+    std.sys.arg(mut cmd, "npm_lifecycle_event=$event")
+    std.sys.arg(mut cmd, "npm_package_name=$name")
+    std.sys.arg(mut cmd, "npm_package_version=$version")
+    std.sys.arg(mut cmd, "npm_config_user_agent=gush/0.1.0")
+    std.sys.arg(mut cmd, "INIT_CWD=$root")
+    std.sys.arg(mut cmd, "/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.cwd = pkg_dir.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = out.status is std.sys.Exit.Code { code: 0 }
+    if !ok {
+        let label = if name.is_empty() { "the project" } else { name.clone() }
+        fail InstallError { message: "$label: `$event` script failed: $script\n${out.stdout}" }
+    }
+}
+
+priv fn read_state(text: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let tab = line.find("\t") ?? std.u64.MAX
+        if tab == std.u64.MAX { continue }
+        let k: view str = line[..tab]
+        let v: view str = line[tab + 1..]
+        m.insert(k.to_owned(), v.to_owned())
+    }
+    m
+}
+
+priv fn write_state(m: Map<str, str>) -> str {
+    let out = "gush-state 1\n"
+    m.for_each { k, v => out.push("$k\t$v\n") }
+    out
+}
+
+test "os and cpu rules follow npm" {
+    let none: Vec<str> = []
+    assert allowed(none, "darwin")
+    assert allowed(["darwin", "linux"], "darwin")
+    assert !allowed(["linux"], "darwin")
+    assert !allowed(["!darwin"], "darwin")
+    assert allowed(["!win32"], "darwin")
+}
+
+test "state round-trips" {
+    let m: Map<str, str> = Map.new()
+    m.insert("node_modules/a", "sha512-aa")
+    m.insert("node_modules/@s/b", "link:packages/b")
+    let back = read_state(write_state(m))
+    assert back.len() == 2
+    assert back.lookup("node_modules/@s/b") == .Some("link:packages/b")
+}
+
+test "reads lifecycle scripts" {
+    let pj = std.bytes.of_str(r#"{ "name": "x", "scripts": { "postinstall": "node build.js" } }"#)
+    assert script_for(pj, "postinstall") == "node build.js"
+    assert script_for(pj, "install") == ""
+}
+
+test "bin paths are normalized" {
+    assert clean_rel("./bin/cli.js") == "bin/cli.js"
+    assert clean_rel("bin//x") == "bin/x"
+}
