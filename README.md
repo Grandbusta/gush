@@ -147,15 +147,6 @@ installs work on networks that block outside DNS. Credentials go in the proxy UR
 trusted roots, for proxies that re-sign TLS with a company certificate. Git dependencies use
 the same proxy settings.
 
-## Limitations
-
-- Old v1 lockfiles (npm 6) are re-resolved from `package.json` rather than read.
-- Proxies must speak plain `http://` (the usual kind); `https://` and SOCKS proxies aren't
-  supported yet. `strict-ssl=false` isn't supported: add the proxy's CA with `cafile` instead.
-- Tested on macOS (APFS). Linux should work through hard links but is untested. Windows isn't supported.
-- Blood's TLS has not been independently audited. Gush checks every download against the hash
-  in your lockfile, so a tampered tarball is rejected even if the connection were compromised.
-
 ## Development
 
 ```sh
