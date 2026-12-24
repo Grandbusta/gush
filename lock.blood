@@ -36,6 +36,8 @@ pub struct Entry {
     pub bin_from: str = ""
     /// pnpm: where this entry's commands are linked, when not next to it.
     pub bin_dir: str = ""
+    /// Yarn 2+: a patch to apply (relative to the project), from a `patch:` resolution.
+    pub patch_file: str = ""
 }
 
 /// A parsed lockfile.

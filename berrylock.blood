@@ -1,0 +1,1200 @@
+namespace gush.berrylock
+
+// Yarn 2+ ("Berry") lockfiles with `nodeLinker: node-modules`. The lockfile pins every
+// package; the node_modules layout comes from ports of Yarn's own steps: peer dependencies
+// resolved into virtual packages (Project.applyVirtualResolutionMutations), the hoister input
+// tree (buildNodeModulesTree), the hoister (@yarnpkg/nm hoist.ts) and Yarn's bin links.
+
+/// One package (or virtual instance of one) in Yarn's resolved graph.
+pub struct BPkg {
+    /// `name@reference`, e.g. `react@npm:18.2.0`, `jest@workspace:packages/jest`,
+    /// `react-dom@virtual:<hash>#npm:18.2.0`.
+    pub locator: str
+    pub name: str
+    pub reference: str
+    pub version: str = ""
+    /// identName -> descriptor (`name@range`), in Yarn's (sorted) order.
+    pub deps: Vec<(str, str)> = []
+    pub peers: Vec<(str, str)> = []
+    pub peer_optional: Vec<str> = []
+    pub bins: Vec<(str, str)> = []
+    pub soft: bool = false
+    pub conditions: str = ""
+    pub deleted: bool = false
+}
+
+pub struct BLock {
+    pub pkgs: Vec<BPkg> = []
+    pub by_loc: Map<str, u64> = Map.new()
+    /// descriptor -> locator
+    pub res: Map<str, str> = Map.new()
+}
+
+@derive(Show)
+pub struct BerryError {
+    pub message: str
+}
+
+/// Reads a Berry lockfile (`__metadata` version 4 and up).
+pub fn parse(text: [u8]) -> BLock fails { BerryError } {
+    let doc = yaml.parse_bytes(text) catch {
+        yaml.Error { line, msg, .. } => fail BerryError { message: "yarn.lock is not valid YAML (line $line: $msg)" }
+    }
+    let .Some(root) = doc.root_id() else { fail BerryError { message: "yarn.lock is empty" } }
+    let out = BLock {}
+    let k = doc.first_child(root)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(root, key) else { break }
+        k = doc.next_child(root, val)
+        let keys = doc.as_str(key) ?? ""
+        if keys == "__metadata" { continue }
+        let resolution = field(doc, val, "resolution")
+        if resolution.is_empty() { continue }
+        let (name, reference) = split_locator(resolution)
+        let p = BPkg { locator: resolution.clone(), name, reference, version: field(doc, val, "version") }
+        p.soft = field(doc, val, "linkType") == "soft"
+        p.conditions = field(doc, val, "conditions")
+        if doc.get(val, "dependencies") is .Some(d) {
+            for kv in pairs(doc, d) { p.deps.push((kv.0.clone(), "${kv.0}@${scalar(doc, kv.1)}")) }
+        }
+        if doc.get(val, "peerDependencies") is .Some(d) {
+            for kv in pairs(doc, d) { p.peers.push((kv.0.clone(), scalar(doc, kv.1))) }
+        }
+        if doc.get(val, "peerDependenciesMeta") is .Some(d) {
+            for kv in pairs(doc, d) { if field(doc, kv.1, "optional") == "true" { p.peer_optional.push(kv.0.clone()) } }
+        }
+        if doc.get(val, "bin") is .Some(d) {
+            for kv in pairs(doc, d) { p.bins.push((kv.0.clone(), scalar(doc, kv.1))) }
+        }
+        // Yarn's normalizePackage orders dependencies by their full descriptor string.
+        p.deps.sort_by { x, y => x.1.cmp(y.1) }
+        let idx = out.pkgs.len()
+        out.by_loc.insert(resolution.clone(), idx)
+        out.pkgs.push(p)
+        for desc in keys.split(", ") { out.res.insert(desc.trim(), resolution.clone()) }
+    }
+    out
+}
+
+/// Applies package.json `resolutions` (`name`, `name@range`, `parent/name` keys) to every
+/// package's dependencies, as Yarn does before resolving. `root` is the project's locator
+/// (relative patch paths are bound to it).
+pub fn apply_resolutions(mut lock: BLock, rules: [(str, str)], root: str) {
+    if rules.is_empty() { return }
+    let enc_root = root.replace("%", "%25").replace("@", "%40").replace("/", "%2F").replace(":", "%3A")
+    for p in mut lock.pkgs {
+        for d in mut p.deps {
+            let (dname, drange) = split_locator(d.1)
+            let best = ""
+            let best_rank: u64 = 0
+            for r in rules {
+                let key = r.0.clone()
+                let rank: u64 = if key == "${p.name}/$dname" { 3 }
+                    else if key == "$dname@$drange" || "$dname@npm:${range_of(key)}" == "$dname@$drange" && name_of(key) == dname { 2 }
+                    else if key == dname { 1 }
+                    else { 0 }
+                if rank > best_rank {
+                    best_rank = rank
+                    best = r.1.clone()
+                }
+            }
+            if best.is_empty() { continue }
+            let value = if best.contains(":") { best.clone() } else { "npm:$best" }
+            let cand = "$dname@$value"
+            if value.starts_with("patch:") && (value.contains("#./") || value.contains("#../")) {
+                let bound = "$cand::locator=$enc_root"
+                if lock.res.contains(bound) { cand = bound }
+            }
+            if lock.res.contains(cand) { d.1 = cand }
+        }
+    }
+}
+
+priv fn name_of(key: str) -> str { split_locator(key).0 }
+priv fn range_of(key: str) -> str { split_locator(key).1 }
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> str { doc.as_str(id) ?? "" }
+
+priv fn field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str {
+    match doc.get(id, key) {
+        .Some(v) => scalar(doc, v)
+        .None => ""
+    }
+}
+
+priv fn pairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(key) {
+        let .Some(val) = doc.next_child(id, key) else { break }
+        out.push((scalar(doc, key), val))
+        k = doc.next_child(id, val)
+    }
+    out
+}
+
+/// `@scope/name@npm:1.0.0` -> (`@scope/name`, `npm:1.0.0`).
+pub fn split_locator(l: str) -> (str, str) {
+    let from = if l.starts_with("@") { 1 } else { 0 }
+    let tail_view: view str = l[from..]
+    let tail = tail_view.to_owned()
+    let at = tail.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX { return (l.clone(), "") }
+    let n: view str = l[..from + at]
+    let r: view str = l[from + at + 1..]
+    (n.to_owned(), r.to_owned())
+}
+
+/// Strips a `virtual:<hash>#` prefix from a reference.
+pub fn devirtualize(reference: str) -> str {
+    if !reference.starts_with("virtual:") { return reference.clone() }
+    let hash = reference.find("#") ?? std.u64.MAX
+    if hash == std.u64.MAX { return reference.clone() }
+    let r: view str = reference[hash + 1..]
+    r.to_owned()
+}
+
+priv fn short_hash(s: str) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))[..])
+    let v: view str = h[..10]
+    v.to_owned()
+}
+
+// ---------------------------------------------------------------------------------------
+// Peer dependencies: virtual packages (Project.ts applyVirtualResolutionMutations).
+
+priv struct VState {
+    pub lock: BLock
+    pub accessible: Set<u64> = set_u64()
+    pub orig_ws: Map<str, BPkg> = Map.new()
+    pub virtual_instances: Map<str, str> = Map.new()
+    pub virtual_dependents: Map<str, Vec<str>> = Map.new()
+    pub virtual_resolutions: Map<str, Vec<str>> = Map.new()
+}
+
+priv struct Rec {
+    pub ident: str
+    pub desc: str
+    pub pkg: u64
+    pub vdesc: str = ""
+    pub vpkg: u64 = 0
+    pub missing: Vec<str> = []
+}
+
+/// Resolves peer dependencies from each workspace down, in workspace order.
+pub fn resolve_virtuals(mut lock: BLock, workspaces: [str]) {
+    let st = VState { lock: lock.clone() }
+    for w in workspaces {
+        if st.lock.by_loc.lookup(w) is .Some(i) { st.orig_ws.insert(w.clone(), st.lock.pkgs[i].clone()) }
+    }
+    for w in workspaces {
+        let .Some(i) = st.lock.by_loc.lookup(w) else { continue }
+        rpd(mut st, w.clone(), i, i)
+    }
+    lock = st.lock
+    let _ = lock.pkgs.len()
+}
+
+priv fn get_dep(p: BPkg, ident: str) -> str {
+    for d in p.deps { if d.0 == ident { return d.1.clone() } }
+    ""
+}
+
+priv fn set_dep(mut p: BPkg, ident: str, desc: str) {
+    for d in mut p.deps {
+        if d.0 == ident {
+            d.1 = desc.clone()
+            return
+        }
+    }
+    p.deps.push((ident.clone(), desc.clone()))
+}
+
+priv fn has_peer(p: BPkg, ident: str) -> bool {
+    for d in p.peers { if d.0 == ident { return true } }
+    false
+}
+
+priv fn rpd(mut st: VState, parent_desc: str, parent: u64, top: u64) {
+    if st.accessible.contains(parent) { return }
+    let _ = st.accessible.insert(parent)
+    let parent_loc = st.lock.pkgs[parent].locator.clone()
+    let recs: Vec<Rec> = []
+    for d in st.lock.pkgs[parent].deps.clone() {
+        if has_peer(st.lock.pkgs[parent], d.0) && parent != top { continue }
+        let resolution = st.lock.res.lookup(d.1) ?? ""
+        if resolution.is_empty() { continue }
+        let pk = st.lock.by_loc.lookup(resolution) ?? std.u64.MAX
+        if pk == std.u64.MAX { continue }
+        let peers_empty = match st.orig_ws.lookup(resolution) {
+            .Some(o) => o.peers.is_empty()
+            .None => st.lock.pkgs[pk].peers.is_empty()
+        }
+        if peers_empty {
+            rpd(mut st, d.1.clone(), pk, top)
+            continue
+        }
+        recs.push(Rec { ident: d.0.clone(), desc: d.1.clone(), pkg: pk })
+    }
+    let candidates: Vec<str> = []
+    let cand_in: Set<str> = set_str()
+    // First pass: virtualize each peer-dependent dependency for this parent.
+    let ph = short_hash(parent_loc)
+    for r in mut recs {
+        let (dname, drange) = split_locator(r.desc)
+        r.vdesc = "$dname@virtual:$ph#$drange"
+        let base = match st.orig_ws.lookup(st.lock.pkgs[r.pkg].locator) {
+            .Some(o) => o.clone()
+            .None => st.lock.pkgs[r.pkg].clone()
+        }
+        let vp = base.clone()
+        vp.reference = "virtual:$ph#${base.reference}"
+        vp.locator = "${base.name}@${vp.reference}"
+        set_dep(mut st.lock.pkgs[parent], r.ident, r.vdesc)
+        st.lock.res.insert(r.vdesc.clone(), vp.locator.clone())
+        let vi = st.lock.pkgs.len()
+        if st.lock.by_loc.lookup(vp.locator) is .Some(existing) {
+            // Same parent and package seen again: reuse the instance.
+            r.vpkg = existing
+            st.lock.pkgs[existing] = vp.clone()
+            st.lock.pkgs[existing].deleted = false
+        } else {
+            st.lock.by_loc.insert(vp.locator.clone(), vi)
+            st.lock.pkgs.push(vp.clone())
+            r.vpkg = vi
+        }
+        let vr = st.virtual_resolutions.lookup(vp.locator) ?? []
+        vr.push(r.vdesc.clone())
+        st.virtual_resolutions.insert(vp.locator.clone(), vr)
+        if cand_in.insert(vp.locator.clone()) { candidates.push(vp.locator.clone()) }
+    }
+    // Second pass: resolve each peer request to its provision.
+    let provisions: Map<str, str> = Map.new()
+    for r in mut recs {
+        let vp = st.lock.pkgs[r.vpkg].clone()
+        for pr in vp.peers.clone() {
+            let provided = match provisions.lookup(pr.0) {
+                .Some(p) => p
+                .None => {
+                    let p = get_dep(st.lock.pkgs[parent], pr.0)
+                    if p.is_empty() && st.lock.pkgs[parent].name == pr.0 {
+                        let (pdname, pdrange) = split_locator(parent_desc)
+                        if pdname == st.lock.pkgs[parent].name {
+                            p = parent_desc.clone()
+                        } else {
+                            p = "${st.lock.pkgs[parent].name}@$pdrange"
+                            st.lock.res.insert(p.clone(), parent_loc.clone())
+                        }
+                    }
+                    if p.is_empty() { p = "${pr.0}@missing:" }
+                    provisions.insert(pr.0.clone(), p.clone())
+                    p
+                }
+            }
+            if provided.ends_with("@missing:") && !get_dep(st.lock.pkgs[r.vpkg], pr.0).is_empty() {
+                st.lock.pkgs[r.vpkg].peers.retain { x => x.0 != pr.0 }
+                continue
+            }
+            set_dep(mut st.lock.pkgs[r.vpkg], pr.0, provided)
+            let (_, prange) = split_locator(provided)
+            if prange.starts_with("virtual:") {
+                let target = st.lock.res.lookup(provided) ?? ""
+                let l = st.virtual_dependents.lookup(target) ?? []
+                l.push(st.lock.pkgs[r.vpkg].locator.clone())
+                st.virtual_dependents.insert(target, l)
+            }
+            if provided.ends_with("@missing:") { r.missing.push(pr.0.clone()) }
+        }
+        st.lock.pkgs[r.vpkg].deps.sort_by { a, b => a.0.cmp(b.0) }
+    }
+    // Deduplicate virtual instances with identical resolved dependencies.
+    let qi: u64 = 0
+    while qi < candidates.len() {
+        let loc = candidates[qi].clone()
+        qi += 1
+        if !cand_in.contains(loc) { continue }
+        let _ = cand_in.remove(loc)
+        let .Some(vi) = st.lock.by_loc.lookup(loc) else { continue }
+        if st.lock.pkgs[vi].deleted { continue }
+        let vp = st.lock.pkgs[vi].clone()
+        let top_loc = st.lock.pkgs[top].locator.clone()
+        let key = "${vp.name}@${devirtualize(vp.reference)}"
+        for d in vp.deps {
+            let r = if d.1.ends_with("@missing:") { "missing:" } else { st.lock.res.lookup(d.1) ?? "?" }
+            key = if r == top_loc { "$key|$r (top)" } else { "$key|$r" }
+        }
+        let .Some(master) = st.virtual_instances.lookup(key) else {
+            st.virtual_instances.insert(key, loc.clone())
+            continue
+        }
+        if master == loc { continue }
+        let mres = st.virtual_resolutions.lookup(master) ?? []
+        for dh in st.virtual_resolutions.lookup(loc) ?? [] {
+            st.lock.res.insert(dh.clone(), master.clone())
+            mres.push(dh.clone())
+        }
+        st.virtual_resolutions.insert(master.clone(), mres)
+        st.lock.pkgs[vi].deleted = true
+        let _ = st.accessible.remove(vi)
+        if st.virtual_dependents.lookup(loc) is .Some(deps) {
+            let md = st.virtual_dependents.lookup(master) ?? []
+            for dep in deps {
+                md.push(dep.clone())
+                if cand_in.insert(dep.clone()) { candidates.push(dep.clone()) }
+            }
+            st.virtual_dependents.insert(master, md)
+        }
+    }
+    // Third pass: recurse into the surviving instances.
+    for r in recs {
+        let final_loc = st.lock.res.lookup(r.vdesc) ?? ""
+        let .Some(fi) = st.lock.by_loc.lookup(final_loc) else { continue }
+        if st.lock.pkgs[fi].deleted { continue }
+        rpd(mut st, r.vdesc.clone(), fi, top)
+    }
+    // Fourth pass: drop peers nothing provides.
+    for r in recs {
+        if st.lock.pkgs[r.vpkg].deleted { continue }
+        for m in r.missing { st.lock.pkgs[r.vpkg].deps.retain { x => x.0 != m } }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The hoister input tree (buildNodeModulesTree.buildPackageTree).
+
+priv fn set_u64() -> Set<u64> { [] }
+priv fn set_str() -> Set<str> { [] }
+priv fn omap() -> std.OrderedMap<str, u64> { std.OrderedMap.new() }
+
+pub const WSROOT: str = "$$wsroot$$"
+
+/// A node of the hoister's input and work tree.
+pub struct HNode {
+    pub name: str
+    pub ident_name: str
+    pub reference: str
+    pub locator: str
+    pub ident: str
+    pub references: Vec<str> = []
+    /// name -> node, insertion-ordered like a JavaScript Map.
+    pub deps: std.OrderedMap<str, u64> = omap()
+    pub orig_deps: std.OrderedMap<str, u64> = omap()
+    pub hoisted_deps: std.OrderedMap<str, u64> = omap()
+    pub peer_names: Vec<str> = []
+    pub decoupled: bool = true
+    pub hoist_border: bool = false
+    pub hoist_priority: u64 = 0
+    /// 0 regular, 1 workspace, 2 external soft link
+    pub kind: u64 = 0
+    pub reasons: Set<str> = set_str()
+}
+
+pub struct Tree {
+    pub nodes: Vec<HNode> = []
+    /// Names to explain (debugging), and the explanations.
+    pub debug_names: Vec<str> = []
+    pub debug: Vec<str> = []
+    /// (os, cpu, libc): other platforms' packages are not linked, so not in the tree.
+    pub m_os: str = ""
+    pub m_cpu: str = ""
+    pub m_libc: str = ""
+}
+
+priv fn make_ident(ident_name: str, reference: str) -> str {
+    let h = reference.find("#") ?? std.u64.MAX
+    let real = if h == std.u64.MAX { reference.clone() } else { let r: view str = reference[h + 1..]
+        r.to_owned() }
+    "$ident_name@$real"
+}
+
+priv fn new_node(mut t: Tree, name: str, ident_name: str, reference: str, peers: Vec<str>, kind: u64) -> u64 {
+    let i = t.nodes.len()
+    t.nodes.push(HNode {
+        name: name.clone(), ident_name: ident_name.clone(), reference: reference.clone(),
+        locator: "$ident_name@$reference", ident: make_ident(ident_name, reference),
+        references: [reference.clone()], peer_names: peers.clone(), kind,
+    })
+    i
+}
+
+/// Builds the hoister input from the resolved graph. `ws` lists the workspaces as
+/// (locator, folder, extra peer names from their package.json).
+pub fn build_tree(lock: BLock, top: str, ws: [(str, str, Vec<str>)], machine: (str, str, str)) -> Tree {
+    let t = Tree {}
+    t.m_os = machine.0.clone()
+    t.m_cpu = machine.1.clone()
+    t.m_libc = machine.2.clone()
+    let ti = lock.by_loc.lookup(top) ?? 0
+    let root = new_node(mut t, lock.pkgs[ti].name, lock.pkgs[ti].name, lock.pkgs[ti].reference, peer_names(lock.pkgs[ti]), 1)
+    t.nodes[root].hoist_border = true
+    let keyed: Map<str, u64> = Map.new()
+    let ws_folder: Map<str, str> = Map.new()
+    let ws_peers: Map<str, Vec<str>> = Map.new()
+    for w in ws {
+        ws_folder.insert(w.0.clone(), w.1.clone())
+        ws_peers.insert(w.0.clone(), w.2.clone())
+    }
+    add_to_tree(mut t, lock, lock.pkgs[ti].name, ti, top, root, ti, [], top, ws, ws_peers, mut keyed, root)
+    t
+}
+
+/// A package's dependencies as Yarn's linker records them: the package itself first, a
+/// placeholder for each peer (virtual packages), then the dependencies (taking existing
+/// places); the project also sees every workspace under its name.
+priv fn pnp_deps(lock: BLock, p: BPkg, top: str, ws: [(str, str, Vec<str>)]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [(p.name.clone(), p.locator.clone())]
+    if p.reference.starts_with("virtual:") {
+        for pr in p.peers { if !has_name(all, pr.0) { all.push((pr.0.clone(), "")) } }
+    }
+    for d in p.deps {
+        let r = lock.res.lookup(d.1) ?? ""
+        let placed = false
+        for a in mut all {
+            if a.0 == d.0 {
+                a.1 = r.clone()
+                placed = true
+            }
+        }
+        if !placed { all.push((d.0.clone(), r)) }
+    }
+    if "${p.name}@${devirtualize(p.reference)}" == top {
+        for w in ws {
+            if w.0 == top { continue }
+            let (wn, _) = split_locator(w.0)
+            if !has_name(all, wn) { all.push((wn, w.0.clone())) }
+        }
+        all.sort_by { x, y => x.0.cmp(y.0) }
+    }
+    all
+}
+
+/// `buildWorkspaceMap`'s order: workspaces as a depth-first walk from the workspaces through
+/// their dependencies first reaches them, grouped by folder path.
+pub fn workspace_order(lock: BLock, top: str, ws: [(str, str, Vec<str>)]) -> Vec<(str, str, Vec<str>)> {
+    let folder_of: Map<str, u64> = Map.new()
+    for i in 0..ws.len() { folder_of.insert(ws[i].0.clone(), i) }
+    let seen: Set<str> = []
+    let found: Vec<u64> = []
+    for w in ws { ws_visit(lock, w.0, top, ws, folder_of, mut seen, mut found) }
+    // Group by path segments, keeping first-insertion order at each level.
+    let order: Vec<u64> = []
+    let placed: Set<u64> = []
+    let prefixes: Vec<str> = []
+    for i in found {
+        let f = ws[i].1.clone()
+        if f.is_empty() { continue }
+        let top_seg = (f.split("/")).get_cloned(0) ?? f.clone()
+        if !prefixes.contains(top_seg) { prefixes.push(top_seg.clone()) }
+    }
+    for pre in prefixes {
+        for i in found {
+            let f = ws[i].1.clone()
+            if f.is_empty() || placed.contains(i) { continue }
+            let seg = (f.split("/")).get_cloned(0) ?? f.clone()
+            if seg == pre {
+                let _ = placed.insert(i)
+                order.push(i)
+            }
+        }
+    }
+    let out: Vec<(str, str, Vec<str>)> = []
+    for w in ws { if w.1.is_empty() { out.push(w.clone()) } }
+    for i in order { out.push(ws[i].clone()) }
+    for i in 0..ws.len() { if !placed.contains(i) && !ws[i].1.is_empty() { out.push(ws[i].clone()) } }
+    out
+}
+
+priv fn ws_visit(lock: BLock, loc: str, top: str, ws: [(str, str, Vec<str>)], folder_of: Map<str, u64>, mut seen: Set<str>, mut found: Vec<u64>) {
+    if !seen.insert(loc.clone()) { return }
+    let .Some(pk) = lock.by_loc.lookup(loc) else { return }
+    let p = lock.pkgs[pk].clone()
+    let real = "${p.name}@${devirtualize(p.reference)}"
+    if p.soft && real.contains("@workspace:") {
+        if folder_of.lookup(real) is .Some(i) { if !found.contains(i) { found.push(i) } }
+    }
+    let peers = peer_names(p)
+    for d in pnp_deps(lock, p, top, ws) {
+        if d.1.is_empty() || (p.reference.starts_with("virtual:") && peers.contains(d.0)) { continue }
+        ws_visit(lock, d.1, top, ws, folder_of, mut seen, mut found)
+    }
+}
+
+priv fn has_name(all: [(str, str)], n: str) -> bool {
+    for a in all { if a.0 == n { return true } }
+    false
+}
+
+priv fn peer_names(p: BPkg) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.peers { out.push(x.0.clone()) }
+    out
+}
+
+priv fn add_to_tree(mut t: Tree, lock: BLock, name: str, pk: u64, locator: str, parent: u64, parent_pk: u64, parent_deps: Vec<(str, str)>, top: str, ws: [(str, str, Vec<str>)], ws_peers: Map<str, Vec<str>>, mut keyed: Map<str, u64>, root: u64) {
+    let node_key = "$locator:$name"
+    let node = keyed.lookup(node_key) ?? std.u64.MAX
+    let seen = node != std.u64.MAX
+    if !seen && locator == top {
+        node = root
+        keyed.insert(node_key.clone(), root)
+    }
+    let p = lock.pkgs[pk].clone()
+    if node == std.u64.MAX {
+        let kind: u64 = if p.soft && name.ends_with(WSROOT) { 1 } else { 0 }
+        let peers = if kind == 1 { [] } else { peer_names(p) }
+        let (ident_name, reference) = split_locator(locator)
+        node = new_node(mut t, name, ident_name, reference, peers, kind)
+        keyed.insert(node_key.clone(), node)
+    }
+    let priority: u64 = if lock.pkgs[parent_pk].soft { 1 } else { 0 }
+    if priority > t.nodes[node].hoist_priority { t.nodes[node].hoist_priority = priority }
+
+    let all = pnp_deps(lock, p, top, ws)
+    let real_loc = "${p.name}@${devirtualize(p.reference)}"
+    if ws_peers.lookup(real_loc) is .Some(extra) {
+        for peer in extra {
+            let present = false
+            for a in all { if a.0 == peer { present = true } }
+            if !present {
+                let from_parent = ""
+                for pd in parent_deps { if pd.0 == peer { from_parent = pd.1.clone() } }
+                all.push((peer.clone(), from_parent))
+                if !t.nodes[node].peer_names.contains(peer) { t.nodes[node].peer_names.push(peer.clone()) }
+            }
+        }
+    }
+    if real_loc == top {
+        for w in ws {
+            if w.0 == top { continue }
+            let (wn, _) = split_locator(w.0)
+            all.push(("$wn$WSROOT", w.0.clone()))
+        }
+    }
+    if !t.nodes[parent].deps.contains(name) {
+        t.nodes[parent].deps.insert(name.clone(), node)
+    } else {
+        t.nodes[parent].deps.insert(name.clone(), node)
+    }
+    let is_ws_dep = locator != top && p.soft && !name.ends_with(WSROOT)
+    if seen || is_ws_dep { return }
+    for d in all {
+        if d.1.is_empty() { continue }
+        let dep_pk = lock.by_loc.lookup(d.1) ?? std.u64.MAX
+        if dep_pk == std.u64.MAX || lock.pkgs[dep_pk].deleted { continue }
+        if !t.m_os.is_empty() && !conditions_ok(lock.pkgs[dep_pk].conditions, t.m_os, t.m_cpu, t.m_libc) { continue }
+        add_to_tree(mut t, lock, d.0, dep_pk, d.1, node, pk, all.clone(), top, ws, ws_peers, mut keyed, root)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The hoister (@yarnpkg/nm hoist.ts), on an arena of nodes.
+
+priv struct HoistCtx {
+    pub t: Tree
+    pub fast: bool = true
+}
+
+/// Hoists the tree and returns (path, node) for every installed node, paths under the
+/// project root, plus workspace roots as ("<folder>", node).
+pub fn hoist(tree: Tree) -> Tree {
+    let c = HoistCtx { t: clone_tree(tree) }
+    c.t.debug_names = tree.debug_names.clone()
+    loop {
+        let path: Vec<u64> = [0]
+        let locs: Set<str> = set_str()
+        let _ = locs.insert(c.t.nodes[0].locator.clone())
+        let shadow: Map<u64, Set<str>> = Map.new()
+        let seen: Set<u64> = set_u64()
+        let (another, changed) = hoist_to(mut c, path, mut locs, shadow, mut seen)
+        c.fast = false
+        if !(another || changed) { break }
+    }
+    c.t
+}
+
+/// `cloneTree`: the work tree, sharing nodes reached by several paths (marked coupled).
+priv fn clone_tree(tree: Tree) -> Tree {
+    let out = Tree {}
+    let src_root = tree.nodes[0].clone()
+    let r = new_node(mut out, src_root.name, src_root.ident_name, src_root.reference, src_root.peer_names.clone(), 1)
+    out.nodes[r].hoist_border = true
+    let map: Map<u64, u64> = Map.new()
+    map.insert(0, r)
+    for k in tree.nodes[0].deps.keys() {
+        let child = tree.nodes[0].deps.get_cloned(k) ?? 0
+        clone_add(mut out, tree, child, r, mut map)
+    }
+    out
+}
+
+priv fn clone_add(mut out: Tree, src: Tree, node: u64, parent: u64, mut map: Map<u64, u64>) {
+    let w = map.lookup(node) ?? std.u64.MAX
+    let seen = w != std.u64.MAX
+    if !seen {
+        let s = src.nodes[node].clone()
+        w = new_node(mut out, s.name, s.ident_name, s.reference, s.peer_names.clone(), s.kind)
+        out.nodes[w].hoist_priority = s.hoist_priority
+        map.insert(node, w)
+    }
+    let name = out.nodes[w].name.clone()
+    out.nodes[parent].deps.insert(name.clone(), w)
+    out.nodes[parent].orig_deps.insert(name, w)
+    if !seen {
+        for k in src.nodes[node].deps.keys() {
+            let child = src.nodes[node].deps.get_cloned(k) ?? 0
+            clone_add(mut out, src, child, w, mut map)
+        }
+    } else {
+        let coupled: Set<u64> = set_u64()
+        mark_coupled(mut out, w, mut coupled)
+    }
+}
+
+priv fn mark_coupled(mut t: Tree, n: u64, mut seen: Set<u64>) {
+    if !seen.insert(n) { return }
+    t.nodes[n].decoupled = false
+    for k in t.nodes[n].deps.keys() {
+        if t.nodes[n].peer_names.contains(k) { continue }
+        let d = t.nodes[n].deps.get_cloned(k) ?? 0
+        mark_coupled(mut t, d, mut seen)
+    }
+}
+
+priv fn dep_values(t: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in t.nodes[n].deps.keys() { out.push(t.nodes[n].deps.get_cloned(k) ?? 0) }
+    out
+}
+
+/// `decoupleGraphNode`
+priv fn decouple(mut t: Tree, parent: u64, node: u64) -> u64 {
+    if t.nodes[node].decoupled { return node }
+    let c = t.nodes[node].clone()
+    c.decoupled = true
+    c.references = t.nodes[node].references.clone()
+    let ci = t.nodes.len()
+    t.nodes.push(c)
+    let name = t.nodes[ci].name.clone()
+    if t.nodes[ci].deps.get_cloned(name) is .Some(self_dep) {
+        if t.nodes[self_dep].ident == t.nodes[ci].ident { t.nodes[ci].deps.insert(name.clone(), ci) }
+    }
+    t.nodes[parent].deps.insert(name, ci)
+    ci
+}
+
+priv struct Pref {
+    pub key: str
+    pub dependents: Set<str> = set_str()
+    pub peer_dependents: Set<str> = set_str()
+    pub priority: u64 = 0
+}
+
+/// `buildPreferenceMap`
+priv fn preference_map(t: Tree, root: u64) -> Vec<Pref> {
+    let prefs: Vec<Pref> = []
+    let index: Map<str, u64> = Map.new()
+    let seen: Set<u64> = set_u64()
+    let _ = seen.insert(root)
+    for d in dep_values(t, root) {
+        if t.nodes[root].peer_names.contains(t.nodes[d].name) { continue }
+        add_dependent(t, root, d, mut prefs, mut index, mut seen)
+    }
+    prefs
+}
+
+priv fn pref_entry(t: Tree, n: u64, mut prefs: Vec<Pref>, mut index: Map<str, u64>) -> u64 {
+    let key = "${t.nodes[n].name}@${t.nodes[n].ident}"
+    if index.lookup(key) is .Some(i) { return i }
+    let i = prefs.len()
+    prefs.push(Pref { key: key.clone() })
+    index.insert(key, i)
+    i
+}
+
+priv fn add_dependent(t: Tree, dependent: u64, node: u64, mut prefs: Vec<Pref>, mut index: Map<str, u64>, mut seen: Set<u64>) {
+    let is_seen = seen.contains(node)
+    let e = pref_entry(t, node, mut prefs, mut index)
+    let _ = prefs[e].dependents.insert(t.nodes[dependent].ident.clone())
+    if is_seen { return }
+    let _ = seen.insert(node)
+    for d in dep_values(t, node) {
+        let de = pref_entry(t, d, mut prefs, mut index)
+        if t.nodes[d].hoist_priority > prefs[de].priority { prefs[de].priority = t.nodes[d].hoist_priority }
+        if t.nodes[node].peer_names.contains(t.nodes[d].name) {
+            let _ = prefs[de].peer_dependents.insert(t.nodes[node].ident.clone())
+        } else {
+            add_dependent(t, node, d, mut prefs, mut index, mut seen)
+        }
+    }
+}
+
+/// `getHoistIdentMap`: for each name, idents in hoisting preference order.
+priv fn hoist_ident_map(t: Tree, root: u64, prefs: [Pref]) -> std.OrderedMap<str, Vec<str>> {
+    let m: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+    m.insert(t.nodes[root].name.clone(), [t.nodes[root].ident.clone()])
+    for d in dep_values(t, root) {
+        if !t.nodes[root].peer_names.contains(t.nodes[d].name) { m.insert(t.nodes[d].name.clone(), [t.nodes[d].ident.clone()]) }
+    }
+    let order: Vec<u64> = []
+    for i in 0..prefs.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if prefs[a].priority != prefs[b].priority {
+            prefs[b].priority.cmp(prefs[a].priority)
+        } else {
+            let ua = prefs[a].dependents.len() + prefs[a].peer_dependents.len()
+            let ub = prefs[b].dependents.len() + prefs[b].peer_dependents.len()
+            if ua != ub { ub.cmp(ua) } else { a.cmp(b) }
+        }
+    }
+    for i in order {
+        let key = prefs[i].key.clone()
+        let from = if key.starts_with("@") { 1 } else { 0 }
+        let key2 = key.clone()
+        let key3 = key.clone()
+        let tail_view: view str = key[from..]
+        let at = from + (tail_view.to_owned().find("@") ?? 0)
+        let name_view: view str = key2[..at]
+        let ident_view: view str = key3[at + 1..]
+        let name = name_view.to_owned()
+        if t.nodes[root].peer_names.contains(name) { continue }
+        let idents = m.get_cloned(name) ?? []
+        let ident = ident_view.to_owned()
+        if !idents.contains(ident) { idents.push(ident) }
+        m.insert(name, idents)
+    }
+    m
+}
+
+/// `getSortedRegularDependencies`: dependencies with their peers placed before them.
+priv fn sorted_regular(t: Tree, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let inset: Set<u64> = set_u64()
+    for d in dep_values(t, node) {
+        if t.nodes[node].peer_names.contains(t.nodes[d].name) { continue }
+        let seen: Set<u64> = set_u64()
+        add_sorted(t, node, d, mut out, mut inset, mut seen)
+    }
+    out
+}
+
+priv fn add_sorted(t: Tree, node: u64, dep: u64, mut out: Vec<u64>, mut inset: Set<u64>, mut seen: Set<u64>) {
+    if !seen.insert(dep) { return }
+    for pn in t.nodes[dep].peer_names {
+        if t.nodes[node].peer_names.contains(pn) { continue }
+        if t.nodes[node].deps.get_cloned(pn) is .Some(pd) {
+            if !inset.contains(pd) { add_sorted(t, node, pd, mut out, mut inset, mut seen) }
+        }
+    }
+    if inset.insert(dep) { out.push(dep) }
+}
+
+/// `getZeroRoundUsedDependencies` / `getUsedDependencies`.
+priv fn used_dependencies(t: Tree, path: [u64], fast: bool) -> Map<str, u64> {
+    let used: Map<str, u64> = Map.new()
+    let seen: Set<u64> = set_u64()
+    let root = path[path.len() - 1]
+    if fast {
+        zero_used(t, root, mut used, mut seen)
+    } else {
+        let hidden: Set<str> = set_str()
+        full_used(t, path, root, hidden, mut used, mut seen)
+    }
+    used
+}
+
+priv fn zero_used(t: Tree, n: u64, mut used: Map<str, u64>, mut seen: Set<u64>) {
+    if !seen.insert(n) { return }
+    for k in t.nodes[n].hoisted_deps.keys() { used.insert(k.clone(), t.nodes[n].hoisted_deps.get_cloned(k) ?? 0) }
+    for d in dep_values(t, n) {
+        if !t.nodes[n].peer_names.contains(t.nodes[d].name) { zero_used(t, d, mut used, mut seen) }
+    }
+}
+
+priv fn full_used(t: Tree, path: [u64], n: u64, hidden: Set<str>, mut used: Map<str, u64>, mut seen: Set<u64>) {
+    if !seen.insert(n) { return }
+    for k in t.nodes[n].hoisted_deps.keys() {
+        if hidden.contains(k) { continue }
+        for p in path {
+            if t.nodes[p].deps.get_cloned(k) is .Some(r) { used.insert(t.nodes[r].name.clone(), r) }
+        }
+    }
+    let child_hidden: Set<str> = set_str()
+    for k in t.nodes[n].deps.keys() { let _ = child_hidden.insert(k.clone()) }
+    for d in dep_values(t, n) {
+        if !t.nodes[n].peer_names.contains(t.nodes[d].name) { full_used(t, path, d, child_hidden, mut used, mut seen) }
+    }
+}
+
+/// `hoistTo`
+priv fn hoist_to(mut c: HoistCtx, path: Vec<u64>, mut locs: Set<str>, parent_shadow: Map<u64, Set<str>>, mut seen: Set<u64>) -> (bool, bool) {
+    let root = path[path.len() - 1]
+    if !seen.insert(root) { return (false, false) }
+    let prefs = preference_map(c.t, root)
+    let ident_map = hoist_ident_map(c.t, root, prefs)
+    if root == 0 && !c.t.debug_names.is_empty() {
+        for p in prefs {
+            for dn in c.t.debug_names.clone() {
+                if p.key.starts_with("$dn@") {
+                    c.t.debug.push("pref ${p.key} prio=${p.priority} dependents=${p.dependents.len()} peer=${p.peer_dependents.len()}")
+                }
+            }
+        }
+    }
+    let used = if root == 0 { Map.new() } else { used_dependencies(c.t, path, c.fast) }
+    let another = false
+    let changed = false
+    let hoist_idents: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for k in ident_map.keys() { hoist_idents.insert(k.clone(), (ident_map.get_cloned(k) ?? [])[0].clone()) }
+    let shadow: Map<u64, Set<str>> = Map.new()
+    loop {
+        let (a, g) = hoist_graph(mut c, path, locs, used, hoist_idents, parent_shadow, mut shadow)
+        if g { changed = true }
+        if a { another = true }
+        let state_changed = false
+        for name in ident_map.keys() {
+            let idents = ident_map.get_cloned(name) ?? []
+            if idents.len() > 1 && !c.t.nodes[root].deps.contains(name) {
+                let rest = idents.slice(1, idents.len())
+                let _ = hoist_idents.remove(name)
+                hoist_idents.insert(name.clone(), rest[0].clone())
+                ident_map.insert(name.clone(), rest)
+                state_changed = true
+            }
+        }
+        if !state_changed { break }
+    }
+    for d in dep_values(c.t, root) {
+        if c.t.nodes[root].peer_names.contains(c.t.nodes[d].name) { continue }
+        let loc = c.t.nodes[d].locator.clone()
+        if locs.contains(loc) { continue }
+        let _ = locs.insert(loc.clone())
+        let next = path.clone()
+        next.push(d)
+        let (a, g) = hoist_to(mut c, next, mut locs, shadow, mut seen)
+        if g { changed = true }
+        if a { another = true }
+        let _ = locs.remove(loc)
+    }
+    (another, changed)
+}
+
+priv fn has_unhoisted(t: Tree, n: u64) -> bool {
+    for k in t.nodes[n].deps.keys() {
+        let d = t.nodes[n].deps.get_cloned(k) ?? 0
+        if !t.nodes[n].peer_names.contains(k) && t.nodes[d].ident != t.nodes[n].ident { return true }
+    }
+    false
+}
+
+/// `getNodeHoistInfo`: 0 YES, 1 NO, 2 DEPENDS (with `depends_on`).
+priv fn hoist_info(c: HoistCtx, root: u64, node_path: [u64], node: u64, used: Map<str, u64>, hoist_idents: std.OrderedMap<str, str>, mut shadow: Map<u64, Set<str>>, mut depends_on: Vec<u64>) -> u64 {
+    let t = c.t
+    let parent = node_path[node_path.len() - 1]
+    let n = t.nodes[node].clone()
+    let ok = n.ident != t.nodes[parent].ident
+    if ok { ok = n.kind != 1 }
+    if ok && n.kind == 2 { ok = !has_unhoisted(t, node) }
+    if ok { ok = !t.nodes[root].peer_names.contains(n.name) }
+    if ok {
+        let avail = match used.lookup(n.name) {
+            .Some(u) => t.nodes[u].ident == n.ident
+            .None => true
+        }
+        if avail {
+            let idx = node_path.len() - 1
+            while idx >= 1 {
+                let p = node_path[idx]
+                if t.nodes[p].deps.get_cloned(n.name) is .Some(pd) {
+                    if t.nodes[pd].ident != n.ident {
+                        avail = false
+                        let s = shadow.lookup(parent) ?? []
+                        let _ = s.insert(n.name.clone())
+                        shadow.insert(parent, s)
+                        break
+                    }
+                }
+                idx -= 1
+            }
+        }
+        ok = avail
+    }
+    if ok { ok = (hoist_idents.get_cloned(n.name) ?? "") == n.ident }
+    let depends_null = false
+    if ok {
+        let satisfied = true
+        let check: Vec<str> = n.peer_names.clone()
+        let idx = node_path.len() - 1
+        while idx >= 1 {
+            let p = node_path[idx]
+            let remaining: Vec<str> = []
+            for name in check {
+                if t.nodes[p].peer_names.contains(name) && t.nodes[p].orig_deps.contains(name) {
+                    remaining.push(name.clone())
+                    continue
+                }
+                if t.nodes[p].deps.get_cloned(name) is .Some(pdn) {
+                    if (t.nodes[root].deps.get_cloned(name) ?? std.u64.MAX) != pdn {
+                        if idx == node_path.len() - 1 {
+                            if !depends_on.contains(pdn) { depends_on.push(pdn) }
+                        } else {
+                            depends_null = true
+                            satisfied = false
+                        }
+                    }
+                }
+            }
+            check = remaining
+            if !satisfied { break }
+            idx -= 1
+        }
+        ok = satisfied
+    }
+    if ok && !c.fast {
+        for k in n.hoisted_deps.keys() {
+            let od = n.hoisted_deps.get_cloned(k) ?? 0
+            let ud = match used.lookup(t.nodes[od].name) {
+                .Some(u) => u
+                .None => t.nodes[root].deps.get_cloned(t.nodes[od].name) ?? std.u64.MAX
+            }
+            if ud == std.u64.MAX || t.nodes[od].ident != t.nodes[ud].ident {
+                ok = false
+                break
+            }
+        }
+    }
+    if !depends_null && !depends_on.is_empty() { return 2 }
+    if depends_null { depends_on.clear() }
+    if ok { 0 } else { 1 }
+}
+
+priv fn aliased_locator(t: Tree, n: u64) -> str { "${t.nodes[n].name}@${t.nodes[n].locator}" }
+
+/// `hoistGraph`
+priv fn hoist_graph(mut c: HoistCtx, root_path: [u64], locs: Set<str>, used: Map<str, u64>, hoist_idents: std.OrderedMap<str, str>, parent_shadow: Map<u64, Set<str>>, mut shadow: Map<u64, Set<str>>) -> (bool, bool) {
+    let root = root_path[root_path.len() - 1]
+    let seen: Set<u64> = set_u64()
+    let another = false
+    let changed = false
+    let aliased_root: Vec<str> = []
+    for p in root_path { aliased_root.push(aliased_locator(c.t, p)) }
+    let next_new = sorted_regular(c.t, root)
+    loop {
+        let new_nodes = next_new
+        next_new = []
+        for dep in new_nodes {
+            if c.t.nodes[dep].locator == c.t.nodes[root].locator || c.t.nodes[dep].hoist_border { continue }
+            let dd = decouple(mut c.t, root, dep)
+            hoist_node_deps(mut c, root, [], aliased_root, dd, used, hoist_idents, parent_shadow, mut shadow, mut seen, mut next_new, mut another, mut changed)
+        }
+        if next_new.is_empty() { break }
+    }
+    let _ = locs.len()
+    (another, changed)
+}
+
+priv fn hoist_node_deps(mut c: HoistCtx, root: u64, node_path: Vec<u64>, aliased_path: Vec<str>, parent: u64, used: Map<str, u64>, hoist_idents: std.OrderedMap<str, str>, parent_shadow: Map<u64, Set<str>>, mut shadow: Map<u64, Set<str>>, mut seen: Set<u64>, mut new_nodes: Vec<u64>, mut another: bool, mut changed: bool) {
+    if seen.contains(parent) { return }
+    let next_aliased = aliased_path.clone()
+    next_aliased.push(aliased_locator(c.t, parent))
+    let full_path: Vec<u64> = [root]
+    for p in node_path { full_path.push(p) }
+    full_path.push(parent)
+    let infos: Vec<(u64, u64)> = []
+    let dependants: Map<str, Vec<str>> = Map.new()
+    for sub in sorted_regular(c.t, parent) {
+        let depends: Vec<u64> = []
+        let info = hoist_info(c, root, full_path, sub, used, hoist_idents, mut shadow, mut depends)
+        infos.push((sub, info))
+        if info == 2 {
+            for dn in depends {
+                let nm = c.t.nodes[dn].name.clone()
+                let l = dependants.lookup(nm) ?? []
+                l.push(c.t.nodes[sub].name.clone())
+                dependants.insert(nm, l)
+            }
+        }
+    }
+    let unhoistable: Set<u64> = set_u64()
+    for x in infos {
+        if x.1 == 1 { add_unhoistable(c.t, parent, x.0, dependants, mut unhoistable) }
+    }
+    let hoisted_any = false
+    for x in infos {
+        let node = x.0
+        if unhoistable.contains(node) { continue }
+        changed = true
+        let nm = c.t.nodes[node].name.clone()
+        if parent_shadow.lookup(parent) is .Some(s) { if s.contains(nm) { another = true } }
+        hoisted_any = true
+        let _ = c.t.nodes[parent].deps.remove(nm)
+        c.t.nodes[parent].hoisted_deps.insert(nm.clone(), node)
+        let _ = c.t.nodes[parent].reasons.remove(nm)
+        match c.t.nodes[root].deps.get_cloned(nm) {
+            .None => {
+                if c.t.nodes[root].ident != c.t.nodes[node].ident {
+                    c.t.nodes[root].deps.insert(nm.clone(), node)
+                    new_nodes.push(node)
+                }
+            }
+            .Some(h) => {
+                for r in c.t.nodes[node].references.clone() {
+                    if !c.t.nodes[h].references.contains(r) { c.t.nodes[h].references.push(r.clone()) }
+                }
+            }
+        }
+    }
+    if c.t.nodes[parent].kind == 2 && hoisted_any { another = true }
+    for node in sorted_regular(c.t, parent) {
+        if !unhoistable.contains(node) { continue }
+        if c.t.nodes[node].hoist_border { continue }
+        if next_aliased.contains(aliased_locator(c.t, node)) { continue }
+        let _ = seen.insert(parent)
+        let dn = decouple(mut c.t, parent, node)
+        let np = node_path.clone()
+        np.push(parent)
+        hoist_node_deps(mut c, root, np, next_aliased.clone(), dn, used, hoist_idents, parent_shadow, mut shadow, mut seen, mut new_nodes, mut another, mut changed)
+        let _ = seen.remove(parent)
+    }
+}
+
+priv fn add_unhoistable(t: Tree, parent: u64, node: u64, dependants: Map<str, Vec<str>>, mut un: Set<u64>) {
+    if !un.insert(node) { return }
+    for dn in dependants.lookup(t.nodes[node].name) ?? [] {
+        if t.nodes[parent].deps.get_cloned(dn) is .Some(d) { add_unhoistable(t, parent, d, dependants, mut un) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The result as paths (populateNodeModulesTree) and Yarn's bin links.
+
+/// One place in the finished layout.
+pub struct Place {
+    /// Relative to the project: `node_modules/a/node_modules/b`.
+    pub path: str
+    /// The package's (devirtualized) locator.
+    pub locator: str
+    pub name: str
+    /// Soft links (workspaces) point at this folder.
+    pub soft_target: str = ""
+}
+
+/// Walks the hoisted tree into node_modules paths. `folders` maps workspace locators to
+/// their folders ("" for the project).
+pub fn places(t: Tree, lock: BLock, folders: Map<str, str>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let seen: Set<u64> = set_u64()
+    walk(t, lock, folders, 0, "", mut out, mut seen)
+    out
+}
+
+priv fn real_locator(t: Tree, n: u64) -> str {
+    let refs = t.nodes[n].references.clone()
+    refs.sort()
+    let ident_name = t.nodes[n].ident_name.replace(WSROOT, "")
+    "$ident_name@${devirtualize(refs[0])}"
+}
+
+priv fn walk(t: Tree, lock: BLock, folders: Map<str, str>, n: u64, prefix: str, mut out: Vec<Place>, mut seen: Set<u64>) {
+    if !seen.insert(n) { return }
+    let my_refs = t.nodes[n].references.clone()
+    my_refs.sort()
+    let my_key = std.text.join(my_refs, "#")
+    for d in dep_values(t, n) {
+        if t.nodes[n].peer_names.contains(t.nodes[d].name) { continue }
+        let refs = t.nodes[d].references.clone()
+        refs.sort()
+        if t.nodes[d].ident_name == t.nodes[n].ident_name.replace(WSROOT, "") && std.text.join(refs.clone(), "#") == my_key { continue }
+        let loc = real_locator(t, d)
+        let pk = lock.by_loc.lookup(loc) ?? std.u64.MAX
+        let soft = pk != std.u64.MAX && lock.pkgs[pk].soft
+        let target = folders.lookup(loc) ?? ""
+        let here = if prefix.is_empty() { "node_modules/${t.nodes[d].name}" } else { "$prefix/node_modules/${t.nodes[d].name}" }
+        if !t.nodes[d].name.ends_with(WSROOT) {
+            out.push(Place { path: here.clone(), locator: loc.clone(), name: t.nodes[d].ident_name.replace(WSROOT, ""), soft_target: if soft { target.clone() } else { "" } })
+        }
+        let next_prefix = if soft { target } else { here }
+        walk(t, lock, folders, d, next_prefix, mut out, mut seen)
+    }
+    let _ = seen.remove(n)
+}
+
+/// Yarn's .bin links: every package folder (and the project and workspaces) gets, in its
+/// node_modules/.bin, the commands of the packages directly inside its node_modules.
+/// Returns (bin folder, command, target file).
+pub fn bin_links(lock: BLock, placed: [Place], exists: Set<str>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let taken: Set<str> = []
+    let sorted: Vec<Place> = []
+    for p in placed { sorted.push(p.clone()) }
+    sorted.sort_by { a, b => a.path.cmp(b.path) }
+    for p in sorted {
+        let pk = lock.by_loc.lookup(p.locator) ?? std.u64.MAX
+        if pk == std.u64.MAX { continue }
+        let owner = owner_of(p.path)
+        for b in lock.pkgs[pk].bins {
+            if b.1.is_empty() { continue }
+            let target = "${p.path}/${b.1}"
+            if !exists.contains(target) { continue }
+            let dir = if owner.is_empty() { "node_modules/.bin" } else { "$owner/node_modules/.bin" }
+            // Two packages with one command: the first in the folder wins.
+            if !taken.insert("$dir/${b.0}") { continue }
+            out.push((dir, b.0.clone(), target))
+        }
+    }
+    out
+}
+
+/// The folder whose node_modules holds `path`: `a/node_modules/b` -> `a`, `node_modules/b` -> "".
+pub fn owner_of(path: str) -> str {
+    let at = std.text.rfind(path, "/node_modules/") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let o: view str = path[..at]
+    o.to_owned()
+}
+
+/// `conditions: os=darwin & cpu=arm64 & libc=glibc` against this machine.
+pub fn conditions_ok(cond: str, os: str, cpu: str, libc: str) -> bool {
+    if cond.is_empty() { return true }
+    for part in cond.split("&") {
+        let p = part.trim()
+        let eq = p.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let p2 = p.clone()
+        let k: view str = p[..eq]
+        let v: view str = p2[eq + 1..]
+        let key = k.to_owned().trim()
+        let val = v.to_owned().trim()
+        if key == "os" && val != os { return false }
+        if key == "cpu" && val != cpu { return false }
+        if key == "libc" && os == "linux" && val != libc { return false }
+    }
+    true
+}
+
+test "reads a berry lockfile" {
+    let text = std.bytes.of_str("__metadata:\n  version: 8\n  cacheKey: 10\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    react: \"npm:^18.0.0\"\n    react-dom: \"npm:^18.0.0\"\n  languageName: unknown\n  linkType: soft\n\n\"react-dom@npm:^18.0.0\":\n  version: 18.2.0\n  resolution: \"react-dom@npm:18.2.0\"\n  peerDependencies:\n    react: ^18.2.0\n  linkType: hard\n\n\"react@npm:^18.0.0\":\n  version: 18.2.0\n  resolution: \"react@npm:18.2.0\"\n  bin:\n    react: cli.js\n  conditions: os=darwin & cpu=arm64\n  linkType: hard\n")
+    let l = parse(text)?
+    assert l.pkgs.len() == 3
+    assert (l.res.lookup("react@npm:^18.0.0") ?? "") == "react@npm:18.2.0"
+    // Yarn orders dependencies by descriptor: `react-dom@` before `react@`.
+    assert l.pkgs[0].soft && l.pkgs[0].deps[0].1 == "react-dom@npm:^18.0.0"
+    assert l.pkgs[2].bins[0].0 == "react"
+    assert conditions_ok(l.pkgs[2].conditions, "darwin", "arm64", "")
+    assert !conditions_ok(l.pkgs[2].conditions, "linux", "arm64", "glibc")
+    resolve_virtuals(mut l, ["app@workspace:."])
+    // react-dom gets a virtual instance whose react peer is the workspace's react.
+    let rd = get_dep(l.pkgs[0], "react-dom")
+    assert rd.contains("@virtual:")
+    let t = build_tree(l, "app@workspace:.", [("app@workspace:.", "", [])], ("darwin", "arm64", ""))
+    let h = hoist(t)
+    let folders: Map<str, str> = Map.new()
+    folders.insert("app@workspace:.", "")
+    let ps = places(h, l, folders)
+    let paths: Vec<str> = []
+    for p in ps { paths.push(p.path.clone()) }
+    assert paths.contains("node_modules/react") && paths.contains("node_modules/react-dom")
+    assert split_locator("@a/b@npm:1.0.0").0 == "@a/b"
+    assert devirtualize("virtual:abc#npm:1.0.0") == "npm:1.0.0"
+    assert owner_of("node_modules/a/node_modules/b") == "node_modules/a"
+}

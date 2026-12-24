@@ -212,6 +212,51 @@ pub fn version_libc(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str
     out
 }
 
+/// A published version's tarball URL and integrity, from its per-version document (cached
+/// for good: published versions never change). ("", "") when it can't be read.
+pub fn version_dist(regs: Registries, auth: gush.npmrc.Auth, dir: str, name: str, version: str) -> (str, str) needs { http.Client, std.sys.Fs } {
+    let path = std.path.join(dir, "${cache_name(name)}@$version.dist")
+    if std.sys.Fs.exists(path) ?? false {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let lines: Vec<str> = []
+        for l in text.lines() { lines.push(l.clone()) }
+        if lines.len() == 2 { return (lines[0].clone(), lines[1].clone()) }
+    }
+    let url = "${regs.packument_url(name)}/$version"
+    let r = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
+    let h = gush.npmrc.header_for(auth, url)
+    let req = if h.is_empty() { r } else {
+        match try r.clone().with_header("authorization", h) {
+            .Ok(a) => a
+            .Err(_) => r
+        }
+    }
+    let got = try http.Client.execute(req)
+    match move got {
+        .Ok(resp) => {
+            if resp.status != 200 { return ("", "") }
+            let out: Option<(str, str)> = try {
+                let c = std.json.Cursor.new(resp.body)
+                let .Some(d) = c.opt_field("dist")? else { return ("", "") }
+                let tarball = d.str_or("tarball", "")?
+                let integrity = d.str_or("integrity", "")?
+                let shasum = d.str_or("shasum", "")?
+                (tarball, if integrity.is_empty() && !shasum.is_empty() { sha1_sri(shasum) } else { integrity })
+            }
+            let pair = out ?? ("", "")
+            if !pair.0.is_empty() {
+                let _saved: Option<()> = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    std.sys.Fs.write_atomic(path, std.bytes.of_str("${pair.0}\n${pair.1}"))?
+                }
+            }
+            pair
+        }
+        .Err(_) => ("", "")
+    }
+}
+
 /// The dist-tags of a packument (`latest`, `next`, ...).
 pub fn Packument.tag(p: Packument, tag: str) -> str {
     let found = try {

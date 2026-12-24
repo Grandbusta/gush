@@ -146,6 +146,24 @@ In a project with `pnpm-lock.yaml` (format 9, from pnpm 9 and newer) and no `pac
 packages (folder names and file contents), 1,280 links and 154 commands, about 4× faster with a
 warm cache. To change dependencies, use `pnpm add` / `pnpm remove`.
 
+## Yarn projects
+
+With `yarn.lock` and no `package-lock.json`, `gush install` and `gush ci` install exactly what
+it pins, laid out the way that Yarn would:
+
+- **Yarn 1:** the lockfile doesn't record where packages go, so Gush runs a port of Yarn 1's
+  hoister (with its peer-dependency resolution and `.bin` linking) on the same inputs. On immer
+  the result is identical to Yarn 1.22's: 1,529 packages and 240 commands, 7× faster warm.
+- **Yarn 2–4** with `nodeLinker: node-modules`: ports of Yarn's virtual-package (peer)
+  resolution, its hoister and its linker, with `resolutions` and `.yarn/patches`. Downloads are
+  checked against the registry's integrity (Yarn's own checksums are of its zip archives).
+  On jest: the same 2,155 packages, 70 workspace links and 123 commands as Yarn 4.18, 5× faster
+  warm. Yarn's built-in compatibility patches (for TypeScript, fsevents and resolve, used by
+  Plug'n'Play) are not applied, so those few packages keep their published files.
+  Plug'n'Play projects aren't supported.
+
+To change dependencies, use `yarn add` / `yarn remove`.
+
 `patchedDependencies` (Bun's, `pnpm.patchedDependencies`, and pnpm-workspace.yaml's) also apply
 in npm projects.
 

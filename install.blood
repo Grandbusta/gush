@@ -93,11 +93,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         b.lock.clone()
     } else if std.sys.Fs.exists(std.path.join(o.dir, "yarn.lock"))? {
         let ytext = std.sys.Fs.read_text(std.path.join(o.dir, "yarn.lock")) ?? ""
-        if ytext.contains("__metadata:") {
-            fail InstallError { message: "Yarn 2+ lockfiles aren't supported yet" }
-        }
         from_yarn1 = true
-        yarn1_lock(o, ytext)?
+        if ytext.contains("__metadata:") { berry_lock(o, ytext)? } else { yarn1_lock(o, ytext)? }
     } else if std.sys.Fs.exists(pnpm_path)? {
         from_pnpm = true
         pnpm_set = gush.pnpmlock.read_settings(o.dir)
@@ -202,7 +199,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let fetch_key = key.clone()
         let final_key = key.clone()
-        let (patch_id, patch_rel) = if e.link { ("", "") } else { patch_for(patches, e.name, e.version) }
+        let (patch_id, patch_rel) = if e.link { ("", "") } else if !e.patch_file.is_empty() { (e.patch_file.clone(), e.patch_file.clone()) } else { patch_for(patches, e.name, e.version) }
         let patch_abs = ""
         if !patch_rel.is_empty() {
             patch_abs = std.path.join(std.sys.Fs.resolve(o.dir) ?? o.dir.clone(), patch_rel)
@@ -804,6 +801,183 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
 }
 
 priv fn root_store() -> str needs { std.sys.Env } { gush.store.root() }
+
+/// Yarn 2+ (`__metadata` lockfiles) with `nodeLinker: node-modules`: the layout from the
+/// ports of Yarn's virtual-package resolution, tree building and hoister; tarball URLs and
+/// integrity from the registry (Yarn's own checksums are of its zip archives, so they can't
+/// check a registry tarball), cached for good.
+priv fn berry_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+    let rc = std.sys.Fs.read_text(std.path.join(o.dir, ".yarnrc.yml")) ?? ""
+    let linker = "pnp"
+    for raw in rc.lines() {
+        let l = raw.trim()
+        if l.starts_with("nodeLinker:") {
+            let v: view str = l[11..]
+            linker = v.to_owned().trim().replace("\"", "").replace("'", "")
+        }
+    }
+    if linker != "node-modules" {
+        fail InstallError { message: "this Yarn project uses nodeLinker: $linker. gush installs node_modules, so it needs `nodeLinker: node-modules` in .yarnrc.yml." }
+    }
+    let lock = gush.berrylock.parse(std.bytes.of_str(text)) catch {
+        gush.berrylock.BerryError { message } => fail InstallError { message }
+    }
+    // Workspaces: the project, then package.json's workspace globs in order.
+    let pj = std.sys.Fs.read(std.path.join(o.dir, "package.json"))?
+    let by_folder: Map<str, str> = Map.new()
+    let root_loc = ""
+    for p in lock.pkgs {
+        if !p.reference.starts_with("workspace:") || !p.soft { continue }
+        let f_view: view str = p.reference[10..]
+        let folder = if f_view == "." { "" } else { f_view.to_owned() }
+        if folder.is_empty() { root_loc = p.locator.clone() }
+        by_folder.insert(folder, p.locator.clone())
+    }
+    if root_loc.is_empty() { fail InstallError { message: "yarn.lock has no entry for the project itself (workspace:.)" } }
+    let rules: Vec<(str, str)> = []
+    let _rr: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        gush.lock.read_spec_pairs(c, "resolutions", mut rules)?
+    }
+    gush.berrylock.apply_resolutions(mut lock, rules, root_loc)
+    let ws_locs: Vec<str> = [root_loc.clone()]
+    let folders: Map<str, str> = Map.new()
+    folders.insert(root_loc.clone(), "")
+    let ws: Vec<(str, str, Vec<str>)> = []
+    let root_pk = lock.by_loc.lookup(root_loc) ?? 0
+    ws.push((root_loc.clone(), "", peer_list(lock.pkgs[root_pk])))
+    for folder in gush.project.expand_workspaces(o.dir, gush.project.workspace_globs(pj)) {
+        let .Some(loc) = by_folder.lookup(folder) else {
+            fail InstallError { message: "package.json and yarn.lock are out of sync: workspace $folder is not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
+        }
+        ws_locs.push(loc.clone())
+        folders.insert(loc.clone(), folder.clone())
+        let pk = lock.by_loc.lookup(loc) ?? 0
+        ws.push((loc.clone(), folder.clone(), peer_list(lock.pkgs[pk])))
+    }
+    gush.berrylock.resolve_virtuals(mut lock, ws_locs)
+    ws = gush.berrylock.workspace_order(lock, root_loc, ws)
+    let tree = gush.berrylock.build_tree(lock, root_loc, ws, (node_platform(), node_arch(), node_libc()))
+    let dbg = std.sys.Env.var("GUSH_DEBUG_HOIST") ?? ""
+    if !dbg.is_empty() { for n in dbg.split(",") { tree.debug_names.push(n.clone()) } }
+    let hoisted = gush.berrylock.hoist(tree)
+    for l in hoisted.debug { std.sys.Stdio.eprintln(l) }
+    let placed = gush.berrylock.places(hoisted, lock, folders)
+    // Other platforms' packages, and everything inside them, are left out.
+    let platform = node_platform()
+    let arch = node_arch()
+    let libc = node_libc()
+    let skipped: Vec<str> = []
+    let kept: Vec<gush.berrylock.Place> = []
+    for pl in placed {
+        let pk = lock.by_loc.lookup(pl.locator) ?? std.u64.MAX
+        if pk == std.u64.MAX { continue }
+        let inside = false
+        for s in skipped { if pl.path.starts_with("$s/") { inside = true } }
+        if inside { continue }
+        if !gush.berrylock.conditions_ok(lock.pkgs[pk].conditions, platform, arch, libc) {
+            skipped.push(pl.path.clone())
+            continue
+        }
+        kept.push(pl.clone())
+    }
+    // Where each package comes from.
+    let regs = gush.registry.load_registries(o.dir)
+    let auth = gush.npmrc.load(o.dir)
+    let cache = gush.registry.cache_dir()
+    let wanted: Vec<(str, str)> = []
+    let seen: Set<str> = []
+    let sources: Map<str, (str, str, str)> = Map.new()
+    for pl in kept {
+        if !pl.soft_target.is_empty() || sources.contains(pl.locator) { continue }
+        let pk = lock.by_loc.lookup(pl.locator) ?? 0
+        let p = lock.pkgs[pk].clone()
+        let (base_name, base_version, patch) = berry_source(p) catch {
+            InstallError { message } => fail InstallError { message }
+        }
+        sources.insert(pl.locator.clone(), (base_name.clone(), base_version.clone(), patch))
+        if seen.insert("$base_name@$base_version") { wanted.push((base_name, base_version)) }
+    }
+    let dists = std.tasks.for_n_bounded(wanted.len(), 24) { i =>
+        gush.registry.version_dist(regs, auth, cache, wanted[i].0, wanted[i].1)
+    }
+    let dist: Map<str, (str, str)> = Map.new()
+    for i in 0..wanted.len() {
+        if dists[i].0.is_empty() {
+            fail InstallError { message: "could not read ${wanted[i].0}@${wanted[i].1} from the registry" }
+        }
+        dist.insert("${wanted[i].0}@${wanted[i].1}", dists[i].clone())
+    }
+    let out = gush.lock.Lock { version: 3 }
+    let _r: Option<()> = try {
+        gush.lock.read_specs(std.json.Cursor.new(pj), mut out.root_specs)?
+    }
+    for pl in kept {
+        if !pl.soft_target.is_empty() || pl.soft_target == "" && folders.contains(pl.locator) {
+            let target = folders.lookup(pl.locator) ?? pl.soft_target.clone()
+            out.entries.push(gush.lock.Entry { path: pl.path.clone(), name: pl.name.clone(), link: true, resolved: target })
+            continue
+        }
+        let src = sources.lookup(pl.locator) ?? ("", "", "")
+        let d = dist.lookup("${src.0}@${src.1}") ?? ("", "")
+        out.entries.push(gush.lock.Entry {
+            path: pl.path.clone(), name: src.0.clone(), version: src.1.clone(),
+            resolved: d.0.clone(), integrity: d.1.clone(), has_install_script: true, patch_file: src.2.clone(),
+        })
+    }
+    let all_targets: Set<str> = []
+    for pl in kept {
+        let pk = lock.by_loc.lookup(pl.locator) ?? 0
+        for b in lock.pkgs[pk].bins { let _ = all_targets.insert("${pl.path}/${b.1}") }
+    }
+    out.bin_links = gush.berrylock.bin_links(lock, kept, all_targets)
+    out
+}
+
+priv fn peer_list(p: gush.berrylock.BPkg) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.peers { out.push(x.0.clone()) }
+    out
+}
+
+/// A Berry package's registry source (name, version) and patch file ("" if none). Yarn's
+/// built-in compatibility patches (`optional!builtin<...>`) only matter under Plug'n'Play and
+/// are not applied.
+priv fn berry_source(p: gush.berrylock.BPkg) -> (str, str, str) fails { InstallError } {
+    let r = gush.berrylock.devirtualize(p.reference)
+    if r.starts_with("npm:") {
+        let v: view str = r[4..]
+        let spec = v.to_owned()
+        // An alias (`npm:other@1.0.0`) names another package.
+        if spec.contains("@") {
+            let (an, av) = gush.berrylock.split_locator(spec)
+            return (an, av, "")
+        }
+        return (p.name.clone(), spec, "")
+    }
+    if r.starts_with("patch:") {
+        let rest_view: view str = r[6..]
+        let rest = rest_view.to_owned()
+        let hash = rest.find("#") ?? std.u64.MAX
+        if hash == std.u64.MAX { fail InstallError { message: "${p.locator}: can't read the patch reference" } }
+        let base_view: view str = rest[..hash]
+        let base = base_view.to_owned().replace("%3A", ":").replace("%40", "@").replace("%2F", "/")
+        let after_view: view str = rest[hash + 1..]
+        let after = after_view.to_owned()
+        let cut = after.find("::") ?? after.len()
+        let pv: view str = after[..cut]
+        let patch_path = pv.to_owned()
+        let (bn, br) = gush.berrylock.split_locator(base)
+        if !br.starts_with("npm:") { fail InstallError { message: "${p.locator}: gush only patches registry packages" } }
+        let ver_view: view str = br[4..]
+        let file = if patch_path.contains("builtin<") { "" }
+            else if patch_path.starts_with("~/") { let x: view str = patch_path[2..]
+                x.to_owned() }
+            else { std.path.normalize(patch_path) }
+        return (bn, ver_view.to_owned(), file)
+    }
+    fail InstallError { message: "${p.locator} comes from a source gush can't install from yarn.lock yet" }
+}
 
 /// `patchedDependencies` from package.json (Bun's top-level field and pnpm's
 /// `pnpm.patchedDependencies`): (package spec, patch file relative to the project).
