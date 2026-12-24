@@ -1,0 +1,150 @@
+namespace gush.inspect_tests
+
+// Tree, ls and why on small installed trees built in a temp folder.
+
+priv fn pkg(root: str, rel: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "package.json"), std.bytes.of_str(json))?
+}
+
+/// A hoisted (npm-style) tree with a workspace, a nested copy, a dev dependency with an
+/// unsatisfied peer, an extraneous folder and a missing dependency.
+priv fn hoisted(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    pkg(root, "", r#"{ "name": "app", "version": "1.0.0", "workspaces": ["packages/*"],
+        "dependencies": { "a": "^1.0.0", "b": "^2.0.0" }, "devDependencies": { "c": "^1.0.0" } }"#)?
+    pkg(root, "node_modules/a", r#"{ "name": "a", "version": "1.0.0", "license": "MIT", "dependencies": { "b": "^1.0.0" } }"#)?
+    pkg(root, "node_modules/a/node_modules/b", r#"{ "name": "b", "version": "1.5.0", "license": "ISC" }"#)?
+    pkg(root, "node_modules/b", r#"{ "name": "b", "version": "2.0.0", "license": "ISC" }"#)?
+    pkg(root, "node_modules/c", r#"{ "name": "c", "version": "1.0.0", "peerDependencies": { "b": "^3.0.0" } }"#)?
+    pkg(root, "node_modules/x", r#"{ "name": "x", "version": "0.1.0" }"#)?
+    pkg(root, "packages/w", r#"{ "name": "w", "version": "0.0.1", "dependencies": { "a": "^1.0.0", "zzz": "^1.0.0" } }"#)?
+    std.sys.Fs.symlink("../packages/w", std.path.join(root, "node_modules/w"))?
+}
+
+priv fn find(t: gush.inspect.Tree, loc: str) -> u64 {
+    for i in 0..t.pkgs.len() { if t.pkgs[i].loc == loc { return i } }
+    std.u64.MAX
+}
+
+priv fn case1(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, gush.inspect.InspectError, std.json.Bad } {
+    hoisted(dir)?
+    let t = gush.inspect.load(dir)?
+    let a = find(t, "node_modules/a")
+    let nested = find(t, "node_modules/a/node_modules/b")
+    let b = find(t, "node_modules/b")
+    let c = find(t, "node_modules/c")
+    let x = find(t, "node_modules/x")
+    let w = find(t, "packages/w")
+    assert a != std.u64.MAX && nested != std.u64.MAX && b != std.u64.MAX && w != std.u64.MAX
+    // a's `b` resolves to its own nested copy, the project's to the top-level one.
+    assert t.pkgs[a].deps[0].to == nested
+    assert t.pkgs[w].workspace && t.pkgs[x].extraneous
+    assert t.pkgs[c].dev && !t.pkgs[a].dev
+    assert gush.inspect.invalid_text(t, b) == "\"^3.0.0\" from node_modules/c"
+    assert t.pkgid(nested) == "b@1.5.0"
+
+    let r = gush.inspect.ls(t, gush.inspect.LsOptions { unicode: false })
+    assert r.out.contains("+-- a@1.0.0\n")
+    assert r.out.contains("+-- b@2.0.0 invalid: \"^3.0.0\" from node_modules/c\n")
+    assert r.out.contains("+-- w@0.0.1 -> ./packages/w\n")
+    assert r.out.contains("`-- x@0.1.0 extraneous\n")
+    assert !r.out.contains("1.5.0")
+    assert r.problems.len() == 2
+
+    let all = gush.inspect.ls(t, gush.inspect.LsOptions { all: true, unicode: false })
+    assert all.out.contains("| `-- b@1.5.0\n")
+    assert all.out.contains("| +-- a@1.0.0 deduped\n")
+    assert all.out.contains("| `-- UNMET DEPENDENCY zzz@^1.0.0\n")
+    assert all.problems.contains("missing: zzz@^1.0.0, required by w@0.0.1")
+
+    let prod = gush.inspect.ls(t, gush.inspect.LsOptions { omit_dev: true, unicode: false })
+    assert !prod.out.contains("c@1.0.0")
+
+    let only = gush.inspect.ls(t, gush.inspect.LsOptions { filters: ["b@^1"], unicode: false })
+    assert only.out.contains("`-- a@1.0.0\n  `-- b@1.5.0\n")
+    assert !only.out.contains("b@2.0.0")
+
+    let j = gush.inspect.ls(t, gush.inspect.LsOptions { json: true })
+    let doc = std.json.Cursor.new(std.bytes.of_str(j.out))
+    assert doc.str_or("name", "")? == "app"
+    assert doc.field("dependencies")?.field("x")?.bool_or("extraneous", false)?
+}
+
+test "reads a hoisted tree like npm" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gush-inspect")?
+        let dir = tmp.path()
+        let ok: Option<()> = try { case1(dir)? }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok.is_some()
+    }
+}
+
+priv fn case2(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, gush.inspect.InspectError, std.json.Bad } {
+    hoisted(dir)?
+    let t = gush.inspect.load(dir)?
+    let nested = find(t, "node_modules/a/node_modules/b")
+    let s = gush.inspect.why_text(t, [nested])
+    assert s.contains("b@1.5.0\nnode_modules/a/node_modules/b\n  b@\"^1.0.0\" from a@1.0.0\n  node_modules/a\n")
+    assert s.contains("    a@\"^1.0.0\" from the root project\n")
+    // Through the workspace, which the project includes as a workspace.
+    assert s.contains("    a@\"^1.0.0\" from w@0.0.1\n    packages/w\n      w@0.0.1\n      node_modules/w\n        workspace packages/w from the root project\n")
+    let c = find(t, "node_modules/c")
+    assert gush.inspect.why_text(t, [c]).starts_with("c@1.0.0 dev\nnode_modules/c\n  dev c@\"^1.0.0\" from the root project\n")
+    let j = gush.inspect.why_json(t, [c])
+    assert j.contains("\"type\": \"dev\"")
+}
+
+test "explains why a package is installed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gush-why")?
+        let dir = tmp.path()
+        let ok: Option<()> = try { case2(dir)? }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok.is_some()
+    }
+}
+
+priv fn case3(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, gush.inspect.InspectError, std.json.Bad } {
+    let root = dir.clone()
+    pkg(root, "", r#"{ "name": "p", "version": "1.0.0", "dependencies": { "a": "^1.0.0" } }"#)?
+    pkg(root, "node_modules/.pnpm/a@1.0.0/node_modules/a", r#"{ "name": "a", "version": "1.0.0", "dependencies": { "b": "^1.0.0" } }"#)?
+    pkg(root, "node_modules/.pnpm/b@1.2.0/node_modules/b", r#"{ "name": "b", "version": "1.2.0" }"#)?
+    std.sys.Fs.symlink("../../b@1.2.0/node_modules/b", std.path.join(root, "node_modules/.pnpm/a@1.0.0/node_modules/b"))?
+    std.sys.Fs.symlink(".pnpm/a@1.0.0/node_modules/a", std.path.join(root, "node_modules/a"))?
+    let t = gush.inspect.load(root)?
+    let a = find(t, "node_modules/.pnpm/a@1.0.0/node_modules/a")
+    let b = find(t, "node_modules/.pnpm/b@1.2.0/node_modules/b")
+    assert a != std.u64.MAX && b != std.u64.MAX
+    assert t.pkgs[a].deps[0].to == b
+    assert !t.pkgs[a].deps[0].link
+    assert !t.pkgs[b].extraneous
+    let r = gush.inspect.ls(t, gush.inspect.LsOptions { all: true, unicode: false })
+    assert r.out.contains("`-- a@1.0.0\n  `-- b@1.2.0\n")
+    assert r.problems.is_empty()
+    let f = gush.inspect.Flags {}
+    let lic = gush.sbom.licenses(t, f)
+    assert lic.contains("Unknown (2)")
+}
+
+test "follows pnpm's symlinked layout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gush-pnpm")?
+        let dir = tmp.path()
+        let ok: Option<()> = try { case3(dir)? }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok.is_some()
+    }
+}
+
+test "reads override names and licenses" {
+    let names = gush.inspect.override_names(std.bytes.of_str(r#"{ "overrides": { "foo": "1.0.0", "bar@2": { "baz": "3" } }, "resolutions": { "**/qux": "1", "a/@s/q": "2" }, "pnpm": { "overrides": { "x>y": "1" } } }"#), [])
+    assert names == ["foo", "bar", "baz", "qux", "@s/q", "y"]
+    assert gush.inspect.detect_license("Permission is hereby granted, free of charge, to any person") == ["MIT"]
+    let c = std.json.Cursor.new(std.bytes.of_str(r#"{ "licenses": [{ "type": "MIT" }, { "type": "Apache-2.0" }] }"#))
+    assert gush.inspect.license_of(c)? == "MIT OR Apache-2.0"
+    let f = gush.inspect.parse_flags("ls", ["--depth=2", "--prod", "--json"])
+    assert f.error.is_empty() && f.ls.depth == 2 && f.ls.omit_dev && f.json
+    assert !gush.inspect.parse_flags("ls", ["--frob"]).error.is_empty()
+}

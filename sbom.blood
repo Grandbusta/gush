@@ -1,0 +1,307 @@
+namespace gush.sbom
+
+// `gush licenses` and `gush sbom`, from the installed tree (gush.inspect).
+
+/// The packages a report covers: every installed package except the project and its
+/// workspaces, without dev-only ones under `--prod` (and only those under `--dev`).
+pub fn selected(t: gush.inspect.Tree, f: gush.inspect.Flags, with_workspaces: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.pkgs.len() {
+        let p = t.pkgs[i].clone()
+        if p.root { continue }
+        if p.workspace && !with_workspaces { continue }
+        if !p.has_manifest { continue }
+        if f.omit_dev && p.dev { continue }
+        if f.only_dev && !p.dev && !p.workspace { continue }
+        if f.omit_optional && p.optional { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// One package name under one license, with every installed version.
+priv struct LicEntry {
+    pub license: str
+    pub name: str
+    pub versions: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub author: str = ""
+    pub homepage: str = ""
+    pub description: str = ""
+}
+
+/// `gush licenses`: installed packages grouped by license, like `pnpm licenses list`.
+pub fn licenses(t: gush.inspect.Tree, f: gush.inspect.Flags) -> str {
+    let entries: Vec<LicEntry> = []
+    let index: Map<str, u64> = Map.new()
+    for i in selected(t, f, false) {
+        let p = t.pkgs[i].clone()
+        let lic = if p.license.is_empty() { "Unknown" } else { p.license.clone() }
+        let name = if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }
+        let key = "$lic\n$name"
+        let k = match index.lookup(key) {
+            .Some(k) => k
+            .None => {
+                let k = entries.len()
+                entries.push(LicEntry { license: lic.clone(), name: name.clone(), author: p.author.clone(), homepage: p.homepage.clone(), description: p.description.clone() })
+                index.insert(key, k)
+                k
+            }
+        }
+        if !entries[k].versions.contains(p.version) { entries[k].versions.push(p.version.clone()) }
+        entries[k].paths.push(p.real.clone())
+    }
+    entries.sort_by { a, b => gush.yarnlock.locale_cmp(a.name, b.name) }
+    // Licenses in order of first appearance (by package name), like pnpm.
+    let order: Vec<str> = []
+    for e in entries { if !order.contains(e.license) { order.push(e.license.clone()) } }
+    if f.json {
+        let groups: Vec<str> = []
+        for lic in order {
+            let items: Vec<str> = []
+            for e in entries {
+                if e.license != lic { continue }
+                let vs: Vec<str> = []
+                for v in e.versions { vs.push(q(v)) }
+                let ps: Vec<str> = []
+                for p in e.paths { ps.push(q(p)) }
+                let fields = "\"name\":${q(e.name)},\"versions\":[${std.text.join(vs, ",")}],\"paths\":[${std.text.join(ps, ",")}],\"license\":${q(e.license)}"
+                if !e.author.is_empty() { fields.push(",\"author\":${q(e.author)}") }
+                if !e.homepage.is_empty() { fields.push(",\"homepage\":${q(e.homepage)}") }
+                if !e.description.is_empty() { fields.push(",\"description\":${q(e.description)}") }
+                items.push("{$fields}")
+            }
+            groups.push("${q(lic)}:[${std.text.join(items, ",")}]")
+        }
+        let raw = "{${std.text.join(groups, ",")}}"
+        let pretty = std.json.format_pretty(raw) ?? raw
+        return "$pretty\n"
+    }
+    // Text: the most common licenses first.
+    let counts: Vec<(str, u64)> = []
+    for lic in order {
+        let n: u64 = 0
+        for e in entries { if e.license == lic { n += e.versions.len() } }
+        counts.push((lic.clone(), n))
+    }
+    counts.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    let out = ""
+    let total: u64 = 0
+    for c in counts {
+        out.push("${c.0} (${c.1})\n")
+        total += c.1
+        for e in entries {
+            if e.license != c.0 { continue }
+            out.push("  ${e.name} ${std.text.join(e.versions.clone(), ", ")}\n")
+        }
+    }
+    out.push("\n$total packages, ${counts.len()} licenses\n")
+    out
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+/// `pkg:npm/name@version`, the scope's `@` escaped.
+pub fn purl(name: str, version: str) -> str {
+    let n = if name.starts_with("@") {
+        let rest: view str = name[1..]
+        "%40${rest.to_owned()}"
+    } else { name.clone() }
+    "pkg:npm/$n@$version"
+}
+
+/// An SRI string (`sha512-<base64>`) as (algorithm, hex digest); ("", "") if unreadable.
+/// With several hashes, the strongest.
+pub fn sri_hex(sri: str) -> (str, str) {
+    let best = ("", "")
+    let rank: u64 = 0
+    for part in sri.split(" ") {
+        let dash = part.find("-") ?? std.u64.MAX
+        if dash == std.u64.MAX { continue }
+        let alg_view: view str = part[..dash]
+        let alg = alg_view.to_owned()
+        let r: u64 = if alg == "sha512" { 4 } else if alg == "sha384" { 3 } else if alg == "sha256" { 2 } else if alg == "sha1" { 1 } else { 0 }
+        if r <= rank { continue }
+        let b64: view str = part[dash + 1..]
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64.to_owned()), std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => continue
+        }
+        best = (alg, std.enc.hex_str(raw))
+        rank = r
+    }
+    best
+}
+
+/// A version-4-shaped UUID from a hash of `seed`.
+pub fn uuid_from(seed: str) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(seed))[..])
+    let a: view str = h[0..8]
+    let b: view str = h[8..12]
+    let c: view str = h[13..16]
+    let d: view str = h[17..20]
+    let e: view str = h[20..32]
+    "${a.to_owned()}-${b.to_owned()}-4${c.to_owned()}-a${d.to_owned()}-${e.to_owned()}"
+}
+
+/// A license field as CycloneDX wants it: one SPDX id, or an expression.
+priv fn cdx_license(lic: str) -> str {
+    if lic.is_empty() || lic == "UNLICENSED" || lic.starts_with("SEE LICENSE") { return "" }
+    if lic.contains(" OR ") || lic.contains(" AND ") || lic.contains(" WITH ") || lic.contains("(") {
+        return "[{\"expression\":${q(lic)}}]"
+    }
+    "[{\"license\":{\"id\":${q(lic)}}}]"
+}
+
+priv fn bom_ref(t: gush.inspect.Tree, i: u64) -> str {
+    let p = t.pkgs[i].clone()
+    "${if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }}@${p.version}"
+}
+
+priv fn cdx_component(t: gush.inspect.Tree, i: u64, kind: str) -> str {
+    let p = t.pkgs[i].clone()
+    let name = if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }
+    let f: Vec<str> = [
+        "\"bom-ref\":${q(bom_ref(t, i))}",
+        "\"type\":${q(kind)}",
+        "\"name\":${q(name)}",
+        "\"version\":${q(p.version)}",
+        "\"scope\":${q(if p.optional || p.dev_optional { "optional" } else { "required" })}",
+    ]
+    if !p.author.is_empty() { f.push("\"author\":${q(p.author)}") }
+    if !p.description.is_empty() { f.push("\"description\":${q(p.description)}") }
+    f.push("\"purl\":${q(purl(name, p.version))}")
+    let props: Vec<str> = []
+    if p.dev { props.push("{\"name\":\"cdx:npm:package:development\",\"value\":\"true\"}") }
+    if p.extraneous { props.push("{\"name\":\"cdx:npm:package:extraneous\",\"value\":\"true\"}") }
+    f.push("\"properties\":[${std.text.join(props, ",")}]")
+    let refs: Vec<str> = []
+    if !p.resolved.is_empty() && !p.workspace && !p.root { refs.push("{\"type\":\"distribution\",\"url\":${q(p.resolved)}}") }
+    if !p.repo_url.is_empty() { refs.push("{\"type\":\"vcs\",\"url\":${q(p.repo_url)}}") }
+    if !p.homepage.is_empty() { refs.push("{\"type\":\"website\",\"url\":${q(p.homepage)}}") }
+    if !p.bugs_url.is_empty() { refs.push("{\"type\":\"issue-tracker\",\"url\":${q(p.bugs_url)}}") }
+    f.push("\"externalReferences\":[${std.text.join(refs, ",")}]")
+    let (alg, hex) = sri_hex(p.integrity)
+    if !hex.is_empty() {
+        let name_alg = if alg == "sha512" { "SHA-512" } else if alg == "sha384" { "SHA-384" } else if alg == "sha256" { "SHA-256" } else { "SHA-1" }
+        f.push("\"hashes\":[{\"alg\":${q(name_alg)},\"content\":${q(hex)}}]")
+    }
+    let lic = cdx_license(p.license)
+    if !lic.is_empty() { f.push("\"licenses\":$lic") }
+    "{${std.text.join(f, ",")}}"
+}
+
+/// `gush sbom`: CycloneDX 1.5 or SPDX 2.3 JSON for the installed tree, like `npm sbom`.
+pub fn sbom(t: gush.inspect.Tree, f: gush.inspect.Flags, now_ns: i64) -> str {
+    // One entry per name@version (a package installed in several places is one component).
+    let nodes: Vec<u64> = []
+    let refs: Set<str> = []
+    refs.insert(bom_ref(t, 0))
+    for i in selected(t, f, true) { if refs.insert(bom_ref(t, i)) { nodes.push(i) } }
+    let included = refs
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    let uuid = uuid_from("${t.dir}\n$now_ns")
+    let raw = if f.format == "spdx" { spdx(t, nodes, included, stamp, uuid) } else { cyclonedx(t, f, nodes, included, stamp, uuid) }
+    let pretty = std.json.format_pretty(raw) ?? raw
+    "$pretty\n"
+}
+
+priv fn cyclonedx(t: gush.inspect.Tree, f: gush.inspect.Flags, nodes: [u64], included: Set<str>, stamp: str, uuid: str) -> str {
+    let comps: Vec<str> = []
+    for i in nodes { comps.push(cdx_component(t, i, "library")) }
+    let deps: Vec<str> = []
+    let all: Vec<u64> = [0]
+    for i in nodes { all.push(i) }
+    for i in all {
+        let on: Vec<str> = []
+        for d in t.pkgs[i].deps {
+            if d.to == std.u64.MAX || !included.contains(bom_ref(t, d.to)) { continue }
+            let r = q(bom_ref(t, d.to))
+            if !on.contains(r) { on.push(r) }
+        }
+        deps.push("{\"ref\":${q(bom_ref(t, i))},\"dependsOn\":[${std.text.join(on, ",")}]}")
+    }
+    let meta = "{\"timestamp\":${q(stamp)},\"lifecycles\":[{\"phase\":\"build\"}],\"tools\":[{\"vendor\":\"gush\",\"name\":\"gush\",\"version\":${q(gush.VERSION)}}],\"component\":${cdx_component(t, 0, f.sbom_type)}}"
+    "{\"$$schema\":\"http://cyclonedx.org/schema/bom-1.5.schema.json\",\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"serialNumber\":${q("urn:uuid:$uuid")},\"version\":1,\"metadata\":$meta,\"components\":[${std.text.join(comps, ",")}],\"dependencies\":[${std.text.join(deps, ",")}]}"
+}
+
+/// An SPDX element id: `SPDXRef-Package-<name>-<version>` with only allowed characters.
+pub fn spdx_id(name: str, version: str) -> str {
+    let n = if name.starts_with("@") {
+        let rest: view str = name[1..]
+        rest.to_owned()
+    } else { name.clone() }
+    let raw = "SPDXRef-Package-${n.replace("/", ".")}-$version"
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(raw) {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8
+        out.push(if ok { b } else { 45u8 })
+    }
+    std.text.from_utf8_slice(out) ?? raw
+}
+
+priv fn spdx_ref(t: gush.inspect.Tree, i: u64) -> str {
+    let p = t.pkgs[i].clone()
+    spdx_id(if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }, p.version)
+}
+
+priv fn spdx_package(t: gush.inspect.Tree, i: u64) -> str {
+    let p = t.pkgs[i].clone()
+    let name = if p.pkg_name.is_empty() { p.name.clone() } else { p.pkg_name.clone() }
+    let f: Vec<str> = [
+        "\"name\":${q(name)}",
+        "\"SPDXID\":${q(spdx_ref(t, i))}",
+        "\"versionInfo\":${q(p.version)}",
+        "\"packageFileName\":${q(p.loc)}",
+    ]
+    if !p.description.is_empty() { f.push("\"description\":${q(p.description)}") }
+    if p.root { f.push("\"primaryPackagePurpose\":\"LIBRARY\"") }
+    let dl = if p.resolved.is_empty() || p.workspace || p.root { "NOASSERTION" } else { p.resolved.clone() }
+    f.push("\"downloadLocation\":${q(dl)}")
+    f.push("\"filesAnalyzed\":false")
+    f.push("\"homepage\":${q(if p.homepage.is_empty() { "NOASSERTION" } else { p.homepage.clone() })}")
+    f.push("\"licenseDeclared\":${q(if p.license.is_empty() { "NOASSERTION" } else { p.license.clone() })}")
+    f.push("\"externalRefs\":[{\"referenceCategory\":\"PACKAGE-MANAGER\",\"referenceType\":\"purl\",\"referenceLocator\":${q(purl(name, p.version))}}]")
+    let (alg, hex) = sri_hex(p.integrity)
+    if !hex.is_empty() {
+        let upper = if alg == "sha512" { "SHA512" } else if alg == "sha384" { "SHA384" } else if alg == "sha256" { "SHA256" } else { "SHA1" }
+        f.push("\"checksums\":[{\"algorithm\":${q(upper)},\"checksumValue\":${q(hex)}}]")
+    }
+    "{${std.text.join(f, ",")}}"
+}
+
+priv fn spdx(t: gush.inspect.Tree, nodes: [u64], included: Set<str>, stamp: str, uuid: str) -> str {
+    let root = t.pkgs[0].clone()
+    let pkgs: Vec<str> = [spdx_package(t, 0)]
+    for i in nodes { pkgs.push(spdx_package(t, i)) }
+    let rels: Vec<str> = ["{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relatedSpdxElement\":${q(spdx_ref(t, 0))},\"relationshipType\":\"DESCRIBES\"}"]
+    let all: Vec<u64> = [0]
+    for i in nodes { all.push(i) }
+    let seen: Set<str> = []
+    for i in all {
+        for d in t.pkgs[i].deps {
+            if d.to == std.u64.MAX || !included.contains(bom_ref(t, d.to)) { continue }
+            let kind = if d.kind == "peer" { "PREREQUISITE_FOR" } else if d.kind == "optional" { "OPTIONAL_DEPENDENCY_OF" } else if d.kind == "dev" { "DEV_DEPENDENCY_OF" } else { "DEPENDENCY_OF" }
+            let rel = "{\"spdxElementId\":${q(spdx_ref(t, d.to))},\"relatedSpdxElement\":${q(spdx_ref(t, i))},\"relationshipType\":${q(kind)}}"
+            if seen.insert(rel.clone()) { rels.push(rel) }
+        }
+    }
+    for i in nodes {
+        if t.pkgs[i].extraneous {
+            rels.push("{\"spdxElementId\":${q(spdx_ref(t, i))},\"relatedSpdxElement\":${q(spdx_ref(t, 0))},\"relationshipType\":\"OPTIONAL_DEPENDENCY_OF\"}")
+        }
+    }
+    let ns_name = root.name.replace("@", "").replace("/", "-")
+    let doc_ns = "http://spdx.org/spdxdocs/$ns_name-${root.version}-$uuid"
+    "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":${q("${root.name}@${root.version}")},\"documentNamespace\":${q(doc_ns)},\"creationInfo\":{\"created\":${q(stamp)},\"creators\":[${q("Tool: gush-${gush.VERSION}")}]},\"documentDescribes\":[${q(spdx_ref(t, 0))}],\"packages\":[${std.text.join(pkgs, ",")}],\"relationships\":[${std.text.join(rels, ",")}]}"
+}
+
+test "purls, ids and hashes" {
+    assert purl("@types/node", "22.0.0") == "pkg:npm/%40types/node@22.0.0"
+    assert purl("lodash", "4.17.21") == "pkg:npm/lodash@4.17.21"
+    assert spdx_id("@babel/core", "7.0.0") == "SPDXRef-Package-babel.core-7.0.0"
+    assert spdx_id("a_b", "1.0.0+build") == "SPDXRef-Package-a-b-1.0.0-build"
+    let (alg, hex) = sri_hex("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=")
+    assert alg == "sha1"
+    assert hex == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert uuid_from("x").len() == 36
+}

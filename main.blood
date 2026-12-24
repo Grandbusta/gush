@@ -32,6 +32,21 @@ const HELP: str = """
       gush deploy <ws> <dir>   Copy workspace <ws> (its packed files) to <dir> and install its
                                production dependencies there at the lockfile's versions, with
                                the workspace packages it uses copied in, like pnpm deploy
+      gush ls [<pkg>...]       Show the installed dependency tree, like npm ls (also: list;
+                               --depth=<n>, --all, --prod, --dev, --json). With package
+                               names, only the branches that lead to them
+      gush why <pkg>...        Show every chain of dependencies that installed a package,
+                               like npm explain (also: explain; --json)
+      gush outdated [<pkg>...] List direct dependencies (of the project and each workspace)
+                               with newer versions: current, wanted, latest (--json, --long)
+      gush audit               Check installed versions against the registry's security
+                               advisories (--json, --audit-level=<low|moderate|high|critical>,
+                               --omit=dev); exits 1 at or above the level
+      gush audit fix           Update vulnerable packages within their declared ranges
+                               (package-lock.json projects), then report what's left
+      gush licenses            Installed packages grouped by license (--json, --prod)
+      gush sbom                Software bill of materials of the installed tree
+                               (--format=cyclonedx|spdx, --omit=dev)
       gush store path          Print where the shared store lives
       gush store status        Show what the store holds: used by live projects, or unused
       gush store prune         Delete store entries no installed project uses (--dry-run to
@@ -76,6 +91,9 @@ const HELP: str = """
       Workspace flags may also follow the script name (`gush run build -r`); arguments
       after `--` go to the script.
 
+    ls, why, licenses and sbom read node_modules as installed, so they work for projects
+    installed from any lockfile (npm, pnpm, Yarn, Bun), workspaces included.
+
     Gush reads package-lock.json v2/v3, checks every download against its integrity hash,
     keeps one copy of each package in ~/.gush/store (or $$GUSH_HOME), and clones it into
     node_modules. A second install of the same lockfile only touches what changed.
@@ -100,6 +118,8 @@ pub struct Args {
     pub exact: bool = false
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
+    /// Options of the inspection commands (ls, why, outdated, audit, licenses, sbom).
+    pub flags: Vec<str> = []
     pub error: str = ""
     /// `-g`: the global project.
     pub global: bool = false
@@ -117,10 +137,15 @@ pub struct Args {
 
 /// Gush's own command names (anything else is taken as a script name).
 pub fn is_command(t: str) -> bool {
-    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "deploy", "help", "version", "rebuild", "link", "ln", "unlink", "bin", "ls", "list"] {
+    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "deploy", "help", "version", "rebuild", "link", "ln", "unlink", "bin", "ls", "list", "why", "explain", "outdated", "audit", "licenses", "sbom"] {
         if c == t { return true }
     }
     false
+}
+
+/// Commands that report on the installed tree.
+pub fn is_inspect(c: str) -> bool {
+    c == "ls" || c == "list" || c == "why" || c == "explain" || c == "outdated" || c == "audit" || c == "licenses" || c == "sbom"
 }
 
 /// Turns argv (without the program name) into [[Args]].
@@ -178,6 +203,10 @@ pub fn parse_args(argv: [str]) -> Args {
         if runner && t == "--" && a.target.is_empty() { continue }
         if runner && !t.starts_with("-") {
             a.target = t
+            continue
+        }
+        if is_inspect(a.command) && t.starts_with("-") && t != "-C" && t != "--dir" && t != "-h" && t != "--help" && t != "-g" && t != "--global" && t != "--location=global" {
+            a.flags.push(t)
             continue
         }
         if t == "--omit=dev" || t == "--production" || t == "--prod" {
@@ -253,6 +282,7 @@ pub fn parse_args(argv: [str]) -> Args {
     if a.command == "x" || a.command == "dlx" { a.command = "exec" }
     if a.command == "ln" { a.command = "link" }
     if a.command == "list" { a.command = "ls" }
+    if a.command == "explain" { a.command = "why" }
     if a.command == "exec" && a.target.is_empty() && a.error.is_empty() { a.error = "exec needs a command to run" }
     if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
     if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
@@ -350,6 +380,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if a.command == "run" || a.command == "run-script" { return run_command(a) }
     if a.command == "exec" && gush.monorepo.active(a.ws) { return run_command(a) }
+    if a.command == "ls" || a.command == "why" || a.command == "licenses" || a.command == "sbom" {
+        return gush.inspect.main(a.command, a.install.dir, a.packages, a.flags)
+    }
     // Network setup shared by everything that downloads: proxy, extra CA certificates.
     let net = net_setup(a.install.dir) catch {
         gush.proxy.ProxyError { message } => {
@@ -370,6 +403,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
                 std.sys.Stdio.eprintln("gush: $message")
                 code
             }
+        }
+        return code
+    }
+    if a.command == "outdated" || a.command == "audit" {
+        let hosts = std.sync.Shared.new_mutex(Vec.new<str>())
+        let hosts2 = hosts.share()
+        let code: u8 = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, gush.proxy.Lookup(move hosts, net.settings.clone()), gush.proxy.Net(move hosts2, net.https.clone(), net.http.clone()), gush.proxy.Roots(net.ca.clone()), http.Client.Reactor(client_config()), gush.store.Sys } {
+            gush.audit.main(a.command, a.install.dir, a.packages, a.flags)
         }
         return code
     }
@@ -799,6 +840,20 @@ test "reads workspace selections" {
     assert parse_args(["deploy", "--filter", "api", "out"]).error.is_empty()
     assert !parse_args(["run", "x", "-w"]).error.is_empty()
     assert parse_args(["ci", "-ws", "--parallel"]).ws.all
+}
+
+test "inspection commands keep their flags" {
+    let a = parse_args(["ls", "react", "--all", "--json", "-C", "app"])
+    assert a.command == "ls" && a.packages == ["react"]
+    assert a.flags == ["--all", "--json"]
+    assert a.install.dir == "app"
+    assert parse_args(["list"]).command == "ls"
+    assert parse_args(["explain", "ms"]).command == "why"
+    let b = parse_args(["audit", "fix", "--audit-level=high", "--omit=dev"])
+    assert b.command == "audit" && b.sub == "fix"
+    assert b.flags == ["--audit-level=high", "--omit=dev"]
+    assert !b.install.omit_dev
+    assert parse_args(["sbom", "--format=spdx"]).flags == ["--format=spdx"]
 }
 
 test "rejects unknown flags" {
