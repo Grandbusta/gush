@@ -2581,6 +2581,7 @@ priv fn walk_snapshots(m: gush.pnpmwrite.Model, idx: Map<str, u64>, start: Vec<s
 pub fn resolve(input: Input) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
     let ctx = setup(input)
     let states = resolve_importers(mut ctx)?
+    fill_libc(mut ctx)
     let pc = PCtx {}
     let directs: Vec<Vec<Addr>> = []
     for st in states { directs.push(direct_of(ctx, st)) }
@@ -2921,4 +2922,38 @@ priv fn hash_yaml(doc: yaml.Doc, id: yaml.NodeId) -> str {
     let v = yscalar(doc, id)
     if v == "true" || v == "false" { return "bool:$v" }
     "string:${v.len()}:$v"
+}
+
+/// pnpm records `libc` for Linux-only packages; abbreviated metadata leaves it out, so read
+/// it from the per-version documents (cached for good), in parallel.
+priv fn fill_libc(mut ctx: Ctx) needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let ids: Vec<str> = []
+    for id in ctx.pkg_order {
+        let .Some(p) = ctx.pkgs.get_view(id) else { continue }
+        if !p.man.libc.is_empty() || !p.man.os.contains("linux") || !p.dir.is_empty() { continue }
+        if lock_man(ctx, p.name, p.version).is_some() { continue }
+        ids.push(id.clone())
+    }
+    if ids.is_empty() { return }
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    for id in ids {
+        let p = ctx.pkgs.lookup(id) ?? make_pkg(ctx, Man { name: "", version: "" })
+        names.push(p.name.clone())
+        versions.push(p.version.clone())
+    }
+    let cache = gush.registry.cache_dir()
+    let regs = ctx.regs.clone()
+    let auth = ctx.auth.clone()
+    let found = std.tasks.for_n_bounded(ids.len(), 24) { k =>
+        gush.registry.version_libc(regs, auth, cache, names[k], versions[k])
+    }
+    for k in 0..ids.len() {
+        if found[k].is_empty() { continue }
+        if ctx.pkgs.lookup(ids[k]) is .Some(p0) {
+            let p = p0
+            p.man.libc = found[k].clone()
+            ctx.pkgs.insert(ids[k].clone(), p)
+        }
+    }
 }
