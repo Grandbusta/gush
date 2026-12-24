@@ -64,6 +64,8 @@ const HELP: str = """
       --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
+      --linker=<kind>          Bun projects: hoisted or isolated node_modules (default: as Bun
+                               picks, from bunfig.toml and bun.lock)
       --os=<os> --cpu=<cpu>    Install packages for another platform (e.g. --os=linux
       --libc=<glibc|musl>      --cpu=x64 for a Linux container); install scripts are then
                                skipped. Also read from supportedArchitectures (pnpm, Yarn)
@@ -244,6 +246,9 @@ pub fn parse_args(argv: [str]) -> Args {
             a.dry_run = true
         } else if t == "--quick" {
             a.quick = true
+        } else if t == "--linker=hoisted" || t == "--linker=isolated" {
+            let v: view str = t[9..]
+            a.install.linker = v.to_owned()
         } else if t == "-C" || t == "--dir" {
             if i >= argv.len() { a.error = "$t needs a folder"; return a }
             a.install.dir = argv[i].clone()
@@ -508,7 +513,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             for p in o.added { lines.push("+ $p\n") }
             for p in o.removed { lines.push("- $p\n") }
             if o.resolved {
-                let what = if o.lock_written { "updated package-lock.json" } else { "package-lock.json unchanged" }
+                let what = if o.lock_written { "updated ${o.lock_file}" } else { "${o.lock_file} unchanged" }
                 lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
             }
             if a.command == "rebuild" {

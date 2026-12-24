@@ -1,0 +1,1014 @@
+namespace gush.bunisolated
+
+// Bun's two layouts for a `bun.lock` project, as Bun (oven-sh/bun main, 1.3/1.4) picks and
+// builds them.
+//
+// Which one: bunfig `[install] linker` (or `--linker`) when set; otherwise the isolated
+// linker when bun.lock has `"configVersion": 1` and the project has workspaces, or when
+// `node_modules/.bun` already exists (an earlier isolated install); otherwise hoisted
+// (`resolve_node_linker` in src/install/lockfile.rs).
+//
+// The isolated layout (src/install/isolated_install.rs `build_store`): every package once in
+// `node_modules/.bun/<name>@<version>[+<peer hash>]/node_modules/<name>`, its dependencies as
+// symlinks beside it, the project's and each workspace's own dependencies symlinked into
+// their `node_modules`, and the first package to claim each name linked into
+// `node_modules/.bun/node_modules/<name>` so undeclared imports from inside the store resolve.
+
+/// Settings from bunfig.toml `[install]` that shape the install.
+pub struct Settings {
+    /// "hoisted", "isolated", or "" (Bun decides).
+    pub linker: str = ""
+    /// `hoist = false` drops the `node_modules/.bun/node_modules` fallback.
+    pub hoist: bool = true
+    /// `hoistPattern` (unset: every name) and `publicHoistPattern` (unset: none).
+    pub hoist_pattern: Vec<str> = []
+    pub has_hoist_pattern: bool = false
+    pub public_hoist_pattern: Vec<str> = []
+    /// `exact = true`: `bun add` saves exact versions.
+    pub exact: bool = false
+    pub frozen_lockfile: bool = false
+    /// `saveTextLockfile = false` asks for bun.lockb, which gush doesn't write.
+    pub save_text_lockfile: bool = true
+}
+
+/// Reads `[install]` from the global bunfig (`$XDG_CONFIG_HOME/.bunfig.toml` or
+/// `~/.bunfig.toml`) and then the project's `bunfig.toml`, which wins.
+pub fn read_settings(dir: str) -> Settings needs { std.sys.Fs, std.sys.Env } {
+    let s = Settings {}
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let global = if !xdg.is_empty() { std.path.join(xdg, ".bunfig.toml") } else if !home.is_empty() { std.path.join(home, ".bunfig.toml") } else { "" }
+    if !global.is_empty() { apply_bunfig(mut s, std.sys.Fs.read_text(global) ?? "") }
+    apply_bunfig(mut s, std.sys.Fs.read_text(std.path.join(dir, "bunfig.toml")) ?? "")
+    s
+}
+
+/// The few TOML shapes `[install]` layout keys use: `key = "text"`, `key = true`, and
+/// `key = ["a", "b"]` (possibly over several lines).
+pub fn apply_bunfig(mut s: Settings, text: str) {
+    let section = ""
+    let pending_key = ""
+    let pending = ""
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim()
+        if !pending_key.is_empty() {
+            pending.push(" ")
+            pending.push(line)
+            if line.contains("]") {
+                set_key(mut s, pending_key, pending)
+                pending_key = ""
+                pending = ""
+            }
+            continue
+        }
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            let inner: view str = line[1..line.len() - 1]
+            section = inner.to_owned().trim()
+            continue
+        }
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let line2 = line.clone()
+        let k_view: view str = line[..eq]
+        let v_view: view str = line2[eq + 1..]
+        let key = k_view.to_owned().trim()
+        let value = v_view.to_owned().trim()
+        // `install.linker = ...` at the top level means the same as under [install].
+        let full = if section.is_empty() { key.clone() } else { "$section.$key" }
+        if !full.starts_with("install.") { continue }
+        let short_view: view str = full[8..]
+        let short = short_view.to_owned()
+        if value.starts_with("[") && !value.contains("]") {
+            pending_key = short
+            pending = value
+            continue
+        }
+        set_key(mut s, short, value)
+    }
+}
+
+priv fn set_key(mut s: Settings, key: str, value: str) {
+    if key == "linker" {
+        let v = unquote(value)
+        if v == "hoisted" || v == "isolated" { s.linker = v }
+    } else if key == "hoist" {
+        s.hoist = value != "false"
+    } else if key == "hoistPattern" {
+        s.hoist_pattern = toml_strs(value)
+        s.has_hoist_pattern = true
+    } else if key == "publicHoistPattern" {
+        s.public_hoist_pattern = toml_strs(value)
+    } else if key == "exact" {
+        s.exact = value == "true"
+    } else if key == "frozenLockfile" {
+        s.frozen_lockfile = value == "true"
+    } else if key == "saveTextLockfile" {
+        s.save_text_lockfile = value != "false"
+    }
+}
+
+priv fn strip_comment(line: str) -> str {
+    let in_str = false
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(line) {
+        if c == 34u8 || c == 39u8 { in_str = !in_str }
+        if c == 35u8 && !in_str { break }
+        out.push(c)
+    }
+    std.text.from_utf8_slice(out) ?? line.clone()
+}
+
+priv fn unquote(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 && (t.starts_with("\"") || t.starts_with("'")) {
+        let inner: view str = t[1..t.len() - 1]
+        return inner.to_owned()
+    }
+    t
+}
+
+priv fn toml_strs(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = v.trim()
+    if !t.starts_with("[") {
+        out.push(unquote(t))
+        return out
+    }
+    let inner_view: view str = t[1..]
+    let inner = inner_view.to_owned()
+    let close = std.text.rfind(inner, "]") ?? inner.len()
+    let body_view: view str = inner[..close]
+    for part in body_view.to_owned().split(",") {
+        let p = unquote(part.trim())
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+/// Bun's `resolve_node_linker`: true for the isolated layout.
+pub fn use_isolated(dir: str, configured: str, s: Settings, b: gush.bunlock.BunLock) -> bool needs { std.sys.Fs } {
+    let chosen = if !configured.is_empty() { configured.clone() } else { s.linker.clone() }
+    if chosen == "isolated" { return true }
+    if chosen == "hoisted" { return false }
+    let has_workspaces = false
+    for w in b.workspaces { if !w.folder.is_empty() { has_workspaces = true } }
+    if b.config_version == 1 && has_workspaces { return true }
+    std.sys.Fs.exists(std.path.join(dir, "node_modules/.bun")) ?? false
+}
+
+/// Which packages may run install scripts, as Bun decides (`Lockfile.has_trusted_dependency`):
+/// with `trustedDependencies`, the names listed there (the package name for registry packages,
+/// the dependency name for others, which also must be declared by the project or a
+/// workspace); without it, only registry packages from the default registry that are on Bun's
+/// built-in list.
+pub fn apply_trust(mut b: gush.bunlock.BunLock) {
+    let defaults = gush.buntrust.default_trusted()
+    let declared: Set<str> = []
+    for w in b.workspaces { for d in w.deps { let _ = declared.insert(d.1.clone()) } }
+    for i in 0..b.lock.entries.len() {
+        let kind = b.kinds[i]
+        let e = b.lock.entries[i].clone()
+        let ok = if e.link || kind == gush.bunlock.KIND_WORKSPACE || kind == gush.bunlock.KIND_LINK {
+            false
+        } else if b.has_trusted {
+            let alias = gush.lock.name_from_path(e.path)
+            let name = if kind == gush.bunlock.KIND_NPM { e.name.clone() } else { alias.clone() }
+            b.trusted.contains(name) && (kind == gush.bunlock.KIND_NPM || declared.contains(alias))
+        } else {
+            kind == gush.bunlock.KIND_NPM && b.registries[i].is_empty() && defaults.contains(e.name)
+        }
+        b.lock.entries[i].has_install_script = ok
+    }
+}
+
+/// `link:<name>` targets: packages registered with `bun link`, in
+/// `$BUN_INSTALL/install/global/node_modules` (default `~/.bun`).
+pub fn resolve_global_links(mut b: gush.bunlock.BunLock) needs { std.sys.Env } {
+    let bun_home = std.sys.Env.var("BUN_INSTALL") ?? ""
+    if bun_home.is_empty() { bun_home = std.path.join(std.sys.Env.var("HOME") ?? ".", ".bun") }
+    let global = std.path.join(bun_home, "install/global/node_modules")
+    for e in mut b.lock.entries {
+        if e.resolved.starts_with("$${BUN_LINK}/") {
+            let rest: view str = e.resolved[12..]
+            e.resolved = std.path.join(global, rest.to_owned())
+        }
+    }
+}
+
+/// True for a `file:` folder (Bun copies it into node_modules like a downloaded package).
+pub fn is_local_folder(resolved: str) -> bool {
+    resolved.starts_with("file:") && !gush.sources.is_tarball_name(resolved)
+}
+
+/// The store key of a `file:` package that bun.lock gives no integrity hash: a hash of the
+/// tarball, or of every file of the folder (so an edited folder is copied again).
+pub fn local_key(dir: str, resolved: str) -> str needs { std.sys.Fs } {
+    let rel = gush.sources.strip_file(resolved)
+    let full = std.path.join(dir, rel)
+    if gush.sources.is_tarball_name(rel) {
+        let data = std.sys.Fs.read(full) ?? []
+        return "file-${std.enc.hex_str(std.crypto.sha256(data)[..])}"
+    }
+    let files = gush.sources.read_dir_files(full) ?? []
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let h: Vec<u8> = []
+    for f in files {
+        h.append_move(std.bytes.of_str(f.path))
+        h.push(if f.executable { 1u8 } else { 0u8 })
+        let d = std.crypto.sha256(f.data)
+        for x in d { h.push(x) }
+    }
+    "folder-${std.enc.hex_str(std.crypto.sha256(h)[..])}"
+}
+
+/// Copies a `file:` folder into the store under `key`.
+pub fn folder_to_store(dir: str, resolved: str, store: str, key: str, salt: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gush.store.has(store, key) { return }
+    let files = gush.sources.read_dir_files(std.path.join(dir, gush.sources.strip_file(resolved)))?
+    gush.store.put(store, key, files, salt)?
+}
+
+/// Where this machine is, to leave out other platforms' packages as Bun does.
+pub struct Machine {
+    pub os: str
+    pub cpu: str
+    pub libc: str
+}
+
+/// What the isolated layout leaves out.
+pub struct Filter {
+    pub omit_dev: bool = false
+    pub omit_optional: bool = false
+}
+
+const NONE: u64 = 18446744073709551615
+const ROOT_KIND: u64 = 99
+
+priv struct Dep {
+    pub name: str
+    pub spec: str = ""
+    pub prod: bool = false
+    pub dev: bool = false
+    pub optional: bool = false
+    pub peer: bool = false
+    /// The project's implicit dependency on each workspace.
+    pub ws_behavior: bool = false
+    /// A `workspace:` spec.
+    pub ws_spec: bool = false
+    pub target: u64 = 18446744073709551615
+}
+
+priv struct Pkg {
+    pub name: str
+    pub kind: u64
+    /// Workspace folder ("" for the project).
+    pub folder: str = ""
+    /// The hoisted entry it was read from (NONE for the project and workspaces).
+    pub entry: u64 = 18446744073709551615
+    /// How Bun prints the resolution in a peer hash (the version, for registry packages).
+    pub res: str = ""
+    /// `name@<resolution>` as a store folder name (without the peer hash).
+    pub store: str = ""
+    /// For tarballs with an integrity hash: its first 8 bytes, as hex (Bun's `pinned`).
+    pub pinned: str = ""
+    pub deps: Vec<Dep> = []
+    pub bins: Vec<(str, str)> = []
+    pub skipped: bool = false
+}
+
+priv struct Peer {
+    pub name: str
+    pub pkg: u64
+    pub auto: bool
+}
+
+priv struct Node {
+    pub pkg: u64
+    pub has_dep: bool = false
+    pub dep_name: str = ""
+    pub ws_behavior: bool = false
+    pub ws_spec: bool = false
+    pub parent: u64 = 18446744073709551615
+    /// The dependencies it links: (dependency name, package).
+    pub deps: Vec<(str, u64)> = []
+    pub peers: Vec<Peer> = []
+    pub nodes: Vec<u64> = []
+}
+
+priv struct Queued {
+    pub parent: u64
+    pub dep: Dep
+    pub pkg: u64
+}
+
+priv struct SEntry {
+    pub node: u64
+    pub peer_hash: str = ""
+    /// (dependency name, entry), one per name.
+    pub deps: Vec<(str, u64)> = []
+    pub hoisted: bool = false
+}
+
+priv struct DedupeInfo {
+    pub entry: u64
+    pub dep_name: str
+    pub ws_spec: bool
+    pub ws_behavior: bool
+    pub peers: Vec<Peer>
+}
+
+/// Builds Bun's isolated layout from a bun.lock read by `gush.bunlock.parse` (which lists the
+/// packages in Bun's hoisted tree; each dependency resolves as Node would resolve it there).
+pub fn build(b: gush.bunlock.BunLock, set: Settings, m: Machine, f: Filter) -> gush.lock.Lock {
+    let entries = b.lock.entries.clone()
+    let present: Map<str, str> = Map.new()
+    for i in 0..entries.len() { present.insert(entries[i].path.clone(), "$i") }
+
+    // 1. Packages: the project, the workspaces, and each distinct package of bun.lock.
+    let pkgs: Vec<Pkg> = []
+    pkgs.push(Pkg { name: b.lock.root_name.clone(), kind: ROOT_KIND, res: "root" })
+    let ws_pkg: Map<str, u64> = Map.new()
+    for w in b.workspaces {
+        if w.folder.is_empty() { continue }
+        ws_pkg.insert(w.folder.clone(), pkgs.len())
+        pkgs.push(Pkg { name: w.name.clone(), kind: gush.bunlock.KIND_WORKSPACE, folder: w.folder.clone(), res: w.folder.clone(), bins: w.bins.clone() })
+    }
+    let by_ident: Map<str, u64> = Map.new()
+    let pkg_of_path: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let kind = b.kinds[i]
+        if kind == gush.bunlock.KIND_WORKSPACE {
+            if ws_pkg.lookup(e.resolved) is .Some(p) { pkg_of_path.insert(e.path.clone(), p) }
+            continue
+        }
+        let ident = b.idents[i].clone()
+        if by_ident.lookup(ident) is .Some(p) {
+            pkg_of_path.insert(e.path.clone(), p)
+            continue
+        }
+        let p = Pkg { name: e.name.clone(), kind, entry: i, bins: e.bins.clone() }
+        p.skipped = !gush.install.allowed(e.os, m.os) || !gush.install.allowed(e.cpu, m.cpu) || (m.os == "linux" && !gush.install.allowed(e.libc, m.libc))
+        let (res, store_res) = resolution_text(kind, ident, b.tags[i], e)
+        p.res = res
+        p.store = "${store_component(e.name)}@${cut_resolution(store_res)}"
+        if kind == gush.bunlock.KIND_TARBALL && !e.integrity.is_empty() { p.pinned = integrity_head(e.integrity) }
+        by_ident.insert(ident, pkgs.len())
+        pkg_of_path.insert(e.path.clone(), pkgs.len())
+        pkgs.push(p)
+    }
+    // Dependencies, each resolved through the hoisted tree.
+    for w in b.workspaces {
+        let pi = if w.folder.is_empty() { 0 } else { ws_pkg.lookup(w.folder) ?? NONE }
+        if pi == NONE { continue }
+        let deps: Vec<Dep> = []
+        for d in w.deps {
+            let dep = Dep { name: d.1.clone(), spec: d.2.clone(), ws_spec: d.2.starts_with("workspace:") }
+            if d.0 == "dependencies" { dep.prod = true }
+            if d.0 == "devDependencies" { dep.dev = true }
+            if d.0 == "optionalDependencies" { dep.optional = true }
+            if d.0 == "peerDependencies" {
+                dep.peer = true
+                dep.optional = w.optional_peers.contains(d.1)
+            }
+            dep.target = target_of(w.folder, d.1, present, pkg_of_path)
+            deps.push(dep)
+        }
+        if pi == 0 {
+            // The project depends on every workspace (Bun's implicit workspace dependencies).
+            for v in b.workspaces {
+                if v.folder.is_empty() || v.name.is_empty() { continue }
+                deps.push(Dep { name: v.name.clone(), ws_behavior: true, ws_spec: true, target: ws_pkg.lookup(v.folder) ?? NONE })
+            }
+        }
+        pkgs[pi].deps = deps
+    }
+    for pi in 0..pkgs.len() {
+        let ei = pkgs[pi].entry
+        if ei == NONE || pkgs[pi].kind == gush.bunlock.KIND_LINK { continue }
+        let e = entries[ei].clone()
+        let deps: Vec<Dep> = []
+        for d in e.dependencies { deps.push(Dep { name: d.0.clone(), spec: d.1.clone(), prod: true, target: target_of(e.path, d.0, present, pkg_of_path) }) }
+        for d in e.optional_dependencies { deps.push(Dep { name: d.0.clone(), spec: d.1.clone(), optional: true, target: target_of(e.path, d.0, present, pkg_of_path) }) }
+        for d in e.peer_dependencies { deps.push(Dep { name: d.0.clone(), spec: d.1.clone(), peer: true, optional: e.peer_optional.contains(d.0), target: target_of(e.path, d.0, present, pkg_of_path) }) }
+        pkgs[pi].deps = deps
+    }
+    // Sorted as Bun sorts a package's dependencies: workspace links, dev, optional, regular,
+    // peer; then by name.
+    for p in mut pkgs { p.deps.sort_by { x, y => dep_order(x, y) } }
+
+    // Which names are peer dependencies somewhere, and per package the ones its subtree
+    // leaves to its ancestors (Bun's `leaking_peers`).
+    let peer_idx: Map<str, u64> = Map.new()
+    let peer_names: Vec<str> = []
+    for p in pkgs {
+        for d in p.deps {
+            if d.peer && !peer_idx.contains(d.name) {
+                peer_idx.insert(d.name.clone(), peer_names.len())
+                peer_names.push(d.name.clone())
+            }
+        }
+    }
+    let leaking = leaking_peers(pkgs, peer_idx, peer_names.len(), f)
+
+    // A workspace the project itself declares owns its dependencies; `workspace:` links from
+    // packages to it don't repeat them.
+    let root_declares: Set<u64> = []
+    for d in pkgs[0].deps { if d.ws_behavior && d.target != NONE { let _ = root_declares.insert(d.target) } }
+    // A workspace whose name a project dependency took in the hoisted root gets no link there.
+    let unlinked_ws: Set<str> = []
+    for w in b.workspaces {
+        if w.folder.is_empty() || w.name.is_empty() { continue }
+        let at = pkg_of_path.lookup("node_modules/${w.name}") ?? NONE
+        if at != (ws_pkg.lookup(w.folder) ?? NONE) { let _ = unlinked_ws.insert(w.name.clone()) }
+    }
+
+    // 2. The full tree with peers resolved (Bun's first pass, depth first).
+    let nodes: Vec<Node> = []
+    let early: Map<str, u64> = Map.new()
+    let stack: Vec<Queued> = []
+    let first = true
+    loop {
+        let has_edge = !first
+        if !first && stack.is_empty() { break }
+        let q = if first { Queued { parent: NONE, dep: Dep { name: "" }, pkg: 0 } } else { stack.pop() ?? Queued { parent: NONE, dep: Dep { name: "" }, pkg: 0 } }
+        first = false
+        let node_id = nodes.len()
+        let skip_deps = false
+        if has_edge {
+            // A cycle: link the ancestor instead of nesting again.
+            let cycle_to = NONE
+            for curr in ancestors(nodes, q.parent) {
+                if nodes[curr].pkg != q.pkg { continue }
+                if !nodes[curr].has_dep { break }
+                if nodes[curr].dep_name == q.dep.name && nodes[curr].ws_behavior == q.dep.ws_behavior {
+                    cycle_to = curr
+                    break
+                }
+            }
+            if cycle_to != NONE {
+                nodes[q.parent].nodes.push(cycle_to)
+                continue
+            }
+            skip_deps = q.pkg == 0 || (q.dep.ws_spec && !q.dep.ws_behavior && root_declares.contains(q.pkg))
+            // Same package, same view of its leaking peers: the same subtree.
+            let ctx = if q.dep.ws_spec || peer_names.is_empty() { "0" } else { peer_context(nodes, q.parent, leaking[q.pkg], peer_names) }
+            let key = "${q.pkg}|$ctx"
+            let dedupe_hit = NONE
+            if early.lookup(key) is .Some(existing) {
+                let en = nodes[existing].clone()
+                if en.has_dep && en.dep_name == q.dep.name && en.ws_spec == q.dep.ws_spec && (!en.ws_spec || en.ws_behavior == q.dep.ws_behavior) {
+                    dedupe_hit = existing
+                }
+            } else {
+                early.insert(key, node_id)
+            }
+            if dedupe_hit != NONE {
+                let carried = nodes[dedupe_hit].peers.clone()
+                for peer in carried {
+                    for curr in ancestors(nodes, q.parent) {
+                        if has_dep_named(nodes[curr].deps, peer.name) { break }
+                        if nodes[curr].pkg != peer.pkg { insert_peer(mut nodes[curr].peers, Peer { name: peer.name.clone(), pkg: peer.pkg, auto: peer.auto }, pkgs) }
+                    }
+                }
+                nodes[q.parent].nodes.push(dedupe_hit)
+                continue
+            }
+            nodes[q.parent].nodes.push(node_id)
+        }
+        nodes.push(Node { pkg: q.pkg, has_dep: has_edge, dep_name: q.dep.name.clone(), ws_behavior: q.dep.ws_behavior, ws_spec: q.dep.ws_spec, parent: q.parent })
+        if skip_deps { continue }
+        let mark = stack.len()
+        let importer = q.pkg == 0 || pkgs[q.pkg].kind == gush.bunlock.KIND_WORKSPACE
+        let peer_deps: Vec<Dep> = []
+        for d in pkgs[q.pkg].deps {
+            if filtered(d, importer, pkgs, f) { continue }
+            if !d.peer {
+                if d.target == NONE { continue }
+                let unlinked = d.ws_behavior && unlinked_ws.contains(d.name)
+                if !unlinked { nodes[node_id].deps.push((d.name.clone(), d.target)) }
+                stack.push(Queued { parent: node_id, dep: d.clone(), pkg: d.target })
+                continue
+            }
+            peer_deps.push(d.clone())
+        }
+        for d in peer_deps {
+            let best = d.target
+            let visited: Vec<u64> = []
+            let resolved = NONE
+            let auto = true
+            let found = false
+            for curr in ancestors(nodes, node_id) {
+                for x in nodes[curr].deps {
+                    if x.0 == d.name {
+                        resolved = x.1
+                        auto = false
+                        found = true
+                        break
+                    }
+                }
+                if found { break }
+                for tp in nodes[curr].peers {
+                    if tp.name != d.name { continue }
+                    if !tp.auto {
+                        resolved = tp.pkg
+                        auto = false
+                    } else if best == NONE {
+                        resolved = NONE
+                    } else if best == tp.pkg {
+                        resolved = tp.pkg
+                    } else {
+                        for a in ancestors(nodes, curr) { visited.push(a) }
+                        resolved = best
+                    }
+                    found = true
+                    break
+                }
+                if found { break }
+                visited.push(curr)
+            }
+            if !found { resolved = best }
+            if resolved == NONE { continue }
+            if pkgs[resolved].skipped { continue }
+            for v in visited {
+                if nodes[v].pkg == resolved { continue }
+                insert_peer(mut nodes[v].peers, Peer { name: d.name.clone(), pkg: resolved, auto }, pkgs)
+            }
+            if !visited.is_empty() {
+                nodes[node_id].deps.push((d.name.clone(), resolved))
+                stack.push(Queued { parent: node_id, dep: d.clone(), pkg: resolved })
+            }
+        }
+        // The stack pops the first dependency first.
+        reverse_from(mut stack, mark)
+    }
+
+    // 3. Entries: nodes with the same package and the same peers share one folder (Bun's
+    //    second pass, breadth first). Names claim `node_modules/.bun/node_modules` in order.
+    let sentries: Vec<SEntry> = []
+    let dedupe: Map<u64, Vec<DedupeInfo>> = Map.new()
+    let hidden: Set<str> = []
+    let hidden_links: Vec<(u64, str)> = []
+    let queue: Vec<(u64, u64)> = [(0, NONE)]
+    let at: u64 = 0
+    while at < queue.len() {
+        let (node_id, parent_entry) = queue[at]
+        at += 1
+        let n = nodes[node_id].clone()
+        let pkg = n.pkg
+        let matched = false
+        if n.has_dep && parent_entry != NONE {
+            if dedupe.lookup(pkg) is .Some(list) {
+                for info in list {
+                    if info.ws_spec && n.ws_spec && info.ws_behavior != n.ws_behavior { continue }
+                    if !same_peers(info.peers, n.peers) { continue }
+                    if can_install(pkgs[pkg].kind) && n.dep_name != info.dep_name && claim(set, mut hidden, n.dep_name) {
+                        hidden_links.push((info.entry, n.dep_name.clone()))
+                    }
+                    if !n.ws_behavior { add_dep(mut sentries[parent_entry].deps, n.dep_name, info.entry) }
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched { continue }
+        let peer_hash = if n.peers.is_empty() {
+            pkgs[pkg].pinned.clone()
+        } else {
+            let text: Vec<u8> = []
+            if !pkgs[pkg].pinned.is_empty() {
+                let e = entries[pkgs[pkg].entry].clone()
+                text.append_move(integrity_bytes(e.integrity))
+            }
+            for tp in n.peers {
+                text.append_move(std.bytes.of_str(pkgs[tp.pkg].name))
+                text.append_move(std.bytes.of_str(pkgs[tp.pkg].res))
+            }
+            hex16(gush.wyhash.wyhash11(0, text))
+        }
+        let unlinked = n.ws_behavior && unlinked_ws.contains(n.dep_name)
+        let hoisted = n.has_dep && !unlinked && claim(set, mut hidden, n.dep_name)
+        let entry_id = sentries.len()
+        sentries.push(SEntry { node: node_id, peer_hash, hoisted })
+        if n.has_dep && parent_entry != NONE && !n.ws_behavior {
+            add_dep(mut sentries[parent_entry].deps, n.dep_name, entry_id)
+        }
+        if n.has_dep {
+            let list = dedupe.lookup(pkg) ?? []
+            list.push(DedupeInfo { entry: entry_id, dep_name: n.dep_name.clone(), ws_spec: n.ws_spec, ws_behavior: n.ws_behavior, peers: n.peers.clone() })
+            dedupe.insert(pkg, list)
+        }
+        for c in n.nodes { queue.push((c, entry_id)) }
+    }
+    // Public hoisting (`publicHoistPattern`): names linked into the project's node_modules.
+    if !set.public_hoist_pattern.is_empty() {
+        let taken: Set<str> = []
+        for d in sentries[0].deps { let _ = taken.insert(d.0.clone()) }
+        let extra: Vec<(str, u64)> = []
+        for ei in 1..sentries.len() {
+            for d in sentries[ei].deps {
+                if gush.pnpmlock.matches(set.public_hoist_pattern, d.0) && taken.insert(d.0.clone()) { extra.push(d.clone()) }
+            }
+        }
+        for x in extra { add_dep(mut sentries[0].deps, x.0, x.1) }
+    }
+
+    // 4. As gush entries: each store folder's package, the symlinks of the project, the first
+    //    entry of each workspace and every store folder, and the hidden hoisted links.
+    let out = gush.lock.Lock { version: 3, root_name: b.lock.root_name.clone(), root_specs: b.lock.root_specs.clone() }
+    let seen_ws: Set<u64> = []
+    let store_paths: Vec<str> = []
+    let modules: Vec<str> = []
+    for se in sentries {
+        let p = pkgs[nodes[se.node].pkg].clone()
+        let (sp, nm) = if p.kind == ROOT_KIND {
+            (".", "node_modules")
+        } else if p.kind == gush.bunlock.KIND_WORKSPACE {
+            (p.folder.clone(), "${p.folder}/node_modules")
+        } else if p.kind == gush.bunlock.KIND_LINK {
+            (entries[p.entry].resolved.clone(), "")
+        } else {
+            let dir = if se.peer_hash.is_empty() { p.store.clone() } else { "${p.store}+${se.peer_hash}" }
+            ("node_modules/.bun/$dir/node_modules/${p.name}", "node_modules/.bun/$dir/node_modules")
+        }
+        store_paths.push(sp)
+        modules.push(nm)
+    }
+    for ei in 0..sentries.len() {
+        let se = sentries[ei].clone()
+        let pi = nodes[se.node].pkg
+        let p = pkgs[pi].clone()
+        let is_store = p.kind != ROOT_KIND && p.kind != gush.bunlock.KIND_WORKSPACE && p.kind != gush.bunlock.KIND_LINK
+        if is_store {
+            let e = entries[p.entry].clone()
+            // Its own commands go in its own node_modules/.bin, as Bun links them.
+            e.path = store_paths[ei].clone()
+            e.link = false
+            out.entries.push(move e)
+        }
+        // Only the first entry of a workspace writes its links.
+        if p.kind == gush.bunlock.KIND_WORKSPACE && !seen_ws.insert(pi) { continue }
+        if p.kind == gush.bunlock.KIND_LINK { continue }
+        let importer = p.kind == ROOT_KIND || p.kind == gush.bunlock.KIND_WORKSPACE
+        let ordered = se.deps.clone()
+        // Bun's bin link order: what the importer declares first, then local folders last,
+        // then by name; the first package to link a command keeps it.
+        ordered.sort_by { x, y => bin_order(x, y, importer, p, pkgs, nodes, sentries) }
+        for d in ordered {
+            let target_pkg = pkgs[nodes[sentries[d.1].node].pkg].clone()
+            let link_path = if is_store && d.0 == p.name { "${modules[ei]}/${d.0}/node_modules/${d.0}" } else { "${modules[ei]}/${d.0}" }
+            out.entries.push(gush.lock.Entry {
+                path: link_path,
+                name: d.0.clone(),
+                version: if target_pkg.entry == NONE { "" } else { entries[target_pkg.entry].version.clone() },
+                link: true,
+                resolved: store_paths[d.1].clone(),
+                bins: target_pkg.bins.clone(),
+                bin_dir: "${modules[ei]}/.bin",
+            })
+        }
+    }
+    let hidden_all: Vec<(u64, str)> = []
+    for ei in 0..sentries.len() {
+        if sentries[ei].hoisted { hidden_all.push((ei, nodes[sentries[ei].node].dep_name.clone())) }
+    }
+    for h in hidden_links { hidden_all.push(h.clone()) }
+    for h in hidden_all {
+        let p = pkgs[nodes[sentries[h.0].node].pkg].clone()
+        if !can_install(p.kind) { continue }
+        out.entries.push(gush.lock.Entry { path: "node_modules/.bun/node_modules/${h.1}", name: h.1.clone(), link: true, resolved: store_paths[h.0].clone() })
+    }
+    out
+}
+
+priv fn target_of(folder: str, name: str, present: Map<str, str>, pkg_of_path: Map<str, u64>) -> u64 {
+    let p = gush.install.resolve_path(folder, name, present)
+    if p.is_empty() { return NONE }
+    pkg_of_path.lookup(p) ?? NONE
+}
+
+/// Bun's `Behavior.cmp`, then the name.
+priv fn dep_order(x: Dep, y: Dep) -> std.Ordering {
+    let kx = dep_rank(x)
+    let ky = dep_rank(y)
+    if kx != ky { return kx.cmp(ky) }
+    x.name.cmp(y.name)
+}
+
+priv fn dep_rank(d: Dep) -> u64 {
+    let r: u64 = 0
+    if !d.ws_behavior { r += 16 }
+    if !d.dev { r += 8 }
+    if !d.optional { r += 4 }
+    if !d.prod { r += 2 }
+    if !d.peer { r += 1 }
+    r
+}
+
+/// Dependencies Bun doesn't link: unresolved ones (but an optional peer may still find a
+/// copy above it), other platforms' packages, and what the options leave out.
+priv fn filtered(d: Dep, importer: bool, pkgs: [Pkg], f: Filter) -> bool {
+    if d.target == NONE { return !(d.peer && d.optional) }
+    if pkgs[d.target].skipped { return true }
+    if d.dev && (!importer || f.omit_dev) { return true }
+    if d.optional && !d.peer && f.omit_optional { return true }
+    false
+}
+
+priv fn leaking_peers(pkgs: [Pkg], peer_idx: Map<str, u64>, count: u64, f: Filter) -> Vec<Vec<bool>> {
+    let empty: Vec<bool> = []
+    for _ in 0..count { empty.push(false) }
+    let leaking: Vec<Vec<bool>> = []
+    let own: Vec<Vec<bool>> = []
+    let provides: Vec<Vec<bool>> = []
+    for _ in 0..pkgs.len() {
+        leaking.push(empty.clone())
+        own.push(empty.clone())
+        provides.push(empty.clone())
+    }
+    if count == 0 { return leaking }
+    // Every package a dependency of each peer name resolves to.
+    let targets: Vec<Vec<u64>> = []
+    for _ in 0..count { targets.push([]) }
+    for pi in 0..pkgs.len() {
+        let importer = pi == 0 || pkgs[pi].kind == gush.bunlock.KIND_WORKSPACE
+        for d in pkgs[pi].deps {
+            let .Some(bit) = peer_idx.lookup(d.name) else { continue }
+            if d.target != NONE && !targets[bit].contains(d.target) { targets[bit].push(d.target) }
+            if d.peer {
+                own[pi][bit] = true
+            } else if !filtered(d, importer, pkgs, f) {
+                provides[pi][bit] = true
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for pi in 0..pkgs.len() {
+            let scratch = own[pi].clone()
+            for d in pkgs[pi].deps {
+                if d.peer {
+                    if peer_idx.lookup(d.name) is .Some(bit) {
+                        for t in targets[bit] { union_into(mut scratch, leaking[t]) }
+                    }
+                } else if d.target != NONE {
+                    union_into(mut scratch, leaking[d.target])
+                }
+            }
+            for k in 0..count { if provides[pi][k] { scratch[k] = false } }
+            if scratch != leaking[pi] {
+                leaking[pi] = scratch
+                changed = true
+            }
+        }
+    }
+    leaking
+}
+
+priv fn union_into(mut a: Vec<bool>, b: [bool]) {
+    for k in 0..a.len() { if b[k] { a[k] = true } }
+}
+
+/// What each of a package's leaking peers resolves to from the ancestors of a new node.
+priv fn peer_context(nodes: [Node], parent: u64, leaks: [bool], names: [str]) -> str {
+    let out = ""
+    for bit in 0..leaks.len() {
+        if !leaks[bit] { continue }
+        let name = names[bit].clone()
+        let resolved = NONE
+        for curr in ancestors(nodes, parent) {
+            for x in nodes[curr].deps {
+                if x.0 == name {
+                    resolved = x.1
+                    break
+                }
+            }
+            if resolved != NONE { break }
+            for tp in nodes[curr].peers {
+                if !tp.auto && tp.name == name {
+                    resolved = tp.pkg
+                    break
+                }
+            }
+            if resolved != NONE { break }
+        }
+        out.push("$bit=$resolved;")
+    }
+    if out.is_empty() { "0" } else { out }
+}
+
+/// The node `id` and the nodes above it, nearest first.
+priv fn ancestors(nodes: [Node], id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur = id
+    while cur != NONE {
+        out.push(cur)
+        cur = nodes[cur].parent
+    }
+    out
+}
+
+priv fn has_dep_named(deps: [(str, u64)], name: str) -> bool {
+    for d in deps { if d.0 == name { return true } }
+    false
+}
+
+/// Bun's ordered peer set: one per package, ordered by package name.
+priv fn insert_peer(mut peers: Vec<Peer>, move p: Peer, pkgs: [Pkg]) {
+    for x in peers { if x.pkg == p.pkg { return } }
+    let at = peers.len()
+    for i in 0..peers.len() {
+        if pkgs[peers[i].pkg].name > pkgs[p.pkg].name {
+            at = i
+            break
+        }
+    }
+    let _ = try peers.insert(at, p)
+}
+
+priv fn same_peers(a: [Peer], b: [Peer]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].pkg != b[i].pkg { return false } }
+    true
+}
+
+priv fn reverse_from(mut v: Vec<Queued>, mark: u64) {
+    let i = mark
+    let j = v.len()
+    while i + 1 < j {
+        v.swap(i, j - 1)
+        i += 1
+        j -= 1
+    }
+}
+
+priv fn add_dep(mut deps: Vec<(str, u64)>, name: str, entry: u64) {
+    for d in deps { if d.0 == name { return } }
+    deps.push((name.clone(), entry))
+}
+
+/// Grants `node_modules/.bun/node_modules/<name>` to the first dependency that asks for it.
+priv fn claim(set: Settings, mut hidden: Set<str>, name: str) -> bool {
+    if !set.hoist { return false }
+    if set.has_hoist_pattern && !gush.pnpmlock.matches(set.hoist_pattern, name) { return false }
+    hidden.insert(name.clone())
+}
+
+/// Registry, tarball and git packages (Bun's `can_enqueue_install_task`).
+priv fn can_install(kind: u64) -> bool {
+    kind == gush.bunlock.KIND_NPM || kind == gush.bunlock.KIND_TARBALL || kind == gush.bunlock.KIND_GIT
+}
+
+priv fn bin_order(x: (str, u64), y: (str, u64), importer: bool, owner: Pkg, pkgs: [Pkg], nodes: [Node], sentries: [SEntry]) -> std.Ordering {
+    let tx = !(importer && declares(owner, x.0))
+    let ty = !(importer && declares(owner, y.0))
+    if tx != ty { return if tx { std.Ordering.Greater } else { std.Ordering.Less } }
+    let lx = local_kind(pkgs[nodes[sentries[x.1].node].pkg].kind)
+    let ly = local_kind(pkgs[nodes[sentries[y.1].node].pkg].kind)
+    if lx != ly { return if lx { std.Ordering.Greater } else { std.Ordering.Less } }
+    x.0.cmp(y.0)
+}
+
+priv fn declares(owner: Pkg, name: str) -> bool {
+    for d in owner.deps { if d.name == name && (d.prod || d.dev || d.optional || d.ws_behavior) && !d.peer { return true } }
+    false
+}
+
+priv fn local_kind(kind: u64) -> bool {
+    kind == ROOT_KIND || kind == gush.bunlock.KIND_WORKSPACE || kind == gush.bunlock.KIND_FOLDER || kind == gush.bunlock.KIND_LINK
+}
+
+/// Bun's resolution text for a peer hash, and for the store folder name.
+priv fn resolution_text(kind: u64, ident: str, tag: str, e: gush.lock.Entry) -> (str, str) {
+    let at = std.text.rfind(ident, "@") ?? 0
+    let rest_view: view str = ident[at + 1..]
+    let rest = rest_view.to_owned()
+    if kind == gush.bunlock.KIND_NPM { return (e.version.clone(), e.version.clone()) }
+    if kind == gush.bunlock.KIND_FOLDER {
+        let folder = gush.sources.strip_file(e.resolved)
+        return (folder.clone(), "file+${store_component(folder)}")
+    }
+    if kind == gush.bunlock.KIND_TARBALL {
+        if e.resolved.starts_with("file:") {
+            // As package.json spells it (bun.lock keeps that spelling).
+            return (rest.clone(), store_component(rest))
+        }
+        return (rest.clone(), store_url(rest))
+    }
+    if kind == gush.bunlock.KIND_GIT {
+        let commit = if tag.is_empty() { "" } else { let dash = std.text.rfind(tag, "-") ?? std.u64.MAX
+            if dash == std.u64.MAX { tag.clone() } else { let c: view str = tag[dash + 1..]
+                c.to_owned() } }
+        if rest.starts_with("github:") {
+            let body_view: view str = rest[7..]
+            let body = body_view.to_owned()
+            let hash = body.find("#") ?? body.len()
+            let repo_view: view str = body[..hash]
+            let repo = repo_view.to_owned()
+            let slash = repo.find("/") ?? std.u64.MAX
+            let owner = if slash == std.u64.MAX { "" } else { let o: view str = repo[..slash]
+                o.to_owned() }
+            let name = if slash == std.u64.MAX { repo.clone() } else { let r: view str = repo[slash + 1..]
+                r.to_owned() }
+            let out = "github+"
+            if !owner.is_empty() { out.push("${store_component(owner)}+") }
+            out.push(store_url(name))
+            if !commit.is_empty() { out.push("+${store_component(commit)}") }
+            return (rest.clone(), out)
+        }
+        let url_full = if rest.starts_with("git+") { let u: view str = rest[4..]
+            u.to_owned() } else { rest.clone() }
+        let hash = std.text.rfind(url_full, "#") ?? url_full.len()
+        let url_view: view str = url_full[..hash]
+        let out = "git+${store_url(url_view.to_owned())}"
+        if !tag.is_empty() { out.push("+${store_component(tag)}") }
+        return (rest.clone(), out)
+    }
+    (rest.clone(), store_component(rest))
+}
+
+/// Bun's `fmt_store_path`: one path component, with `/ \ : # ?` as `+`.
+pub fn store_component(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        // / \ : # ?
+        if c == 47u8 || c == 92u8 || c == 58u8 || c == 35u8 || c == 63u8 { out.push(43u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_slice(out) ?? s.clone()
+}
+
+/// Bun's `fmt_store_url`: the URL without credentials or query string as a path component
+/// (Bun then appends a hash of the whole URL, which gush leaves out).
+priv fn store_url(url: str) -> str {
+    let sep = url.find("://") ?? std.u64.MAX
+    if sep == std.u64.MAX { return store_component(url) }
+    let scheme_view: view str = url[..sep + 3]
+    let rest_view: view str = url[sep + 3..]
+    let rest = rest_view.to_owned()
+    let end = rest.len()
+    for k in ["/", "?", "#"] {
+        let i = rest.find(k) ?? std.u64.MAX
+        if i < end { end = i }
+    }
+    let auth_view: view str = rest[..end]
+    let host_start = std.text.rfind(auth_view.to_owned(), "@") ?? std.u64.MAX
+    let from = if host_start == std.u64.MAX { 0 } else { host_start + 1 }
+    let q = rest.find("?") ?? rest.len()
+    let body_view: view str = rest[from..std.num.max(q, from)]
+    "${store_component(scheme_view.to_owned())}${store_component(body_view.to_owned())}"
+}
+
+/// Long resolutions keep their first 63 bytes and a hash (Bun's MAX_RESOLUTION_LEN of 80).
+priv fn cut_resolution(r: str) -> str {
+    if r.len() <= 80 { return r.clone() }
+    let head: view str = r[..63]
+    "${head.to_owned()}+${hex16(gush.wyhash.wyhash_final(0, std.bytes.of_str(r)))}"
+}
+
+priv fn hex16(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let d = ((v >> shift.to_u32()) & 15u64)
+        let c: view str = digits[d..d + 1]
+        out.push(c.to_owned())
+    }
+    out
+}
+
+/// The raw digest of an SRI string (`sha512-<base64>`).
+priv fn integrity_bytes(sri: str) -> Vec<u8> {
+    let dash = sri.find("-") ?? std.u64.MAX
+    if dash == std.u64.MAX { return [] }
+    let b64: view str = sri[dash + 1..]
+    std.enc.base64_decode_vec(std.bytes.of_str(b64.to_owned()), std.enc.Base64.Standard) ?? []
+}
+
+/// The first 8 digest bytes as a big-endian number in hex (Bun's tarball `pinned` suffix).
+priv fn integrity_head(sri: str) -> str {
+    let d = integrity_bytes(sri)
+    if d.len() < 8 { return "" }
+    let v: u64 = 0
+    for i in 0..8 { v = (v << 8u32) | d[i].to_u64() }
+    if v == 0 { "" } else { hex16(v) }
+}
+
+test "reads bunfig install settings" {
+    let s = Settings {}
+    apply_bunfig(mut s, "[install]\nlinker = \"hoisted\" # comment\nhoistPattern = [\n  \"*types*\",\n  \"!@types/react\",\n]\n[run]\nlinker = \"isolated\"\n")
+    assert s.linker == "hoisted"
+    assert s.has_hoist_pattern && s.hoist_pattern.len() == 2 && s.hoist_pattern[1] == "!@types/react"
+    let t = Settings {}
+    apply_bunfig(mut t, "install.linker = 'isolated'\n")
+    assert t.linker == "isolated"
+}
+
+test "names store folders like Bun" {
+    assert store_component("@types/react") == "@types+react"
+    assert store_component("./tarpkg.tgz") == ".+tarpkg.tgz"
+    assert store_url("https://user:pw@example.com/a/b.tgz?x=1") == "https+++example.com+a+b.tgz"
+    assert hex16(0x5e44392892a7cd3eu64) == "5e44392892a7cd3e"
+}

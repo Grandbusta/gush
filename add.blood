@@ -29,6 +29,8 @@ pub struct Outcome {
     pub resolved_count: u64 = 0
     pub metadata_requests: u64 = 0
     pub lock_written: bool = false
+    /// The lockfile resolved and written.
+    pub lock_file: str = "package-lock.json"
     /// `name@version` of each package added to package.json.
     pub added: Vec<str> = []
     pub removed: Vec<str> = []
@@ -43,7 +45,15 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     // Changing it stays Bun's job.
     let has_npm_lock = std.sys.Fs.exists(std.path.join(dir, "package-lock.json"))?
     let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else if std.sys.Fs.exists(std.path.join(dir, "yarn.lock"))? { "yarn" } else { "" }
-    if !has_npm_lock && !other.is_empty() {
+    // A project without a lockfile whose package.json names Bun as its package manager gets a
+    // bun.lock too.
+    if !has_npm_lock && other.is_empty() {
+        let pm_text = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+        let pm: Option<str> = try std.json.Cursor.new(pm_text).str_or("packageManager", "")
+        if (pm ?? "").starts_with("bun@") { other = "bun" }
+    }
+    let bun_project = !has_npm_lock && other == "bun"
+    if !has_npm_lock && !other.is_empty() && !bun_project {
         if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
             let file = if other == "bun" { "bun.lock" } else if other == "yarn" { "yarn.lock" } else { "pnpm-lock.yaml" }
             fail err("this project is locked with $file, which gush installs from but doesn't change yet. Use `$other add` / `$other remove` / `$other update`, then `gush install`.")
@@ -110,7 +120,9 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             let want = if reg_ranges[i].is_empty() { "latest" } else { reg_ranges[i].clone() }
             let version = p.pick(want)
             if version.is_empty() { fail err("no version of ${reg_real[i]} matches \"$want\"") }
-            let saved = gush.config.with_save_prefix(save_spec(reg_specs[i], reg_ranges[i], version, req.exact), reg_ranges[i], version, req.save_prefix)
+            // `bun add pkg@1.2.3` keeps the range as typed; bunfig `exact = true` saves exact.
+            let bun_exact = bun_project && gush.bunisolated.read_settings(dir).exact
+            let saved = if bun_project && !reg_ranges[i].is_empty() && gush.semver.is_range(reg_ranges[i]) { reg_specs[i].clone() } else { gush.config.with_save_prefix(save_spec(reg_specs[i], reg_ranges[i], version, req.exact || bun_exact), reg_ranges[i], version, req.save_prefix) }
             changes.push(gush.project.Change { group: req.group.clone(), name: reg_names[i].clone(), spec: saved })
             out.added.push("${reg_names[i]}@$version")
         }
@@ -128,6 +140,27 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
         std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))?
         text = edited
+    }
+
+    // A Bun project: bun.lock is re-resolved and written the way Bun does it.
+    if bun_project {
+        if req.opts.progress { show("Resolving dependencies…") }
+        let r = gush.bunwrite.relock(dir, req.update && req.targets.is_empty(), req.targets) catch {
+            gush.bunwrite.WriteError { message } => fail err(message)
+        }
+        if req.opts.progress { show("") }
+        out.resolved = r.resolved
+        out.lock_written = r.written
+        out.lock_file = "bun.lock"
+        out.resolved_count = r.packages
+        out.metadata_requests = r.fetched
+        out.summary.warnings.append_move(r.warnings)
+        if req.opts.lockfile_only { return out }
+        let s = gush.install.run(req.opts)?
+        let warnings = std.mem.replace(mut out.summary.warnings, [])
+        out.summary = s
+        out.summary.warnings.append_move(warnings)
+        return out
     }
 
     // 2. Is the lockfile still good?

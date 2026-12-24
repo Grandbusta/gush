@@ -151,11 +151,23 @@ lockfile keeps each package's declared ranges while the tree uses the overridden
 
 ## Bun projects
 
-In a project with `bun.lock` and no `package-lock.json`, `gush install` and `gush ci` install
-exactly what `bun.lock` pins, in the same layout Bun uses, and never change it (use `bun add` /
-`bun remove` to change dependencies). `catalog:` and `workspace:` versions, `patchedDependencies`
-and `trustedDependencies` (only those packages run install scripts) work as in Bun. On OpenCode,
-Gush installs the same 1,700+ packages as Bun with identical file contents, patches included.
+In a project with `bun.lock` and no `package-lock.json` (or with `"packageManager": "bun@…"` and
+no lockfile yet), Gush works like Bun:
+
+- `gush ci` installs exactly what `bun.lock` pins and never changes it.
+- `gush install`, `gush add`, `gush remove` and `gush update` re-resolve when package.json no
+  longer matches `bun.lock`, keep everything `bun.lock` already pins, and write `bun.lock` the
+  way Bun's text lockfile writer does (Bun's hoisted tree, field order and formatting).
+- The layout is Bun's choice: the isolated linker (`node_modules/.bun/<name>@<version>`, with
+  symlinks) for workspace projects whose `bun.lock` has `"configVersion": 1` or that were
+  installed isolated before, the hoisted one otherwise. bunfig.toml `[install] linker` or
+  `--linker=hoisted|isolated` decides instead.
+- `catalog:` and `workspace:` versions, overrides, `patchedDependencies`, `file:` folders and
+  tarballs, `link:`, and git dependencies work as in Bun. Install scripts run only for
+  `trustedDependencies`, or without that list for the packages on Bun's built-in list.
+
+On OpenCode, Gush installs the same 1,700+ packages as Bun with identical file contents, patches
+included.
 
 ## pnpm projects
 

@@ -1,0 +1,1484 @@
+namespace gush.bunwrite
+
+// Resolving a Bun project the way `bun install` does, and writing `bun.lock` the way Bun's
+// text lockfile writer does (src/install/lockfile/bun.lock.rs `Stringifier::save_from_binary`,
+// oven-sh/bun main).
+//
+// Resolution: a registry dependency gets the version Bun's `find_best_version` picks (the
+// `latest` tag when it fits, else the highest match, avoiding deprecated versions) with no
+// deduplication against other versions already in the tree; a package already in bun.lock
+// keeps its locked dependencies, and the project's and workspaces' dependencies keep theirs
+// while package.json still asks for the same thing. Peers are resolved last: an installed
+// version in range wins, else the registry's best (optional peers are left alone).
+// `overrides` / `resolutions` (by name), catalogs, `workspace:` links and `npm:` aliases apply.
+//
+// The tree in `packages` is Bun's hoisted tree (src/install/lockfile/Tree.rs `hoist_dependency`):
+// each folder's dependencies in Bun's order (workspace links, dev, optional, regular, peer;
+// then by name), a package goes to the highest folder unless a different version already has
+// its name on the way up, in which case it stays in its dependent's folder.
+
+const NONE: u64 = 18446744073709551615
+const ROOT_KIND: u64 = 99
+
+/// A dependency of a package or project, as its manifest writes it.
+pub struct WDep {
+    /// "dependencies", "devDependencies", "optionalDependencies" or "peerDependencies".
+    pub group: str
+    pub name: str
+    pub spec: str
+    pub optional_peer: bool = false
+    /// The project's implicit dependency on a workspace.
+    pub ws_behavior: bool = false
+    /// Shipped inside its dependent's tarball (`"bundled": true` on its row).
+    pub bundled: bool = false
+    pub target: u64 = 18446744073709551615
+}
+
+/// One package of the lockfile.
+pub struct WPkg {
+    pub name: str
+    pub kind: u64
+    /// What follows `name@` in the first tuple element.
+    pub res: str = ""
+    /// Registry packages: the tarball URL.
+    pub url: str = ""
+    pub integrity: str = ""
+    /// Git packages: Bun's `.bun-tag`.
+    pub tag: str = ""
+    /// Workspaces (and the project, ""): the folder.
+    pub folder: str = ""
+    pub version: str = ""
+    pub deps: Vec<WDep> = []
+    /// One-line JSON for "bin" ("" when none); `bin_dir` makes it "binDir".
+    pub bin: str = ""
+    pub bin_dir: bool = false
+    /// Multi-line form for the workspaces section.
+    pub bin_pairs: Vec<(str, str)> = []
+    pub bin_is_file: bool = false
+    pub os: Vec<str> = []
+    pub cpu: Vec<str> = []
+    pub libc: Vec<str> = []
+    pub has_install_script: bool = false
+    pub resolved_deps: bool = false
+    /// Where bun.lock had it (for bundled copies, whose dependencies resolve from there).
+    pub old_path: str = ""
+}
+
+/// What the project's package.json files say.
+pub struct Project {
+    pub dir: str
+    pub root_name: str = ""
+    /// (folder, package.json text) for the project ("") and each workspace.
+    pub manifests: Vec<(str, Vec<u8>)> = []
+    pub catalogs: gush.project.Catalogs = gush.project.Catalogs {}
+    /// `overrides` / `resolutions`: name -> spec as written.
+    pub overrides: Vec<(str, str)> = []
+    pub trusted: Vec<str> = []
+    pub has_trusted: bool = false
+    /// `patchedDependencies`: "name@version" -> patch file.
+    pub patched: Vec<(str, str)> = []
+}
+
+@derive(Show)
+pub struct WriteError {
+    pub message: str
+}
+
+/// Reads the project and its workspaces.
+pub fn read_project(dir: str) -> Project needs { std.sys.Fs } fails { WriteError } {
+    let text = std.sys.Fs.read(std.path.join(dir, "package.json")) catch {
+        std.sys.IoError { .. } => fail WriteError { message: "no package.json in $dir" }
+    }
+    let p = Project { dir: dir.clone() }
+    p.catalogs = gush.project.catalogs(text)
+    let ok: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        p.root_name = c.str_or("name", "")?
+        for key in ["resolutions", "overrides"] {
+            if c.opt_field(key)? is .Some(o) {
+                if o.kind()? == std.json.Kind.Object {
+                    let it = o
+                    while it.next_field()? is .Some(f) {
+                        if f.value.kind()? != std.json.Kind.Str { continue }
+                        let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+                        // `resolutions` keys may be paths (`a/**/b`); Bun uses the last name.
+                        let short = last_name(name)
+                        p.overrides.retain { x => x.0 != short }
+                        p.overrides.push((short, f.value.as_str()?))
+                    }
+                }
+            }
+        }
+        if c.opt_field("trustedDependencies")? is .Some(t) {
+            p.has_trusted = true
+            gush.lock.read_strs(t, mut p.trusted)?
+        }
+        if c.opt_field("patchedDependencies")? is .Some(pd) {
+            if pd.kind()? == std.json.Kind.Object {
+                let it = pd
+                while it.next_field()? is .Some(f) {
+                    if f.value.kind()? == std.json.Kind.Str { p.patched.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?)) }
+                }
+            }
+        }
+    }
+    if ok is .None { fail WriteError { message: "package.json is not valid JSON" } }
+    p.manifests.push(("", text.clone()))
+    let globs = gush.project.workspace_globs(text)
+    for ws in gush.project.expand_workspaces(dir, globs) {
+        let wt = std.sys.Fs.read(std.path.join(std.path.join(dir, ws), "package.json")) ?? []
+        p.manifests.push((ws.clone(), wt))
+    }
+    p
+}
+
+priv fn last_name(key: str) -> str {
+    let parts: Vec<str> = []
+    for x in key.split("/") { parts.push(x.clone()) }
+    if parts.len() >= 2 && parts[parts.len() - 2].starts_with("@") { return "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}" }
+    parts[parts.len() - 1].clone()
+}
+
+/// An importer's (project's or workspace's) package: name, version, bin and dependencies as
+/// package.json writes them.
+priv fn importer_pkg(folder: str, text: [u8]) -> WPkg {
+    let p = WPkg { name: "", kind: if folder.is_empty() { ROOT_KIND } else { gush.bunlock.KIND_WORKSPACE }, folder: folder.clone(), res: if folder.is_empty() { "root:" } else { "workspace:$folder" } }
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        p.name = c.str_or("name", "")?
+        p.version = c.str_or("version", "")?
+        read_bin(c, p.name, mut p)?
+        let optional: Vec<str> = []
+        if c.opt_field("peerDependenciesMeta")? is .Some(meta) {
+            if meta.kind()? == std.json.Kind.Object {
+                let it = meta
+                while it.next_field()? is .Some(f) {
+                    if f.value.kind()? == std.json.Kind.Object && f.value.bool_or("optional", false)? { optional.push(std.text.from_utf8_slice(f.key_raw) ?? "") }
+                }
+            }
+        }
+        for g in gush.lock.SPEC_GROUPS {
+            let pairs: Vec<(str, str)> = []
+            gush.lock.read_spec_pairs(c, g, mut pairs)?
+            for x in pairs { p.deps.push(WDep { group: "$g", name: x.0.clone(), spec: x.1.clone(), optional_peer: g == "peerDependencies" && optional.contains(x.0) }) }
+        }
+    }
+    if folder.is_empty() == false && p.name.is_empty() { p.name = std.path.file_name(folder) ?? folder.clone() }
+    p
+}
+
+/// `bin` (or `directories.bin`) of a manifest, kept in Bun's shapes.
+priv fn read_bin(c: std.json.Cursor, name: str, mut p: WPkg) fails { std.json.Bad } {
+    if c.opt_field("bin")? is .Some(b) {
+        if b.kind()? == std.json.Kind.Str {
+            let s = b.as_str()?
+            if !s.is_empty() {
+                p.bin = json_str(s)
+                p.bin_is_file = true
+                p.bin_pairs = [(gush.lock.bare_name(name), s)]
+                return
+            }
+        } else if b.kind()? == std.json.Kind.Object {
+            let it = b
+            while it.next_field()? is .Some(f) {
+                if f.value.kind()? == std.json.Kind.Str { p.bin_pairs.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?)) }
+            }
+            if !p.bin_pairs.is_empty() {
+                let parts: Vec<str> = []
+                for x in p.bin_pairs { parts.push(" ${json_str(x.0)}: ${json_str(x.1)}") }
+                p.bin = "{${std.text.join(parts, ",")} }"
+                return
+            }
+        }
+    }
+    if c.opt_field("directories")? is .Some(d) {
+        if d.kind()? == std.json.Kind.Object {
+            let s = d.str_or("bin", "")?
+            if !s.is_empty() {
+                p.bin = json_str(s)
+                p.bin_dir = true
+            }
+        }
+    }
+}
+
+/// The inputs of one resolution.
+pub struct Input {
+    pub project: Project
+    /// The current bun.lock, if any.
+    pub old: Option<gush.bunlock.BunLock> = .None
+    /// Names to re-resolve from the registry (`gush update`); empty with `update_all` = all.
+    pub update: Vec<str> = []
+    pub update_all: bool = false
+    pub regs: gush.registry.Registries = gush.registry.Registries {}
+    pub auth: gush.npmrc.Auth = gush.npmrc.Auth {}
+}
+
+/// What a resolution found.
+pub struct Graph {
+    pub pkgs: Vec<WPkg> = []
+    pub fetched: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// Resolves the project like Bun.
+pub fn resolve(input: Input) -> Graph needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { WriteError } {
+    let proj = input.project
+    let g = Graph {}
+    let by_ident: Map<str, u64> = Map.new()
+    let ws_by_name: Map<str, u64> = Map.new()
+    for m in proj.manifests {
+        let p = importer_pkg(m.0, m.1)
+        if m.0.is_empty() {
+            g.pkgs.insert(0, p) ?? ()
+        } else {
+            if !p.name.is_empty() { ws_by_name.insert(p.name.clone(), g.pkgs.len()) }
+            g.pkgs.push(p)
+        }
+    }
+    // The project depends on every workspace.
+    let implicit: Vec<WDep> = []
+    for i in 1..g.pkgs.len() {
+        if g.pkgs[i].name.is_empty() { continue }
+        implicit.push(WDep { group: "workspace", name: g.pkgs[i].name.clone(), spec: "workspace:${g.pkgs[i].folder}", ws_behavior: true, target: i })
+    }
+    for d in move implicit { g.pkgs[0].deps.push(d) }
+
+    // The old lockfile: each package by ident, and what its dependencies resolved to there.
+    let old_entries: Vec<gush.lock.Entry> = []
+    let old_present: Map<str, str> = Map.new()
+    let old_ident_at: Map<str, str> = Map.new()
+    let old_first: Map<str, u64> = Map.new()
+    let old_ws_specs: Map<str, Map<str, str>> = Map.new()
+    let old_bins: Vec<str> = []
+    let ob_kinds: Vec<u64> = []
+    let ob_tags: Vec<str> = []
+    let ob_regs: Vec<str> = []
+    let ob_idents: Vec<str> = []
+    if input.old is .Some(ob) {
+        old_entries = ob.lock.entries.clone()
+        ob_kinds = ob.kinds.clone()
+        ob_tags = ob.tags.clone()
+        ob_regs = ob.registries.clone()
+        ob_idents = ob.idents.clone()
+        old_bins = ob.bins_json.clone()
+        for i in 0..old_entries.len() {
+            old_present.insert(old_entries[i].path.clone(), "$i")
+            old_ident_at.insert(old_entries[i].path.clone(), ob.idents[i].clone())
+            if !old_first.contains(ob.idents[i]) { old_first.insert(ob.idents[i].clone(), i) }
+        }
+        for w in ob.workspaces {
+            let specs: Map<str, str> = Map.new()
+            for d in w.deps { specs.insert("${d.0} ${d.1}", d.2.clone()) }
+            old_ws_specs.insert(w.folder.clone(), specs)
+        }
+    }
+    let cache = gush.registry.cache_dir()
+    let now = std.sys.Clock.wall().ns
+    let packs: Map<str, gush.registry.Packument> = Map.new()
+    let failed: Map<str, str> = Map.new()
+
+    // Breadth first: resolve every regular dependency of the frontier, then peers once nothing
+    // else is left.
+    let frontier: Vec<u64> = []
+    for i in 0..g.pkgs.len() { frontier.push(i) }
+    let peers_done: Set<u64> = []
+    loop {
+        if frontier.is_empty() {
+            // Peers of everything resolved so far.
+            for pi in 0..g.pkgs.len() {
+                if peers_done.contains(pi) { continue }
+                frontier.push(pi)
+            }
+            if frontier.is_empty() { break }
+            let names: Vec<str> = []
+            for pi in frontier {
+                for d in g.pkgs[pi].deps {
+                    if d.group != "peerDependencies" || d.optional_peer || d.target != NONE { continue }
+                    let (real, range) = effective(proj, d, g.pkgs[pi].kind)
+                    if installed_match(g.pkgs, real, range) != NONE { continue }
+                    if !wants_fresh(input, real) && locked_target(g, pi, d, input, old_present, old_ident_at, old_ws_specs, real, range) != "" { continue }
+                    if gush.resolve.registry_spec(range) && !packs.contains(real) && !failed.contains(real) && !names.contains(real) { names.push(real) }
+                }
+            }
+            fetch_all(input.regs, input.auth, cache, now, names, mut packs, mut failed)
+            g.fetched += names.len()
+            let next: Vec<u64> = []
+            for pi in frontier {
+                let _ = peers_done.insert(pi)
+                for di in 0..g.pkgs[pi].deps.len() {
+                    let d = g.pkgs[pi].deps[di].clone()
+                    if d.group != "peerDependencies" || d.optional_peer || d.target != NONE { continue }
+                    let (real, range) = effective(proj, d, g.pkgs[pi].kind)
+                    let t = NONE
+                    // A peer bun.lock already settled stays where it is.
+                    if !wants_fresh(input, real) {
+                        let locked = locked_target(g, pi, d, input, old_present, old_ident_at, old_ws_specs, real, range)
+                        if !locked.is_empty() {
+                            let before = g.pkgs.len()
+                            t = take_locked(mut g, mut by_ident, ws_by_name, locked, old_present, old_ident_at, old_entries, old_first, ob_kinds, ob_tags, ob_regs, old_bins, input.regs)
+                            if t != NONE && t >= before { next.push(t) }
+                        }
+                    }
+                    if t == NONE { t = installed_match(g.pkgs, real, range) }
+                    if t == NONE {
+                        if packs.lookup(real) is .Some(pk) {
+                            let v = pk.pick(range)
+                            if !v.is_empty() {
+                                let before = g.pkgs.len()
+                                t = from_registry(mut g, mut by_ident, pk, real, v, input.regs)
+                                if t >= before { next.push(t) }
+                            }
+                        }
+                    }
+                    if t == NONE { g.warnings.push("${g.pkgs[pi].name}: no version of peer ${d.name} matches \"$range\"") }
+                    g.pkgs[pi].deps[di].target = t
+                }
+            }
+            frontier = next
+            if frontier.is_empty() { break }
+            continue
+        }
+        // Which packuments the frontier needs.
+        let names: Vec<str> = []
+        for pi in frontier {
+            for d in g.pkgs[pi].deps {
+                if d.group == "peerDependencies" || d.ws_behavior || d.target != NONE { continue }
+                let (real, range) = effective(proj, d, g.pkgs[pi].kind)
+                if !gush.resolve.registry_spec(range) || range.starts_with("workspace:") { continue }
+                if ws_by_name.contains(real) { continue }
+                if !wants_fresh(input, real) && locked_target(g, pi, d, input, old_present, old_ident_at, old_ws_specs, real, range) != "" { continue }
+                if !packs.contains(real) && !failed.contains(real) && !names.contains(real) { names.push(real) }
+            }
+        }
+        fetch_all(input.regs, input.auth, cache, now, names, mut packs, mut failed)
+        g.fetched += names.len()
+        let next: Vec<u64> = []
+        for pi in frontier {
+            g.pkgs[pi].resolved_deps = true
+            for di in 0..g.pkgs[pi].deps.len() {
+                let d = g.pkgs[pi].deps[di].clone()
+                if d.group == "peerDependencies" || d.ws_behavior || d.target != NONE { continue }
+                let (real, range) = effective(proj, d, g.pkgs[pi].kind)
+                let before = g.pkgs.len()
+                let t = NONE
+                // A copy shipped inside this package's tarball, as bun.lock recorded it.
+                let bundled_at = if g.pkgs[pi].old_path.is_empty() || wants_fresh(input, real) { "" } else { "${g.pkgs[pi].old_path}/node_modules/${d.name}" }
+                let bundled_idx = std.text.parse_u64(old_present.lookup(bundled_at) ?? "") ?? NONE
+                if bundled_idx != NONE && old_entries[bundled_idx].in_bundle {
+                    t = take_locked(mut g, mut by_ident, ws_by_name, bundled_at, old_present, old_ident_at, old_entries, old_first, ob_kinds, ob_tags, ob_regs, old_bins, input.regs)
+                    g.pkgs[pi].deps[di].bundled = true
+                } else if range.starts_with("workspace:") {
+                    t = ws_by_name.lookup(real) ?? NONE
+                } else if gush.resolve.registry_spec(range) {
+                    // Bun links a workspace whose version is in range.
+                    if ws_by_name.lookup(real) is .Some(w) {
+                        if range == "*" || range.is_empty() || gush.semver.satisfies_str(range, g.pkgs[w].version) { t = w }
+                    }
+                    if t == NONE && !wants_fresh(input, real) {
+                        let locked = locked_target(g, pi, d, input, old_present, old_ident_at, old_ws_specs, real, range)
+                        if !locked.is_empty() { t = take_locked(mut g, mut by_ident, ws_by_name, locked, old_present, old_ident_at, old_entries, old_first, ob_kinds, ob_tags, ob_regs, old_bins, input.regs) }
+                    }
+                    if t == NONE {
+                        if packs.lookup(real) is .Some(pk) {
+                            let v = pk.pick(range)
+                            if v.is_empty() {
+                                if d.group != "optionalDependencies" { fail WriteError { message: "no version of $real matches \"$range\" (wanted by ${display(g.pkgs[pi])})" } }
+                            } else {
+                                t = from_registry(mut g, mut by_ident, pk, real, v, input.regs)
+                            }
+                        } else if d.group != "optionalDependencies" {
+                            fail WriteError { message: failed.lookup(real) ?? "could not resolve $real" }
+                        }
+                    }
+                } else {
+                    let owner_folder = g.pkgs[pi].folder.clone()
+                    t = from_source(mut g, mut by_ident, proj, owner_folder, d.name, range, old_entries, old_first, ob_idents, ob_kinds, ob_tags, ob_regs, old_bins, input.regs)?
+                }
+                g.pkgs[pi].deps[di].target = t
+                if t != NONE && t >= before { next.push(t) }
+            }
+        }
+        frontier = next
+    }
+    g
+}
+
+/// The name and spec a dependency resolves with, after `npm:` aliases, overrides and catalogs.
+priv fn effective(proj: Project, d: WDep, owner_kind: u64) -> (str, str) {
+    let spec = d.spec.clone()
+    if !d.ws_behavior {
+        for o in proj.overrides {
+            if o.0 == d.name {
+                spec = o.1.clone()
+                break
+            }
+        }
+    }
+    if spec.starts_with("catalog:") { spec = gush.project.expand_catalog(d.name, spec, proj.catalogs) ?? spec }
+    let (real, range) = gush.resolve.unalias(d.name, spec)
+    let _ = owner_kind
+    (real, range)
+}
+
+priv fn wants_fresh(input: Input, name: str) -> bool {
+    input.update_all || input.update.contains(name)
+}
+
+/// The ident that bun.lock resolved this dependency to, if it still applies.
+priv fn locked_target(g: Graph, pi: u64, d: WDep, input: Input, present: Map<str, str>, ident_at: Map<str, str>, ws_specs: Map<str, Map<str, str>>, real: str, range: str) -> str {
+    let owner = g.pkgs[pi].clone()
+    let from = if owner.kind == ROOT_KIND || owner.kind == gush.bunlock.KIND_WORKSPACE {
+        // The project and workspaces keep a resolution while package.json asks the same.
+        let specs = ws_specs.lookup(owner.folder) ?? Map.new()
+        if (specs.lookup("${d.group} ${d.name}") ?? "\u{0}") != d.spec { return "" }
+        owner.folder.clone()
+    } else {
+        // A package keeps what its entry in bun.lock resolved to.
+        let path = if owner.old_path.is_empty() { old_path_of(owner, ident_at) } else { owner.old_path.clone() }
+        if path.is_empty() { return "" }
+        path
+    }
+    let at = gush.install.resolve_path(from, d.name, present)
+    if at.is_empty() { return "" }
+    let ident = ident_at.lookup(at) ?? ""
+    if ident.contains("@workspace:") { return at }
+    // Bun keeps what bun.lock binds, in range or not; only an override that no longer
+    // matches sends it back to the registry.
+    let (n, v) = split_ident(ident)
+    if n != real { return "" }
+    let overridden = false
+    for o in input.project.overrides { if o.0 == d.name { overridden = true } }
+    if overridden && gush.semver.is_range(range) && !gush.semver.satisfies_str(range, v) { return "" }
+    at
+}
+
+/// The package for the bun.lock entry at `at`: the workspace it links, the copy bundled
+/// there, or the package by its ident.
+priv fn take_locked(mut g: Graph, mut by_ident: Map<str, u64>, ws_by_name: Map<str, u64>, at: str, present: Map<str, str>, ident_at: Map<str, str>, entries: [gush.lock.Entry], first: Map<str, u64>, kinds: [u64], tags: [str], regs_of: [str], bins: [str], regs: gush.registry.Registries) -> u64 {
+    let ident = ident_at.lookup(at) ?? ""
+    if ident.contains("@workspace:") {
+        let (n, _) = split_ident(ident)
+        return ws_by_name.lookup(n) ?? NONE
+    }
+    let idx = std.text.parse_u64(present.lookup(at) ?? "") ?? NONE
+    if idx == NONE || !entries[idx].in_bundle { return from_old(mut g, mut by_ident, ident, entries, first, kinds, tags, regs_of, bins, regs) }
+    let key = "bundled:$at"
+    if by_ident.lookup(key) is .Some(i) { return i }
+    let before = g.pkgs.len()
+    let t = from_old(mut g, mut by_ident, ident, entries, first, kinds, tags, regs_of, bins, regs)
+    if t == NONE { return NONE }
+    // Its own package, resolving its dependencies from where it is shipped.
+    let copy = g.pkgs[t].clone()
+    copy.old_path = at.clone()
+    let i = t
+    if t >= before {
+        by_ident.remove(ident)
+        g.pkgs[t] = copy
+    } else {
+        i = g.pkgs.len()
+        g.pkgs.push(copy)
+    }
+    by_ident.insert(key, i)
+    i
+}
+
+priv fn old_path_of(p: WPkg, ident_at: Map<str, str>) -> str {
+    let want = "${p.name}@${p.res}"
+    let found = ""
+    let best_depth = std.u64.MAX
+    ident_at.for_each { path, ident =>
+        if ident == want {
+            let d = std.text.count(path, "/node_modules/")
+            if d < best_depth || (d == best_depth && path < found) {
+                best_depth = d
+                found = path.clone()
+            }
+        }
+    }
+    found
+}
+
+priv fn split_ident(ident: str) -> (str, str) {
+    let at = std.text.rfind(ident, "@") ?? 0
+    if at == 0 { return (ident.clone(), "") }
+    let n: view str = ident[..at]
+    let v: view str = ident[at + 1..]
+    (n.to_owned(), v.to_owned())
+}
+
+/// The highest version already in the graph named `name` that satisfies `range`.
+priv fn installed_match(pkgs: [WPkg], name: str, range: str) -> u64 {
+    let best = NONE
+    let best_v = ""
+    for i in 0..pkgs.len() {
+        let p = pkgs[i].clone()
+        if p.name != name { continue }
+        if p.kind == gush.bunlock.KIND_WORKSPACE { if range.starts_with("workspace:") || range == "*" || gush.semver.satisfies_str(range, p.version) { return i } }
+        if p.kind != gush.bunlock.KIND_NPM { continue }
+        if !gush.semver.is_range(range) || !gush.semver.satisfies_str(range, p.res) { continue }
+        if best == NONE || newer(p.res, best_v) {
+            best = i
+            best_v = p.res.clone()
+        }
+    }
+    best
+}
+
+priv fn newer(a: str, b: str) -> bool {
+    let va = gush.semver.parse(a) catch { gush.semver.BadSemver { .. } => return false }
+    let vb = gush.semver.parse(b) catch { gush.semver.BadSemver { .. } => return true }
+    gush.semver.compare(va, vb) == Ordering.Greater
+}
+
+priv fn display(p: WPkg) -> str {
+    if p.kind == ROOT_KIND { return "the project" }
+    if p.kind == gush.bunlock.KIND_WORKSPACE { return p.folder.clone() }
+    "${p.name}@${p.res}"
+}
+
+priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, cache: str, now: i64, names: [str], mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } {
+    if names.is_empty() { return }
+    let got = std.tasks.for_n_bounded(names.len(), 24) { i =>
+        let r = try gush.registry.fetch(regs, auth, cache, names[i], now)
+        r
+    }
+    let k: u64 = 0
+    for x in move got {
+        let name = names[k].clone()
+        k += 1
+        match move x {
+            .Ok(p) => packs.insert(name, p)
+            .Err(e) => failed.insert(name, e.message)
+        }
+    }
+}
+
+/// A registry package from its packument (or the one already in the graph).
+priv fn from_registry(mut g: Graph, mut by_ident: Map<str, u64>, pk: gush.registry.Packument, name: str, version: str, regs: gush.registry.Registries) -> u64 {
+    let ident = "$name@$version"
+    if by_ident.lookup(ident) is .Some(i) { return i }
+    let p = WPkg { name: name.clone(), kind: gush.bunlock.KIND_NPM, res: version.clone() }
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(pk.raw)
+        let v = c.field("versions")?.field(version)?
+        read_package_manifest(v, mut p)?
+        if v.opt_field("dist")? is .Some(dist) {
+            p.url = dist.str_or("tarball", "")?
+            p.integrity = dist.str_or("integrity", "")?
+            if p.integrity.is_empty() {
+                let sha = dist.str_or("shasum", "")?
+                if !sha.is_empty() { p.integrity = gush.registry.sha1_sri(sha) }
+            }
+        }
+    }
+    if p.url.is_empty() { p.url = "${regs.base_for(name)}$name/-/${gush.lock.bare_name(name)}-$version.tgz" }
+    let i = g.pkgs.len()
+    by_ident.insert(ident, i)
+    g.pkgs.push(p)
+    i
+}
+
+/// What a manifest (packument version or package.json) gives a package.
+priv fn read_package_manifest(v: std.json.Cursor, mut p: WPkg) fails { std.json.Bad } {
+    let optional: Vec<str> = []
+    if v.opt_field("peerDependenciesMeta")? is .Some(meta) {
+        if meta.kind()? == std.json.Kind.Object {
+            let it = meta
+            while it.next_field()? is .Some(f) {
+                if f.value.kind()? == std.json.Kind.Object && f.value.bool_or("optional", false)? { optional.push(std.text.from_utf8_slice(f.key_raw) ?? "") }
+            }
+        }
+    }
+    let opt_pairs: Vec<(str, str)> = []
+    gush.lock.read_spec_pairs(v, "optionalDependencies", mut opt_pairs)?
+    let opt_names: Vec<str> = []
+    for x in opt_pairs { opt_names.push(x.0.clone()) }
+    let reg: Vec<(str, str)> = []
+    gush.lock.read_spec_pairs(v, "dependencies", mut reg)?
+    for x in reg {
+        if opt_names.contains(x.0) { continue }
+        p.deps.push(WDep { group: "dependencies", name: x.0.clone(), spec: x.1.clone() })
+    }
+    for x in opt_pairs { p.deps.push(WDep { group: "optionalDependencies", name: x.0.clone(), spec: x.1.clone() }) }
+    let peers: Vec<(str, str)> = []
+    gush.lock.read_spec_pairs(v, "peerDependencies", mut peers)?
+    for x in peers { p.deps.push(WDep { group: "peerDependencies", name: x.0.clone(), spec: x.1.clone(), optional_peer: optional.contains(x.0) }) }
+    read_bin(v, p.name, mut p)?
+    for key in ["os", "cpu", "libc"] {
+        let list: Vec<str> = []
+        if v.opt_field(key)? is .Some(x) {
+            if x.kind()? == std.json.Kind.Str { list.push(x.as_str()?) } else if x.kind()? == std.json.Kind.Array {
+                let it = x
+                while it.next_elem()? is .Some(e) { if e.kind()? == std.json.Kind.Str { list.push(e.as_str()?) } }
+            }
+        }
+        if key == "os" { p.os = list } else if key == "cpu" { p.cpu = list } else { p.libc = list }
+    }
+    p.has_install_script = v.bool_or("hasInstallScript", false)?
+    if !p.has_install_script {
+        if v.opt_field("scripts")? is .Some(sc) {
+            if sc.kind()? == std.json.Kind.Object {
+                for ev in ["preinstall", "install", "postinstall"] {
+                    let s = sc.opt_str(ev)? ?? ""
+                    if !s.is_empty() { p.has_install_script = true }
+                }
+            }
+        }
+    }
+}
+
+/// A package from the old bun.lock entry for `ident` (its info as bun.lock recorded it).
+priv fn from_old(mut g: Graph, mut by_ident: Map<str, u64>, ident: str, entries: [gush.lock.Entry], first: Map<str, u64>, kinds: [u64], tags: [str], regs_of: [str], bins: [str], regs: gush.registry.Registries) -> u64 {
+    if by_ident.lookup(ident) is .Some(i) { return i }
+    let .Some(ei) = first.lookup(ident) else { return NONE }
+    let e = entries[ei].clone()
+    let (_, rest) = split_ident(ident)
+    let p = WPkg { name: e.name.clone(), kind: kinds[ei], res: rest, integrity: e.integrity.clone(), tag: tags[ei].clone(), os: e.os.clone(), cpu: e.cpu.clone(), libc: e.libc.clone(), has_install_script: e.has_install_script, old_path: e.path.clone() }
+    if p.kind == gush.bunlock.KIND_NPM { p.url = if regs_of[ei].is_empty() { "" } else { e.resolved.clone() } }
+    let b = bins[ei].clone()
+    if b.starts_with("dir:") {
+        let rest_view: view str = b[4..]
+        p.bin = rest_view.to_owned()
+        p.bin_dir = true
+    } else {
+        p.bin = b
+    }
+    for d in e.dependencies { p.deps.push(WDep { group: "dependencies", name: d.0.clone(), spec: d.1.clone() }) }
+    for d in e.optional_dependencies { p.deps.push(WDep { group: "optionalDependencies", name: d.0.clone(), spec: d.1.clone() }) }
+    for d in e.peer_dependencies { p.deps.push(WDep { group: "peerDependencies", name: d.0.clone(), spec: d.1.clone(), optional_peer: e.peer_optional.contains(d.0) }) }
+    let _ = regs
+    let i = g.pkgs.len()
+    by_ident.insert(ident.clone(), i)
+    g.pkgs.push(p)
+    i
+}
+
+/// A git, folder, link or tarball dependency.
+priv fn from_source(mut g: Graph, mut by_ident: Map<str, u64>, proj: Project, owner_folder: str, alias: str, spec: str, entries: [gush.lock.Entry], first: Map<str, u64>, idents: [str], kinds: [u64], tags: [str], regs_of: [str], bins: [str], regs: gush.registry.Registries) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { WriteError } {
+    let s = spec.trim()
+    if s.starts_with("link:") {
+        let target_view: view str = s[5..]
+        let target = target_view.to_owned()
+        let folder = if gush.bunlock.is_link_path(target) { std.path.normalize(std.path.join(owner_folder, target)) } else { target.clone() }
+        let text = std.sys.Fs.read(std.path.join(std.path.join(proj.dir, folder), "package.json")) ?? []
+        let p = WPkg { name: alias.clone(), kind: gush.bunlock.KIND_LINK, res: "link:${link_text(folder)}" }
+        let _r: Option<()> = try {
+            let c = std.json.Cursor.new(text)
+            p.name = c.str_or("name", alias)?
+        }
+        return add_pkg(mut g, mut by_ident, p)
+    }
+    let kind = gush.sources.kind(s)
+    if kind == gush.sources.Kind.Dir {
+        let rel = gush.sources.strip_file(s)
+        let folder = std.path.normalize(std.path.join(owner_folder, rel))
+        let text = std.sys.Fs.read(std.path.join(std.path.join(proj.dir, folder), "package.json")) catch {
+            std.sys.IoError { .. } => fail WriteError { message: "$alias: no package.json in $folder" }
+        }
+        let p = WPkg { name: alias.clone(), kind: gush.bunlock.KIND_FOLDER, res: "file:$folder" }
+        let _r: Option<()> = try {
+            let c = std.json.Cursor.new(text)
+            p.name = c.str_or("name", alias)?
+            read_package_manifest(c, mut p)?
+        }
+        return add_pkg(mut g, mut by_ident, p)
+    }
+    if kind == gush.sources.Kind.File {
+        // A tarball on disk: [ident, info], as package.json spells the path.
+        let rel = gush.sources.strip_file(s)
+        let data = std.sys.Fs.read(std.path.join(proj.dir, std.path.join(owner_folder, rel))) catch {
+            std.sys.IoError { .. } => fail WriteError { message: "$alias: can't read $rel" }
+        }
+        let p = WPkg { name: alias.clone(), kind: gush.bunlock.KIND_TARBALL, res: rel.clone() }
+        tarball_manifest(data, mut p)
+        return add_pkg(mut g, mut by_ident, p)
+    }
+    if kind == gush.sources.Kind.Url {
+        let data = gush.fetch.get_one(s, "") catch {
+            gush.fetch.FetchError { url, reason } => fail WriteError { message: "$alias: could not download $url: $reason" }
+        }
+        let p = WPkg { name: alias.clone(), kind: gush.bunlock.KIND_TARBALL, res: s.clone(), integrity: gush.sources.sri(data) }
+        tarball_manifest(data, mut p)
+        return add_pkg(mut g, mut by_ident, p)
+    }
+    // Git: a locked commit stays; otherwise resolve the ref.
+    let gs = gush.sources.parse_git(s) catch {
+        gush.sources.SourceError { message } => fail WriteError { message: "$alias: $message" }
+    }
+    for i in 0..idents.len() {
+        if kinds[i] != gush.bunlock.KIND_GIT || entries[i].name.is_empty() { continue }
+        let (_, rest) = split_ident(idents[i])
+        if same_repo(rest, s) { return from_old(mut g, mut by_ident, idents[i], entries, first, kinds, tags, regs_of, bins, regs) }
+    }
+    let sha = gush.sources.resolve_commit(gs) catch {
+        gush.sources.SourceError { message } => fail WriteError { message: "$alias: $message" }
+    }
+    let short_view: view str = sha[..std.num.min(7, sha.len())]
+    let short = short_view.to_owned()
+    let p = WPkg { name: alias.clone(), kind: gush.bunlock.KIND_GIT }
+    if !gs.github.is_empty() {
+        p.res = "github:${gs.github}#$short"
+        p.tag = "${gs.github.replace("/", "-")}-$short"
+        let tgz = gush.fetch.get_one("https://codeload.github.com/${gs.github}/tar.gz/$sha", "") catch {
+            gush.fetch.FetchError { url, reason } => fail WriteError { message: "$alias: could not download $url: $reason" }
+        }
+        p.integrity = gush.sources.sri(tgz)
+        tarball_manifest(tgz, mut p)
+    } else {
+        let base = s.clone()
+        let hash = std.text.rfind(base, "#") ?? base.len()
+        let b: view str = base[..hash]
+        p.res = "${b.to_owned()}#$sha"
+        p.tag = sha.clone()
+        let m = gush.add.git_to_store_as(gush.sources.resolved_of(gs, sha), gush.store.root(), gush.add.scratch_dir(), true) catch {
+            gush.sources.SourceError { message } => fail WriteError { message: "$alias: $message" }
+        }
+        p.name = if m.name.is_empty() { alias.clone() } else { m.name.clone() }
+        for d in m.deps { p.deps.push(WDep { group: "dependencies", name: d.0.clone(), spec: d.1.clone() }) }
+        for d in m.optional_deps { p.deps.push(WDep { group: "optionalDependencies", name: d.0.clone(), spec: d.1.clone() }) }
+        for d in m.peer_deps { p.deps.push(WDep { group: "peerDependencies", name: d.0.clone(), spec: d.1.clone(), optional_peer: m.peer_optional.contains(d.0) }) }
+    }
+    add_pkg(mut g, mut by_ident, p)
+}
+
+priv fn same_repo(locked: str, spec: str) -> bool {
+    let a = locked.find("#") ?? locked.len()
+    let b = spec.find("#") ?? spec.len()
+    let x: view str = locked[..a]
+    let y: view str = spec[..b]
+    x.to_owned() == y.to_owned()
+}
+
+/// Bun writes `link:` folders with a leading `./` unless they start with `.` or `/`.
+priv fn link_text(folder: str) -> str {
+    if folder.is_empty() { return "." }
+    if folder.starts_with(".") || folder.starts_with("/") { return folder.clone() }
+    "./$folder"
+}
+
+priv fn tarball_manifest(data: [u8], mut p: WPkg) {
+    let files = gush.unpack.read_tgz(data) ?? []
+    for f in files {
+        if f.path != "package.json" { continue }
+        let _r: Option<()> = try {
+            let c = std.json.Cursor.new(f.data)
+            p.name = c.str_or("name", p.name)?
+            read_package_manifest(c, mut p)?
+        }
+    }
+}
+
+priv fn add_pkg(mut g: Graph, mut by_ident: Map<str, u64>, move p: WPkg) -> u64 {
+    let ident = "${p.name}@${p.res}"
+    if by_ident.lookup(ident) is .Some(i) { return i }
+    let i = g.pkgs.len()
+    by_ident.insert(ident, i)
+    g.pkgs.push(p)
+    i
+}
+
+// ---------------------------------------------------------------------------------------
+// Bun's hoisted tree.
+
+priv struct TreeT {
+    pub parent: u64
+    /// The path in `packages` keys ("" for the project's node_modules).
+    pub path: str
+    pub depth: u64
+    /// (dependency name, package, owner package, dependency index), in placement order.
+    pub rows: Vec<(str, u64, u64, u64)> = []
+}
+
+priv struct Fill {
+    pub tree: u64
+    /// The placed row whose package's dependencies fill a new tree below `tree`.
+    pub name: str
+    pub pkg: u64
+    pub hoist_root: u64
+}
+
+/// Bun's `Behavior.cmp` rank: workspace links, dev, optional, regular, peer.
+priv fn rank(d: WDep) -> u64 {
+    let r: u64 = 0
+    if !d.ws_behavior { r += 16 }
+    if d.group != "devDependencies" { r += 8 }
+    if d.group != "optionalDependencies" && !d.optional_peer { r += 4 }
+    if d.group != "dependencies" { r += 2 }
+    if d.group != "peerDependencies" { r += 1 }
+    r
+}
+
+priv fn order_of(deps: [WDep]) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..deps.len() { idx.push(i) }
+    idx.sort_by { a, b =>
+        let ra = rank(deps[a])
+        let rb = rank(deps[b])
+        if ra != rb { ra.cmp(rb) } else { deps[a].name.cmp(deps[b].name) }
+    }
+    idx
+}
+
+/// Places every package as Bun's hoister does; answers the trees.
+priv fn hoist(g: Graph) -> Vec<TreeT> {
+    let trees: Vec<TreeT> = [TreeT { parent: NONE, path: "", depth: 0 }]
+    let queue: Vec<Fill> = []
+    // What some dependency other than a peer dependency resolves to.
+    let regular: Set<u64> = []
+    for p in g.pkgs { for d in p.deps { if d.group != "peerDependencies" && d.target != NONE { let _ = regular.insert(d.target) } } }
+    fill(mut trees, mut queue, g, regular, NONE, "", 0, 0)
+    let at: u64 = 0
+    while at < queue.len() {
+        let f = Fill { tree: queue[at].tree, name: queue[at].name.clone(), pkg: queue[at].pkg, hoist_root: queue[at].hoist_root }
+        at += 1
+        fill(mut trees, mut queue, g, regular, f.tree, f.name, f.pkg, f.hoist_root)
+    }
+    trees
+}
+
+/// Bun's `process_subtree`: `pkg`'s dependencies, in a new tree below `parent_tree`.
+priv fn fill(mut trees: Vec<TreeT>, mut queue: Vec<Fill>, g: Graph, regular: Set<u64>, parent_tree: u64, name: str, pkg: u64, hoist_root: u64) {
+    let p = g.pkgs[pkg].clone()
+    if p.deps.is_empty() { return }
+    // A workspace reached again from inside its own tree adds nothing.
+    if parent_tree != NONE && p.kind == gush.bunlock.KIND_WORKSPACE {
+        let cur = parent_tree
+        while cur != NONE {
+            if trees[cur].path == p.name || trees[cur].path.ends_with("/${p.name}") { return }
+            cur = trees[cur].parent
+        }
+    }
+    let id = if parent_tree == NONE { 0 } else { trees.len() }
+    if parent_tree != NONE {
+        let path = if trees[parent_tree].path.is_empty() { name.clone() } else { "${trees[parent_tree].path}/$name" }
+        trees.push(TreeT { parent: parent_tree, path, depth: trees[parent_tree].depth + 1 })
+    }
+    for di in order_of(p.deps) {
+        let d = p.deps[di].clone()
+        if d.target == NONE { continue }
+        // A package's devDependencies aren't part of the tree; the project's and workspaces' are.
+        if d.group == "devDependencies" && p.kind != ROOT_KIND && p.kind != gush.bunlock.KIND_WORKSPACE { continue }
+        let t = d.target
+        let folder = g.pkgs[t].kind == gush.bunlock.KIND_FOLDER
+        if d.bundled {
+            // Shipped inside the package's tarball: it stays in this folder, and its own
+            // dependencies hoist no higher.
+            let taken = false
+            for r in trees[id].rows { if r.0 == d.name { taken = true } }
+            if taken { continue }
+            trees[id].rows.push((d.name.clone(), t, pkg, di))
+            if !g.pkgs[t].deps.is_empty() { queue.push(Fill { tree: id, name: d.name.clone(), pkg: t, hoist_root: id }) }
+            continue
+        }
+        let place = if folder { place_in(trees, g, regular, id, id, d, t, p) } else { place_in(trees, g, regular, id, hoist_root, d, t, p) }
+        if place == NONE { continue }
+        trees[place].rows.push((d.name.clone(), t, pkg, di))
+        if !g.pkgs[t].deps.is_empty() { queue.push(Fill { tree: place, name: d.name.clone(), pkg: t, hoist_root }) }
+    }
+    if parent_tree != NONE && trees[id].rows.is_empty() { let _ = try trees.pop() }
+}
+
+/// A peer of the package being hoisted (Bun's `PeerProbes`): its range, whether an in-range
+/// copy was found on the way up, and the copy the package's owner uses (NONE: none / not known;
+/// FIRST_ABOVE: the first copy above).
+priv struct Probe {
+    pub name: str
+    pub range: str
+    pub optional: bool
+    pub provided: bool
+    pub owner_copy: u64
+}
+
+const FIRST_ABOVE: u64 = 18446744073709551614
+
+priv fn probes_for(g: Graph, t: u64, owner: WPkg, for_peer: bool) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    let p = g.pkgs[t].clone()
+    if p.kind == gush.bunlock.KIND_WORKSPACE || p.kind == gush.bunlock.KIND_LINK { return out }
+    for peer in p.deps {
+        if peer.group != "peerDependencies" || !gush.semver.is_range(peer.spec) { continue }
+        let regular = false
+        for d in p.deps { if d.name == peer.name && d.group != "peerDependencies" { regular = true } }
+        if regular { continue }
+        let copy = NONE
+        for d in owner.deps { if d.name == peer.name && d.group != "peerDependencies" && d.target != NONE && copy == NONE { copy = d.target } }
+        let listed = if copy != NONE { satisfies(g.pkgs[copy], peer.spec) } else { !peer.optional_peer }
+        if !listed { continue }
+        let same_peer = false
+        for d in owner.deps { if d.name == peer.name && d.group == "peerDependencies" && !d.optional_peer { same_peer = true } }
+        let used = if for_peer { NONE } else if copy != NONE { copy } else if same_peer { FIRST_ABOVE } else { NONE }
+        out.push(Probe { name: peer.name.clone(), range: peer.spec.clone(), optional: peer.optional_peer, provided: copy != NONE, owner_copy: used })
+    }
+    out
+}
+
+priv fn satisfies(p: WPkg, range: str) -> bool {
+    p.kind == gush.bunlock.KIND_NPM && gush.semver.satisfies_str(range, p.res)
+}
+
+/// Bun's `is_hidden_by`: hoisting into `tree` would make the package load another copy of a
+/// peer than the one it loads now.
+priv fn hidden_by(mut probes: Vec<Probe>, trees: [TreeT], g: Graph, regular: Set<u64>, tree: u64) -> bool {
+    let i: u64 = 0
+    while i < probes.len() {
+        let held = NONE
+        for r in trees[tree].rows { if r.0 == probes[i].name { held = r.1 } }
+        if held == NONE {
+            i += 1
+            continue
+        }
+        if satisfies(g.pkgs[held], probes[i].range) {
+            let oc = probes[i].owner_copy
+            if oc == FIRST_ABOVE {
+                probes[i].owner_copy = held
+            } else if oc != NONE && oc != held {
+                if !regular.contains(held) { return true }
+                probes[i].owner_copy = NONE
+            }
+            if !probes[i].optional { probes[i].provided = true }
+            i += 1
+        } else if probes[i].provided && !probes[i].optional {
+            return true
+        } else {
+            let _ = try probes.remove(i)
+        }
+    }
+    false
+}
+
+/// Bun's `hoist_dependency`: the tree to put `d` in, or NONE when an existing row serves it.
+priv fn place_in(trees: [TreeT], g: Graph, regular: Set<u64>, self_id: u64, hoist_root: u64, d: WDep, t: u64, owner: WPkg) -> u64 {
+    // Another dependency of the same package already took the name here.
+    for r in trees[self_id].rows { if r.0 == d.name { return NONE } }
+    let probes = probes_for(g, t, owner, d.group == "peerDependencies")
+    let cur = self_id
+    let top = self_id
+    while cur != hoist_root && trees[cur].parent != NONE {
+        cur = trees[cur].parent
+        if !probes.is_empty() && hidden_by(mut probes, trees, g, regular, cur) { return self_id }
+        let found = NONE
+        let found_owner = NONE
+        for r in trees[cur].rows {
+            if r.0 == d.name {
+                found = r.1
+                found_owner = r.2
+                break
+            }
+        }
+        if found != NONE {
+            // The same package (a bundled copy counts as the same).
+            if found == t || (g.pkgs[found].name == g.pkgs[t].name && g.pkgs[found].res == g.pkgs[t].res && g.pkgs[found].kind == g.pkgs[t].kind) { return NONE }
+            if d.group == "peerDependencies" {
+                if gush.semver.is_range(d.spec) && satisfies(g.pkgs[found], d.spec) { return NONE }
+                // The project's and workspaces' own choices serve other peers too.
+                let ok = g.pkgs[found_owner].kind
+                if ok == ROOT_KIND || ok == gush.bunlock.KIND_WORKSPACE { return NONE }
+            }
+            return self_id
+        }
+        top = cur
+    }
+    top
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing bun.lock.
+
+/// What to stamp at the top of the file.
+pub struct Stamp {
+    pub lockfile_version: u64 = 1
+    pub config_version: u64 = 1
+}
+
+/// The text of bun.lock for a resolved graph.
+pub fn render(g: Graph, proj: Project, stamp: Stamp, regs: gush.registry.Registries) -> str {
+    let trees = hoist(g)
+    let out = "{\n"
+    out.push("  \"lockfileVersion\": ${stamp.lockfile_version},\n")
+    out.push("  \"configVersion\": ${stamp.config_version},\n")
+    out.push("  \"workspaces\": {\n")
+    out.push("    ")
+    out.push(workspace_text(g.pkgs[0]))
+    let ws: Vec<u64> = []
+    for i in 0..g.pkgs.len() { if g.pkgs[i].kind == gush.bunlock.KIND_WORKSPACE { ws.push(i) } }
+    ws.sort_by { a, b => g.pkgs[a].folder.cmp(g.pkgs[b].folder) }
+    for i in ws {
+        out.push("\n    ")
+        out.push(workspace_text(g.pkgs[i]))
+    }
+    out.push("\n  },\n")
+
+    // trustedDependencies and patchedDependencies, in the order Bun's hash map yields them.
+    let order: Vec<(str, u64)> = []
+    let sorted_trees: Vec<u64> = []
+    for i in 0..trees.len() { sorted_trees.push(i) }
+    for ti in sorted_trees { for r in trees[ti].rows { order.push((r.0.clone(), r.1)) } }
+    if proj.has_trusted {
+        let found: Vec<str> = []
+        for x in order {
+            let p = g.pkgs[x.1].clone()
+            let name = if p.kind == gush.bunlock.KIND_NPM { p.name.clone() } else { x.0.clone() }
+            if proj.trusted.contains(name) && !found.contains(name) { found.push(name) }
+        }
+        if !found.is_empty() {
+            out.push("  \"trustedDependencies\": [\n")
+            for n in hash_order(found, proj.trusted.len()) { out.push("    ${json_str(n)},\n") }
+            out.push("  ],\n")
+        } else if proj.trusted.is_empty() {
+            out.push("  \"trustedDependencies\": [],\n")
+        }
+    }
+    if !proj.patched.is_empty() {
+        let found: Vec<str> = []
+        for x in order {
+            let p = g.pkgs[x.1].clone()
+            let key = if p.kind == gush.bunlock.KIND_WORKSPACE { "${p.name}@${p.version}" } else { "${p.name}@${p.res}" }
+            for pd in proj.patched { if pd.0 == key && !found.contains(key) { found.push(key.clone()) } }
+        }
+        if !found.is_empty() {
+            out.push("  \"patchedDependencies\": {\n")
+            for k in hash_order(found, proj.patched.len()) {
+                let path = ""
+                for pd in proj.patched { if pd.0 == k { path = pd.1.clone() } }
+                out.push("    ${json_str(k)}: ${json_str(path)},\n")
+            }
+            out.push("  },\n")
+        }
+    }
+    if !proj.overrides.is_empty() {
+        let ov = proj.overrides.clone()
+        ov.sort_by { a, b => a.0.cmp(b.0) }
+        out.push("  \"overrides\": {\n")
+        for o in ov { out.push("    ${json_str(o.0)}: ${json_str(o.1)},\n") }
+        out.push("  },\n")
+    }
+    let default_cat: Vec<(str, str)> = []
+    let named: Vec<str> = []
+    for e in proj.catalogs.entries {
+        if e.0.is_empty() { default_cat.push((e.1.clone(), e.2.clone())) } else if !named.contains(e.0) { named.push(e.0.clone()) }
+    }
+    if !default_cat.is_empty() {
+        default_cat.sort_by { a, b => a.0.cmp(b.0) }
+        out.push("  \"catalog\": {\n")
+        for e in default_cat { out.push("    ${json_str(e.0)}: ${json_str(e.1)},\n") }
+        out.push("  },\n")
+    }
+    if !named.is_empty() {
+        named.sort()
+        out.push("  \"catalogs\": {\n")
+        for n in named {
+            out.push("    ${json_str(n)}: {\n")
+            let list: Vec<(str, str)> = []
+            for e in proj.catalogs.entries { if e.0 == n { list.push((e.1.clone(), e.2.clone())) } }
+            list.sort_by { a, b => a.0.cmp(b.0) }
+            for e in list { out.push("      ${json_str(e.0)}: ${json_str(e.1)},\n") }
+            out.push("    },\n")
+        }
+        out.push("  },\n")
+    }
+
+    // packages: trees by depth, then path; rows by name.
+    let tsort: Vec<u64> = []
+    for i in 0..trees.len() { tsort.push(i) }
+    tsort.sort_by { a, b => if trees[a].depth != trees[b].depth { trees[a].depth.cmp(trees[b].depth) } else { trees[a].path.cmp(trees[b].path) } }
+    out.push("  \"packages\": {")
+    let first = true
+    for ti in tsort {
+        let rows = trees[ti].rows.clone()
+        rows.sort_by { a, b => a.0.cmp(b.0) }
+        for r in rows {
+            let p = g.pkgs[r.1].clone()
+            if p.kind == ROOT_KIND { continue }
+            if first {
+                out.push("\n    ")
+                first = false
+            } else {
+                out.push(",\n\n    ")
+            }
+            let key = if trees[ti].path.is_empty() { r.0.clone() } else { "${trees[ti].path}/${r.0}" }
+            out.push("${json_str(key)}: ")
+            out.push(package_text(p, regs, g.pkgs[r.2].deps[r.3].bundled))
+        }
+    }
+    if !first { out.push(",\n  ") }
+    out.push("}\n}\n")
+    out
+}
+
+/// A workspace's object in `workspaces`, without the trailing newline.
+priv fn workspace_text(p: WPkg) -> str {
+    let out = ""
+    let any = false
+    if p.kind == ROOT_KIND {
+        out.push("\"\": {")
+        if !p.name.is_empty() {
+            out.push("\n      \"name\": ${json_str(p.name)}")
+            any = true
+        }
+    } else {
+        out.push("${json_str(p.folder)}: {\n      \"name\": ${json_str(p.name)}")
+        if !p.version.is_empty() { out.push(",\n      \"version\": \"${p.version}\"") }
+        if !p.bin.is_empty() {
+            out.push(",\n      ")
+            out.push(if p.bin_dir { "\"binDir\": " } else { "\"bin\": " })
+            if p.bin_dir || p.bin_is_file {
+                out.push(p.bin)
+            } else {
+                out.push("{\n")
+                for b in p.bin_pairs { out.push("        ${json_str(b.0)}: ${json_str(b.1)},\n") }
+                out.push("      }")
+            }
+        }
+        any = true
+    }
+    let sorted: Vec<WDep> = []
+    for d in p.deps { if !d.ws_behavior { sorted.push(d.clone()) } }
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let optional_peers: Vec<str> = []
+    for grp in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+        let first = true
+        for d in sorted {
+            if d.group != grp { continue }
+            if d.optional_peer { optional_peers.push(d.name.clone()) }
+            if first {
+                if any { out.push(",") }
+                out.push("\n      \"$grp\": {\n")
+                any = true
+                first = false
+            } else {
+                out.push(",\n")
+            }
+            out.push("        ${json_str(d.name)}: ${json_str(d.spec)}")
+        }
+        if !first { out.push(",\n      }") }
+    }
+    if !optional_peers.is_empty() {
+        out.push(",\n      \"optionalPeers\": [\n")
+        for n in optional_peers { out.push("        ${json_str(n)},\n") }
+        out.push("      ]")
+    }
+    if any { out.push(",\n    ") }
+    out.push("},")
+    out
+}
+
+/// A package's tuple in `packages`.
+priv fn package_text(p: WPkg, regs: gush.registry.Registries, bundled: bool) -> str {
+    let k = p.kind
+    if k == gush.bunlock.KIND_WORKSPACE { return "[\"${json_inner(p.name)}@workspace:${json_inner(p.folder)}\"]" }
+    if k == gush.bunlock.KIND_NPM {
+        let reg = if p.url.is_empty() || under_default(p.url) { "" } else { p.url.clone() }
+        return "[\"${json_inner(p.name)}@${p.res}\", \"${json_inner(reg)}\", ${info_text(p, bundled)}, \"${p.integrity}\"]"
+    }
+    if k == gush.bunlock.KIND_FOLDER || k == gush.bunlock.KIND_LINK {
+        return "[\"${json_inner(p.name)}@${json_inner(p.res)}\", ${info_text(p, bundled)}]"
+    }
+    if k == gush.bunlock.KIND_TARBALL {
+        let tail = if p.integrity.is_empty() { "]" } else { ", \"${p.integrity}\"]" }
+        return "[\"${json_inner(p.name)}@${json_inner(p.res)}\", ${info_text(p, bundled)}$tail"
+    }
+    // git / github
+    let tail = if p.integrity.is_empty() { "]" } else { ", \"${p.integrity}\"]" }
+    let _ = regs
+    "[\"${json_inner(p.name)}@${json_inner(p.res)}\", ${info_text(p, bundled)}, ${json_str(p.tag)}$tail"
+}
+
+priv fn under_default(url: str) -> bool {
+    let reg = "https://registry.npmjs.org"
+    url.starts_with("$reg/") || url == reg
+}
+
+/// The one-line info object: dependencies, os, cpu, libc, hasInstallScript, bin.
+priv fn info_text(p: WPkg, bundled: bool) -> str {
+    let out = "{"
+    let any = false
+    let sorted: Vec<WDep> = []
+    for d in p.deps { sorted.push(d.clone()) }
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let optional_peers: Vec<str> = []
+    for grp in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+        let first = true
+        for d in sorted {
+            if d.group != grp { continue }
+            if d.optional_peer { optional_peers.push(d.name.clone()) }
+            if first {
+                if any { out.push(",") }
+                out.push(" \"$grp\": { ")
+                first = false
+                any = true
+            } else {
+                out.push(", ")
+            }
+            out.push("${json_str(d.name)}: ${json_str(d.spec)}")
+        }
+        if !first { out.push(" }") }
+    }
+    if !optional_peers.is_empty() {
+        out.push(", \"optionalPeers\": [")
+        for i in 0..optional_peers.len() {
+            if i != 0 { out.push(" ") }
+            out.push(json_str(optional_peers[i]))
+            if i + 1 != optional_peers.len() { out.push(",") }
+        }
+        out.push("]")
+    }
+    if bundled {
+        out.push(if any { ", \"bundled\": true" } else { " \"bundled\": true" })
+        any = true
+    }
+    let os = negatable(p.os, ["aix", "linux", "sunos", "win32", "darwin", "android", "freebsd", "openbsd"])
+    if !os.is_empty() {
+        out.push(if any { ", \"os\": " } else { " \"os\": " })
+        out.push(os)
+        any = true
+    }
+    let cpu = negatable(p.cpu, ["arm", "ppc", "x32", "x64", "ia32", "mips", "s390", "arm64", "ppc64", "s390x", "mipsel"])
+    if !cpu.is_empty() {
+        out.push(if any { ", \"cpu\": " } else { " \"cpu\": " })
+        out.push(cpu)
+        any = true
+    }
+    let libc = single_libc(p.libc)
+    if !libc.is_empty() {
+        out.push(if any { ", \"libc\": \"$libc\"" } else { " \"libc\": \"$libc\"" })
+        any = true
+    }
+    if p.has_install_script {
+        out.push(if any { ", \"hasInstallScript\": true" } else { " \"hasInstallScript\": true" })
+        any = true
+    }
+    if !p.bin.is_empty() {
+        let key = if p.bin_dir { "\"binDir\": " } else { "\"bin\": " }
+        out.push(if any { ", $key" } else { " $key" })
+        out.push(p.bin)
+        any = true
+    }
+    out.push(if any { " }" } else { "}" })
+    out
+}
+
+/// Bun's `Negatable` for `os` / `cpu`: "" when every value is allowed.
+pub fn negatable(list: [str], names: [str]) -> str {
+    if list.is_empty() { return "" }
+    let added: Vec<bool> = []
+    let removed: Vec<bool> = []
+    for _ in 0..names.len() {
+        added.push(false)
+        removed.push(false)
+    }
+    let wildcard = false
+    let unrecognized = false
+    for raw in list {
+        if raw.is_empty() { continue }
+        if raw == "any" {
+            wildcard = true
+            continue
+        }
+        if raw == "none" {
+            unrecognized = true
+            continue
+        }
+        let neg = raw.starts_with("!")
+        let from: u64 = if neg { 1 } else { 0 }
+        let n_view: view str = raw[from..]
+        let n = n_view.to_owned()
+        let bit = NONE
+        for i in 0..names.len() { if names[i] == n { bit = i } }
+        if bit == NONE {
+            if !neg { unrecognized = true }
+            continue
+        }
+        wildcard = false
+        unrecognized = false
+        if neg { removed[bit] = true } else { added[bit] = true }
+    }
+    let field: Vec<bool> = []
+    let any_added = false
+    let any_removed = false
+    for i in 0..names.len() {
+        if added[i] { any_added = true }
+        if removed[i] { any_removed = true }
+    }
+    for i in 0..names.len() {
+        let a = wildcard || added[i]
+        let v = if !wildcard && !any_added && !any_removed {
+            !unrecognized
+        } else if !wildcard && !any_added {
+            !removed[i]
+        } else {
+            a && !removed[i]
+        }
+        field.push(v)
+    }
+    let included: u64 = 0
+    for v in field { if v { included += 1 } }
+    let removed_n = names.len() - included
+    if removed_n == 0 { return "" }
+    if included == 0 { return "\"none\"" }
+    let print_included = removed_n > included
+    let one = (print_included && included == 1) || (!print_included && removed_n == 1)
+    let out = if one { "" } else { "[ " }
+    for i in 0..names.len() {
+        if field[i] && print_included {
+            out.push("\"${names[i]}\"")
+            if one { return out }
+            out.push(", ")
+        } else if !field[i] && !print_included {
+            out.push("\"!${names[i]}\"")
+            if one { return out }
+            out.push(", ")
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Only a restriction to one libc is written, by name.
+priv fn single_libc(list: [str]) -> str {
+    let s = negatable(list, ["musl", "glibc"])
+    if s == "\"musl\"" || s == "\"!glibc\"" { return "musl" }
+    if s == "\"glibc\"" || s == "\"!musl\"" { return "glibc" }
+    ""
+}
+
+/// The order Bun's `std.AutoHashMap(u64)` yields names in (keyed by Wyhash11 of the text).
+priv fn hash_order(found: [str], reserved: u64) -> Vec<str> {
+    let need = std.num.max(reserved, found.len())
+    let cap: u64 = 8
+    let want = need * 100 / 80 + 1
+    while cap < want { cap *= 2 }
+    let slots: Vec<str> = []
+    for _ in 0..cap { slots.push("") }
+    for n in found {
+        let key = gush.wyhash.wyhash11(0, std.bytes.of_str(n))
+        let le: Vec<u8> = []
+        for i in 0..8 { le.push(((key >> (i * 8).to_u32()) & 255u64).to_u8()) }
+        let h = gush.wyhash.wyhash_final(0, le)
+        let idx = h & (cap - 1)
+        while !slots[idx].is_empty() { idx = (idx + 1) & (cap - 1) }
+        slots[idx] = n.clone()
+    }
+    let out: Vec<str> = []
+    for s in slots { if !s.is_empty() { out.push(s.clone()) } }
+    out
+}
+
+/// A JSON string literal (quotes included).
+pub fn json_str(s: str) -> str { "\"${json_inner(s)}\"" }
+
+priv fn json_inner(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if c == 34u8 || c == 92u8 {
+            out.push(92u8)
+            out.push(c)
+        } else if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if c < 32u8 {
+            for x in std.bytes.of_str("\\u00${std.enc.hex_str([c][..])}") { out.push(x) }
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_slice(out) ?? s.clone()
+}
+
+test "writes os and cpu like Bun" {
+    let os = ["aix", "linux", "sunos", "win32", "darwin", "android", "freebsd", "openbsd"]
+    assert negatable(["darwin"], os) == "\"darwin\""
+    assert negatable(["linux", "android", "freebsd"], os) == "[ \"linux\", \"android\", \"freebsd\", ]"
+    assert negatable(["!aix", "!sunos", "!freebsd", "!openbsd"], os) == "[ \"!aix\", \"!sunos\", \"!freebsd\", \"!openbsd\", ]"
+    assert negatable(["openharmony"], os) == "\"none\""
+    assert negatable([], os) == ""
+    assert negatable(["!win32"], os) == "\"!win32\""
+    assert single_libc(["glibc"]) == "glibc"
+}
+
+/// What `relock` did.
+pub struct Relocked {
+    pub written: bool = false
+    pub resolved: bool = false
+    pub packages: u64 = 0
+    pub fetched: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// `gush install` / `add` / `remove` / `update` in a Bun project: re-resolves when package.json
+/// no longer matches bun.lock (or when asked to update), keeping everything bun.lock already
+/// pins that still applies, and writes bun.lock as Bun would.
+pub fn relock(dir: str, update_all: bool, update: [str]) -> Relocked needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { WriteError } {
+    let out = Relocked {}
+    let proj = read_project(dir)?
+    let lock_path = std.path.join(dir, "bun.lock")
+    let previous = std.sys.Fs.read_text(lock_path) ?? ""
+    let regs = gush.registry.load_registries(dir)
+    let old: Option<gush.bunlock.BunLock> = .None
+    if !previous.is_empty() {
+        let parsed = try gush.bunlock.parse(std.bytes.of_str(previous), regs)
+        if parsed is .Ok(b) { old = .Some(b) }
+    }
+    let stamp = Stamp { lockfile_version: 2, config_version: 1 }
+    if old is .Some(b) {
+        stamp.lockfile_version = std.num.max(b.lockfile_version, 1)
+        stamp.config_version = b.config_version
+        if !update_all && update.is_empty() && in_sync(proj, b) { return out }
+    }
+    let fresh = old is .None
+    let g = resolve(Input { project: proj.clone(), old, update: update.to_vec(), update_all, regs: regs.clone(), auth: gush.npmrc.load(dir) })?
+    if fresh || stamp.lockfile_version >= 3 {
+        stamp.lockfile_version = 2
+        for p in g.pkgs {
+            if p.kind == gush.bunlock.KIND_NPM && p.integrity.is_empty() && !p.url.is_empty() && !under_default(p.url) { stamp.lockfile_version = 1 }
+        }
+    }
+    let text = render(g, proj, stamp, regs)
+    out.resolved = true
+    out.packages = g.pkgs.len()
+    out.fetched = g.fetched
+    out.warnings = g.warnings.clone()
+    if text != previous {
+        std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { .. } => fail WriteError { message: "could not write $lock_path" }
+        }
+        out.written = true
+    }
+    out
+}
+
+/// True when bun.lock records exactly the workspaces, dependencies, overrides and catalogs that
+/// package.json has now.
+pub fn in_sync(proj: Project, b: gush.bunlock.BunLock) -> bool {
+    if proj.manifests.len() != b.workspaces.len() { return false }
+    for m in proj.manifests {
+        let p = importer_pkg(m.0, m.1)
+        let found = false
+        for w in b.workspaces {
+            if w.folder != m.0 { continue }
+            found = true
+            let mine: Vec<str> = []
+            for d in p.deps { mine.push("${d.group} ${d.name} ${d.spec}") }
+            let theirs: Vec<str> = []
+            for d in w.deps { theirs.push("${d.0} ${d.1} ${d.2}") }
+            mine.sort()
+            theirs.sort()
+            if mine != theirs { return false }
+        }
+        if !found { return false }
+    }
+    let ov: Vec<str> = []
+    for o in proj.overrides { ov.push("${o.0} ${o.1}") }
+    let ov_old: Vec<str> = []
+    for o in b.overrides { ov_old.push("${o.0} ${o.1}") }
+    ov.sort()
+    ov_old.sort()
+    if ov != ov_old { return false }
+    let cat: Vec<str> = []
+    for e in proj.catalogs.entries { cat.push("${e.0} ${e.1} ${e.2}") }
+    let cat_old: Vec<str> = []
+    for e in b.catalogs { cat_old.push("${e.0} ${e.1} ${e.2}") }
+    cat.sort()
+    cat_old.sort()
+    cat == cat_old
+}
