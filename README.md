@@ -149,6 +149,34 @@ only inside one package's tree (`"debug": { "ms": "2.1.3" }`), only for some ver
 npm, an override that contradicts one of the project's direct dependencies is refused, and the
 lockfile keeps each package's declared ranges while the tree uses the overridden versions.
 
+## Peer dependencies, engines and release age
+
+When Gush resolves, it handles peer dependencies like npm 7+: a package's required peers are
+placed along with it, preferring the version the package that asked for it wants, and a peer in
+the way is replaced (or moved down next to its users) when everything using it allows. A conflict
+that can't be resolved fails with npm's `ERESOLVE` report (who needs what, what was found)
+when it concerns the project's own dependencies, and is a warning otherwise.
+
+```sh
+gush install --legacy-peer-deps    # npm 6: don't install or check peers
+gush install --strict-peer-deps    # fail on every peer conflict, not only the project's
+gush install --force               # turn peer conflicts and engine mismatches into warnings
+gush install --engine-strict       # fail when engines.node excludes the running Node
+gush install --before=2025-06-01   # only versions published by that date
+gush install --min-release-age=3d  # only versions at least 3 days old (a bare number is days)
+gush install --prefer-offline      # resolve from cached metadata without revalidating it
+```
+
+The same settings are read from `.npmrc` (`legacy-peer-deps`, `strict-peer-deps`, `force`,
+`engine-strict`, `before`, `min-release-age`, `min-release-age-exclude[]`, `prefer-offline`) and
+`npm_config_*` variables. Release-age limits set for other package managers apply too:
+`minimumReleaseAge` (minutes) and `minimumReleaseAgeExclude` in `pnpm-workspace.yaml`,
+`[install] minimumReleaseAge` (seconds) and `minimumReleaseAgeExcludes` in `bunfig.toml`, and
+`npmMinimalAgeGate` with `npmPreapprovedPackages` in `.yarnrc.yml`; the strictest one wins.
+Like npm, Gush prefers versions whose `engines.node` suits the running Node, warns with
+`EBADENGINE` about packages that don't, and prints `deprecated` notices for packages it newly
+resolves.
+
 ## Bun projects
 
 In a project with `bun.lock` and no `package-lock.json` (or with `"packageManager": "bun@…"` and

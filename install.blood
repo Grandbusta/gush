@@ -4,6 +4,8 @@ namespace gush.install
 pub struct Options {
     /// The project folder (where `package-lock.json` lives).
     pub dir: str = "."
+    /// Peer, engine and release-age settings from the command line (resolving only).
+    pub resolve: gush.policy.Flags = gush.policy.Flags {}
     pub omit_dev: bool = false
     pub omit_optional: bool = false
     pub ignore_scripts: bool = false

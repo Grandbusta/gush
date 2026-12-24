@@ -59,6 +59,8 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
     fields.push("${q("version")}: ${q(n.version)}")
     if !n.resolved.is_empty() { fields.push("${q("resolved")}: ${q(n.resolved)}") }
     if !n.integrity.is_empty() { fields.push("${q("integrity")}: ${q(n.integrity)}") }
+    if !n.deprecated.is_empty() { fields.push("${q("deprecated")}: ${q(n.deprecated)}") }
+    if n.extraneous { fields.push("${q("extraneous")}: true") }
     if n.dev { fields.push("${q("dev")}: true") }
     if n.in_bundle { fields.push("${q("inBundle")}: true") }
     if n.optional { fields.push("${q("optional")}: true") }

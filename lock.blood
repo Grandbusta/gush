@@ -38,6 +38,10 @@ pub struct Entry {
     pub bin_dir: str = ""
     /// Yarn 2+: a patch to apply (relative to the project), from a `patch:` resolution.
     pub patch_file: str = ""
+    /// `engines.node`, when the lockfile records it.
+    pub engine_node: str = ""
+    /// The registry's deprecation message, when npm recorded one.
+    pub deprecated: str = ""
 }
 
 /// A parsed lockfile.
@@ -138,6 +142,10 @@ priv fn parse_cursor(text: [u8]) -> Lock fails { std.json.Bad, LockError } {
         }
         if v.opt_field("libc")? is .Some(l) {
             read_strs(l, mut e.libc)?
+        }
+        e.deprecated = v.str_or("deprecated", "")?
+        if v.opt_field("engines")? is .Some(en) {
+            if en.kind()? == std.json.Kind.Object { e.engine_node = en.str_or("node", "")? }
         }
         for group in ["dependencies", "optionalDependencies", "peerDependencies"] {
             if v.opt_field(group)? is .Some(d) {
