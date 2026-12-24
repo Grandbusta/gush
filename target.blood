@@ -137,3 +137,23 @@ test "flags win over the project" {
     let p = env_patch(Target { os: "linux", cpu: "x64" })
     assert p.len() == 2
 }
+
+test "the installer follows the target" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        assert gush.install.node_platform() == gush.install.host_platform()
+        assert gush.install.cross_target() == ""
+        std.sys.Env.Test.set("GUSH_TARGET_OS", "linux")
+        std.sys.Env.Test.set("GUSH_TARGET_CPU", "x64")
+        assert gush.install.node_platform() == "linux"
+        assert gush.install.node_arch() == "x64"
+        if gush.install.host_platform() != "linux" {
+            assert gush.install.node_libc() == "glibc"
+            assert gush.install.cross_target().contains("linux/x64")
+        }
+        std.sys.Env.Test.set("GUSH_TARGET_LIBC", "musl")
+        assert gush.install.node_libc() == "musl"
+        std.sys.Env.Test.set("GUSH_TARGET_OS", "${gush.install.host_platform()},linux")
+        std.sys.Env.Test.set("GUSH_TARGET_CPU", "${gush.install.host_arch()},x64")
+        assert gush.install.cross_target() == ""
+    }
+}

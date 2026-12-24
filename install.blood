@@ -279,7 +279,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let node_id = node_identity()
     let node_changed = !o.ignore_scripts && !old_node.is_empty() && old_node != node_id
     let redo = rebuild_paths(o, wants, node_changed)
-    if node_changed && !redo.is_empty() { sum.warnings.push("Node.js changed since the last install: building ${redo.len()} packages again") }
+    if node_changed && !redo.is_empty() { sum.warnings.push("Node.js changed since the last install: setting up ${redo.len()} packages with install scripts again") }
     let to_add: Vec<Want> = []
     for w in wants {
         let same = (old.lookup(w.entry.path) ?? "") == w.key

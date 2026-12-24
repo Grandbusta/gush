@@ -74,9 +74,31 @@ gush x cowsay@1.5.0 hi       # or install it once into a cache and run it, like 
 gush ci --omit=dev           # production install
 gush ci --ignore-scripts     # don't run install scripts
 gush ci -C path/to/app       # install another folder
-gush store status            # how many packages the store holds
-gush store prune             # delete the store (it refills on the next install)
+gush ci --os=linux --cpu=x64 # node_modules for another platform (e.g. a Linux container)
+gush rebuild                 # run install scripts again (or: gush rebuild bufferutil)
+gush add -g cowsay           # global packages; commands go in ~/.gush/bin (ls -g, remove -g, bin -g)
+gush link                    # in a package folder: make it linkable; then in a project:
+gush link my-lib             # node_modules/my-lib -> that folder (gush unlink my-lib undoes it)
+gush store status            # what the store holds, used and unused by installed projects
+gush store prune             # delete what no installed project uses (--all: the whole store)
+gush store verify            # find damaged store entries and delete them (refetched next time)
 ```
+
+Store housekeeping: every install records which store entries its project uses (in
+`~/.gush/projects`), so `gush store prune` deletes only entries that no project still
+installed on this machine uses, like `pnpm store prune`; projects whose `node_modules` is gone
+are forgotten. Installs and prunes take a lock on the store, so a prune waits for running
+installs. Each unpacked package keeps a list of its files (size and hash), which
+`gush store verify` checks.
+
+Install scripts: when Node.js changes (another version, or another binary), the next install
+places packages with install scripts afresh and runs their scripts again, or reuses a build
+already made for that Node. Installing for another platform (`--os`, `--cpu`, `--libc`, or
+`supportedArchitectures` in pnpm-workspace.yaml, package.json `pnpm`, or .yarnrc.yml) never
+runs install scripts.
+
+Links: like npm, a later `gush install` undoes `gush link`: a linked package that isn't in the
+lockfile is removed, and one that is gets the locked version back.
 
 Gush writes a standard `package-lock.json` (v3) that npm reads as its own: on the test
 projects below, the lockfile Gush resolves matches npm's entry for entry, `npm ls` reports no
