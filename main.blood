@@ -13,6 +13,11 @@ const HELP: str = """
       gush remove <pkg>...     Remove packages (also: rm, uninstall)
       gush update [<pkg>...]   Move packages to the newest versions their ranges allow
       gush ci [options]        Install exactly what package-lock.json says, never changing it
+      gush run [<script>]      Run a package.json script with its pre/post scripts, or list them
+                               (also just: gush <script>; arguments after the name go to it)
+      gush exec <cmd> [args]   Run a command from node_modules/.bin, or install it once into
+                               a cache and run it, like npx (also: gush x; -p <pkg> to name
+                               the package)
       gush store path          Print where the shared store lives
       gush store status        Show how many packages the store holds
       gush store prune         Delete the whole store (it refills on the next install)
@@ -38,11 +43,28 @@ pub struct Args {
     pub sub: str = ""
     /// Every positional argument after the command.
     pub packages: Vec<str> = []
+    /// For run/exec: the script or command, and everything after it, untouched.
+    pub target: str = ""
+    pub passthrough: Vec<str> = []
+    /// `gush <script>` without `run`.
+    pub implicit_run: bool = false
+    pub if_present: bool = false
+    pub silent: bool = false
+    /// `exec -p <spec>`.
+    pub exec_package: str = ""
     pub group: str = "dependencies"
     pub exact: bool = false
     pub install: gush.install.Options = gush.install.Options {}
     pub verbose: bool = false
     pub error: str = ""
+}
+
+/// Gush's own command names (anything else is taken as a script name).
+pub fn is_command(t: str) -> bool {
+    for c in ["ci", "clean-install", "ic", "install", "i", "add", "a", "remove", "rm", "uninstall", "un", "r", "update", "up", "upgrade", "store", "run", "run-script", "exec", "x", "dlx", "help", "version"] {
+        if c == t { return true }
+    }
+    false
 }
 
 /// Turns argv (without the program name) into [[Args]].
@@ -52,6 +74,31 @@ pub fn parse_args(argv: [str]) -> Args {
     while i < argv.len() {
         let t = argv[i].clone()
         i += 1
+        // run/exec: everything after the script or command belongs to it.
+        if !a.target.is_empty() {
+            if a.passthrough.is_empty() && t == "--" { continue }
+            a.passthrough.push(t)
+            continue
+        }
+        let runner = a.command == "run" || a.command == "exec" || a.command == "x" || a.command == "dlx"
+        if runner && t == "--if-present" {
+            a.if_present = true
+            continue
+        }
+        if runner && (t == "--silent" || t == "-s") {
+            a.silent = true
+            continue
+        }
+        if runner && (t == "-p" || t == "--package") {
+            if i >= argv.len() { a.error = "$t needs a package"; return a }
+            a.exec_package = argv[i].clone()
+            i += 1
+            continue
+        }
+        if runner && !t.starts_with("-") {
+            a.target = t
+            continue
+        }
         if t == "--omit=dev" || t == "--production" || t == "--prod" {
             a.install.omit_dev = true
         } else if t == "--omit=optional" || t == "--no-optional" {
@@ -86,7 +133,14 @@ pub fn parse_args(argv: [str]) -> Args {
             a.error = "unknown option $t"
             return a
         } else if a.command.is_empty() {
-            a.command = t
+            if is_command(t) {
+                a.command = t
+            } else {
+                // `gush dev` = `gush run dev`.
+                a.command = "run"
+                a.target = t
+                a.implicit_run = true
+            }
         } else {
             if a.sub.is_empty() { a.sub = t.clone() }
             a.packages.push(t)
@@ -96,6 +150,8 @@ pub fn parse_args(argv: [str]) -> Args {
     if a.command == "i" || a.command == "add" || a.command == "a" { a.command = "install" }
     if a.command == "rm" || a.command == "uninstall" || a.command == "un" || a.command == "r" { a.command = "remove" }
     if a.command == "up" || a.command == "upgrade" { a.command = "update" }
+    if a.command == "x" || a.command == "dlx" { a.command = "exec" }
+    if a.command == "exec" && a.target.is_empty() && a.error.is_empty() { a.error = "exec needs a command to run" }
     if a.command == "remove" && a.packages.is_empty() { a.error = "remove needs package names" }
     if a.command == "ci" && !a.packages.is_empty() { a.error = "ci takes no package names (use gush install <pkg>)" }
     a
@@ -116,6 +172,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         return 0
     }
     if a.command == "store" { return store_command(a.sub) }
+    if a.command == "run" || a.command == "run-script" { return run_command(a) }
+    if a.command == "exec" {
+        // Installing a missing command needs the network, so this lives in main.
+        let code = try {
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), gush.store.Sys } {
+                gush.run.exec(a.install.dir, a.exec_package, a.target, a.passthrough)?
+            }
+        } catch {
+            gush.run.RunError { message, code } => {
+                std.sys.Stdio.eprintln("gush: $message")
+                code
+            }
+        }
+        return code
+    }
     if a.command != "ci" && a.command != "install" && a.command != "remove" && a.command != "update" {
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
@@ -167,6 +238,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             1
         }
     }
+}
+
+priv fn run_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let result = try {
+        let p = gush.run.find_project(a.install.dir)?
+        if a.target.is_empty() {
+            let _ = try std.sys.Stdio.write_out(gush.run.list(p))
+            0u8
+        } else {
+            if a.implicit_run && !gush.run.has_script(p.manifest, a.target) {
+                fail gush.run.RunError { message: "unknown command or script \"${a.target}\" (run `gush --help`, or `gush run` to list scripts)", code: 2 }
+            }
+            gush.run.run_script(p, a.target, a.passthrough, a.if_present, a.silent)?
+        }
+    } catch {
+        gush.run.RunError { message, code } => {
+            std.sys.Stdio.eprintln("gush: $message")
+            code
+        }
+    }
+    result
 }
 
 /// HTTP settings for registry downloads: keep plenty of connections alive (one host serves
@@ -290,6 +382,21 @@ test "install, add and remove commands" {
     assert !parse_args(["remove"]).error.is_empty()
     assert parse_args(["clean-install"]).command == "ci"
     assert parse_args(["store", "status"]).sub == "status"
+}
+
+test "run and exec keep their arguments" {
+    let a = parse_args(["run", "dev", "--port", "3000", "-C", "x"])
+    assert a.command == "run" && a.target == "dev"
+    assert a.passthrough == ["--port", "3000", "-C", "x"]
+    let b = parse_args(["run", "test", "--", "--watch"])
+    assert b.passthrough == ["--watch"]
+    let c = parse_args(["dev", "--host"])
+    assert c.command == "run" && c.implicit_run && c.target == "dev" && c.passthrough == ["--host"]
+    let d = parse_args(["x", "-p", "cowsay@1.5.0", "cowsay", "-f", "tux", "hi"])
+    assert d.command == "exec" && d.exec_package == "cowsay@1.5.0" && d.target == "cowsay"
+    assert d.passthrough == ["-f", "tux", "hi"]
+    assert !parse_args(["exec"]).error.is_empty()
+    assert parse_args(["run"]).target.is_empty()
 }
 
 test "rejects unknown flags" {

@@ -1,0 +1,304 @@
+namespace gush.run
+
+/// A script or command that can't start, with a message for the user.
+@derive(Show)
+pub struct RunError {
+    pub message: str
+    /// The exit status to end with.
+    pub code: u8 = 1
+}
+
+/// The project a command runs for: its folder and package.json.
+pub struct Project {
+    pub dir: str
+    pub manifest: Vec<u8>
+    pub name: str = ""
+    pub version: str = ""
+}
+
+/// The nearest folder at or above `start` holding a package.json.
+pub fn find_project(start: str) -> Project needs { std.sys.Fs } fails { RunError } {
+    let here = std.sys.Fs.resolve(start) catch {
+        std.sys.IoError { .. } => fail RunError { message: "can't open $start" }
+    }
+    loop {
+        let pj = std.path.join(here, "package.json")
+        if std.sys.Fs.exists(pj) ?? false {
+            let text = std.sys.Fs.read(pj) catch {
+                std.sys.IoError { .. } => fail RunError { message: "can't read $pj" }
+            }
+            let c = std.json.Cursor.new(text)
+            let name = c.str_or("name", "") ?? ""
+            let version = c.str_or("version", "") ?? ""
+            return Project { dir: here, manifest: text, name, version }
+        }
+        let up = std.path.parent(here) ?? ""
+        if up.is_empty() || up == here { break }
+        here = up
+    }
+    fail RunError { message: "no package.json in $start or any folder above it" }
+}
+
+/// The `scripts` of a package.json, in order.
+pub fn scripts(manifest: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(s) = c.opt_field("scripts")? else { return out }
+        let it = s
+        while it.next_field()? is .Some(f) {
+            if f.value.kind()? == std.json.Kind.Str {
+                out.push((std.text.from_utf8_slice(f.key_raw) ?? "", f.value.as_str()?))
+            }
+        }
+    }
+    out
+}
+
+priv fn lookup(list: [(str, str)], name: str) -> str {
+    for p in list {
+        if p.0 == name { return p.1.clone() }
+    }
+    ""
+}
+
+/// True when package.json defines `name` in `scripts`.
+pub fn has_script(manifest: [u8], name: str) -> bool {
+    !lookup(scripts(manifest), name).is_empty()
+}
+
+/// `gush run` with no name: the scripts, as npm lists them.
+pub fn list(p: Project) -> str {
+    let all = scripts(p.manifest)
+    if all.is_empty() { return "${label(p)} has no scripts.\n" }
+    let out = "Scripts in ${label(p)} (run with `gush run <name>`):\n"
+    for s in all {
+        out.push("  ${s.0}\n    ${s.1}\n")
+    }
+    out
+}
+
+priv fn label(p: Project) -> str {
+    if p.name.is_empty() { "the project" } else if p.version.is_empty() { p.name.clone() } else { "${p.name}@${p.version}" }
+}
+
+/// Runs script `name` with `args` appended, between its `pre` and `post` scripts (npm's
+/// order, stopping at the first failure). Answers the exit status.
+pub fn run_script(p: Project, name: str, args: [str], if_present: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RunError } {
+    let all = scripts(p.manifest)
+    let body = lookup(all, name)
+    if body.is_empty() {
+        if if_present { return 0 }
+        let msg = "missing script: \"$name\" in ${label(p)}"
+        let names: Vec<str> = []
+        for s in all { names.push(s.0.clone()) }
+        let hint = if names.is_empty() { "" } else { "\nAvailable: ${std.text.join(names, ", ")}" }
+        fail RunError { message: "$msg$hint" }
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? p.dir.clone()
+    let steps: Vec<(str, str)> = []
+    let pre = lookup(all, "pre$name")
+    if !pre.is_empty() { steps.push(("pre$name", pre)) }
+    steps.push((name.clone(), with_args(body, args)))
+    let post = lookup(all, "post$name")
+    if !post.is_empty() { steps.push(("post$name", post)) }
+    for step in steps {
+        if !quiet { banner(p, step.0, step.1) }
+        let code = shell(p, step.0, step.1, cwd)?
+        if code != 0 { return code }
+    }
+    0
+}
+
+/// A script with extra arguments appended, each quoted for the shell.
+pub fn with_args(script: str, args: [str]) -> str {
+    let out = script.clone()
+    for a in args { out.push(" ${sh_quote(a)}") }
+    out
+}
+
+/// Single-quotes `s` for /bin/sh unless it is plainly safe.
+pub fn sh_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ',' || c == '+'
+        if !ok { safe = false }
+    }
+    if safe { return s.clone() }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+priv fn banner(p: Project, event: str, script: str) needs { std.sys.Stdio } {
+    // To stderr, so the script's own output stays clean for pipes.
+    let line = "\n> ${label(p)} $event\n> $script\n\n"
+    let _shown: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+}
+
+/// Every `node_modules/.bin` from `dir` up to the filesystem root, nearest first.
+pub fn bin_dirs(dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let here = dir.clone()
+    loop {
+        out.push(std.path.join(here, "node_modules/.bin"))
+        let up = std.path.parent(here) ?? ""
+        if up.is_empty() || up == here { break }
+        here = up
+    }
+    out
+}
+
+/// The PATH a script or command runs with: the project's bin folders, then the caller's PATH.
+pub fn script_path(dir: str, extra: [str]) -> str needs { std.sys.Env } {
+    let parts: Vec<str> = []
+    for e in extra { parts.push(e.clone()) }
+    for b in bin_dirs(dir) { parts.push(b.clone()) }
+    parts.push(std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    std.text.join(parts, ":")
+}
+
+/// Runs one script line through /bin/sh in the project folder with npm's environment,
+/// attached to this terminal. Answers its exit status (128 + signal when killed).
+priv fn shell(p: Project, event: str, script: str, init_cwd: str) -> u8 needs { std.sys.Env, std.sys.Process } fails { RunError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let words: Vec<str> = [
+        "/usr/bin/env",
+        "PATH=${script_path(p.dir, [])}",
+        "npm_lifecycle_event=$event",
+        "npm_lifecycle_script=$script",
+        "npm_package_name=${p.name}",
+        "npm_package_version=${p.version}",
+        "npm_package_json=${std.path.join(p.dir, "package.json")}",
+        "npm_command=run-script",
+        "npm_config_user_agent=gush/${gush.VERSION}",
+        "INIT_CWD=$init_cwd",
+        "/bin/sh", "-c", script.clone(),
+    ]
+    for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    launch(argv, p.dir)?
+}
+
+/// Runs a program attached to this terminal; answers its exit status.
+pub fn launch(move argv: Vec<std.bytes.Bytes>, cwd: str) -> u8 needs { std.sys.Process } fails { RunError } {
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.cwd = cwd.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = std.sys.run_raw_inherit(cmd, opts) catch {
+        std.sys.IoError { path, .. } => fail RunError { message: "could not start $path" }
+    }
+    match exit {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+}
+
+/// Runs `command` (a program on the augmented PATH) with `args` in `cwd`.
+pub fn run_bin(dir: str, extra_bins: [str], cwd: str, command: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Process } fails { RunError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let words: Vec<str> = ["/usr/bin/env", "PATH=${script_path(dir, extra_bins)}", "INIT_CWD=$cwd", "npm_config_user_agent=gush/${gush.VERSION}", command.clone()]
+    for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    launch(argv, cwd)?
+}
+
+/// The nearest local `node_modules/.bin/<name>` at or above `dir`, or empty.
+pub fn local_bin(dir: str, name: str) -> str needs { std.sys.Fs } {
+    for b in bin_dirs(dir) {
+        let candidate = std.path.join(b, name)
+        if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    }
+    ""
+}
+
+/// `gush exec`: runs `command` from the project's node_modules/.bin when it's there;
+/// otherwise installs the package (`pkg_spec`, default the command's name) once into a cache
+/// keyed by its version and runs its command from there, like npx.
+pub fn exec(start: str, pkg_spec: str, command: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { RunError } {
+    let cwd = std.sys.Fs.resolve(start) ?? start.clone()
+    let project_dir = match try find_project(cwd) {
+        .Ok(p) => p.dir
+        .Err(_) => cwd.clone()
+    }
+    let spec_given = !pkg_spec.is_empty()
+    let (cmd_name, cmd_version) = gush.project.split_spec(command)
+    if !spec_given && cmd_version.is_empty() {
+        if !local_bin(project_dir, cmd_name).is_empty() {
+            let none: Vec<str> = []
+            return run_bin(project_dir, none, cwd, cmd_name, args)?
+        }
+    }
+    // Install into the exec cache.
+    let (name, range) = if spec_given { gush.project.split_spec(pkg_spec) } else { (cmd_name.clone(), cmd_version.clone()) }
+    let regs = gush.registry.load_registries(project_dir)
+    let auth = gush.npmrc.load(project_dir)
+    let p = gush.registry.fetch(regs, auth, gush.registry.cache_dir(), name, std.sys.Clock.wall().ns) catch {
+        gush.registry.RegistryError { message } => fail RunError { message }
+    }
+    let version = p.pick(if range.is_empty() { "latest" } else { range })
+    if version.is_empty() { fail RunError { message: "no version of $name matches \"$range\"" } }
+    let dir = std.path.join(exec_root(), "${name.replace("/", "+")}@$version")
+    let bins_dir = std.path.join(dir, "node_modules/.bin")
+    if !(std.sys.Fs.exists(std.path.join(dir, "node_modules/.gush-state")) ?? false) {
+        let made = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let pj = "{\n  \"name\": \"gush-exec\",\n  \"private\": true,\n  \"dependencies\": {\n    ${gush.lockwrite.q(name)}: ${gush.lockwrite.q(version)}\n  }\n}\n"
+            std.sys.Fs.write_atomic(std.path.join(dir, "package.json"), std.bytes.of_str(pj))?
+        }
+        if made is .Err(_) { fail RunError { message: "can't create $dir" } }
+        let installed: Option<gush.add.Outcome> = try gush.add.run(gush.add.Request { opts: gush.install.Options { dir: dir.clone() } })
+        if installed.is_none() { fail RunError { message: "could not install $name@$version" } }
+    }
+    // Which command: the one asked for, else the package's only one.
+    let wanted = if spec_given { cmd_name.clone() } else { gush.lock.bare_name(name) }
+    let bin = if std.sys.Fs.exists(std.path.join(bins_dir, wanted)) ?? false { wanted } else {
+        let m = p.manifest(version) catch {
+            gush.registry.RegistryError { message } => fail RunError { message }
+        }
+        if m.bins.len() == 1 { m.bins[0].0.clone() } else if m.bins.is_empty() {
+            fail RunError { message: "$name@$version has no commands to run" }
+        } else {
+            let names: Vec<str> = []
+            for b in m.bins { names.push(b.0.clone()) }
+            fail RunError { message: "$name@$version has several commands (${std.text.join(names, ", ")}); pick one with `gush exec -p $name <command>`" }
+        }
+    }
+    run_bin(project_dir, [bins_dir], cwd, bin, args)?
+}
+
+/// Where `gush exec` keeps the packages it installs: `$GUSH_HOME/exec`, default `~/.gush/exec`.
+pub fn exec_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("GUSH_HOME") ?? ""
+    if !home.is_empty() { return std.path.join(home, "exec") }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".gush/exec")
+}
+
+test "quotes arguments for the shell" {
+    assert sh_quote("plain-arg") == "plain-arg"
+    assert sh_quote("--port=3000") == "--port=3000"
+    assert sh_quote("two words") == "'two words'"
+    assert sh_quote("it's") == "'it'\\''s'"
+    assert sh_quote("") == "''"
+    assert with_args("vite", ["--port", "3000", "a b"]) == "vite --port 3000 'a b'"
+}
+
+test "reads scripts in order" {
+    let pj = std.bytes.of_str(r#"{ "name": "x", "scripts": { "build": "tsc", "prebuild": "rm -rf dist", "dev": "vite" } }"#)
+    let s = scripts(pj)
+    assert s.len() == 3 && s[0].0 == "build" && s[2].1 == "vite"
+    assert has_script(pj, "dev")
+    assert !has_script(pj, "test")
+}
+
+test "bin folders walk up" {
+    let d = bin_dirs("/a/b")
+    assert d[0] == "/a/b/node_modules/.bin"
+    assert d[1] == "/a/node_modules/.bin"
+}

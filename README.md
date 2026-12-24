@@ -1,18 +1,20 @@
 # Gush
 
-**Fast npm installs from a shared store.** Gush is a drop-in `npm ci`: it installs exactly what
-your `package-lock.json` says, but downloads each package once per machine, clones it into
-`node_modules` instead of copying, and only touches what changed since the last install.
+**Fast npm installs from a shared store.** Gush installs, adds and removes packages like npm
+and writes the same `package-lock.json`, but downloads each package once per machine, clones
+it into `node_modules` instead of copying, and only touches what changed since the last
+install. With a warm cache it's 14–27× faster than npm, 7–11× faster than pnpm and 3–16×
+faster than bun, and a second project costs about 10 MB of disk instead of 500.
 
-It's written in [Blood](https://github.com/anomalyco/blood) and ships as a single ~2.3 MB binary.
+It's written in [Blood](https://github.com/anomalyco/blood) and ships as a single ~2.8 MB binary.
 It's a community project and not affiliated with Anomaly.
 
 ```console
-$ gush ci
-Installed 406 packages in 268ms: 406 from store, 114 skipped for other platforms
+$ gush install
+Installed 403 packages in 284ms: 403 from store, 117 skipped for other platforms
 
-$ gush ci
-Already up to date: 406 packages (2ms)
+$ gush install
+Already up to date: 403 packages (2ms)
 ```
 
 > **Status: early.** Gush installs real projects (Next.js, Vite, esbuild, sharp, npm
@@ -20,31 +22,87 @@ Already up to date: 406 packages (2ms)
 
 ## Benchmarks
 
-On an Apple Silicon Mac, best of 3 runs. Every tool got its own empty cache, so nothing was
-shared between tools. The "cold" rows depend mostly on network speed, and the network here was slow.
+Measured on an Apple Silicon Mac (Node 20.19) against npm 10.8, Yarn 1.22, pnpm 10.20 and
+bun 1.2, each with its own empty cache. Warm and no-op numbers are the best of 3 runs; cold
+numbers are a single run.
 
-**Next.js app** (406 packages: next, react, sharp, eslint, vitest, tailwind, typescript…)
+### Where Gush is faster
 
-| | npm 10.8 | pnpm 10.20 | bun 1.2.20 | **gush 0.1** |
-|---|---:|---:|---:|---:|
-| Warm cache, no `node_modules` | 3,985 ms | 1,878 ms | 838 ms | **268 ms** |
-| Nothing changed | 5,049 ms (`ci`) / 408 ms (`install`) | 311 ms | 34 ms | **20 ms** |
-| Cold (download everything) | 65 s | 70 s | 59–74 s* | **54–62 s*** |
+**Reinstalling with a warm cache** (a fresh `node_modules`, packages already downloaded:
+CI with a cache, a new git worktree, switching branches) and **installs where nothing changed**.
+That's most installs a developer runs in a day.
+
+**Next.js app** (403 packages: next, react, sharp, eslint, vitest, tailwind, typescript…)
+
+| | npm | Yarn | pnpm | bun | **Gush** |
+|---|---:|---:|---:|---:|---:|
+| Warm cache, fresh `node_modules` | 3,982 ms | 3,257 ms | 1,898 ms | 911 ms | **284 ms** |
+| Nothing changed | 368 ms | 155 ms | 292 ms | 31 ms | **21 ms** |
+| Cold (download everything) | 82.9 s | 264.0 s | 53.4 s | 55.3 s | **48.2 s** |
 
 **Small app** (85 packages: express, lodash, chalk, typescript, esbuild, vite)
 
-| | npm | pnpm | bun | **gush** |
-|---|---:|---:|---:|---:|
-| Warm cache, no `node_modules` | 906 ms | 439 ms | 545 ms | **36 ms** |
-| Nothing changed | 988 ms (`ci`) / 196 ms (`install`) | 216 ms | 24 ms | **18 ms** |
-| Cold | 8.0 s | 11.3 s | 10.9 s* (median of 5) | 11.1 s* (median of 5) |
+| | npm | Yarn | pnpm | bun | **Gush** |
+|---|---:|---:|---:|---:|---:|
+| Warm cache, fresh `node_modules` | 948 ms | 1,418 ms | 401 ms | 562 ms | **35 ms** |
+| Nothing changed | 191 ms | 120 ms | 212 ms | 23 ms | **18 ms** |
+| Cold (download everything) | 13.8 s | 82.3 s | **8.6 s** | 11.3 s | 13.3 s |
 
-Commands: `npm ci`, `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`, `gush ci`.
-Cold installs are limited by bandwidth here (curl alone needs about as long to fetch the same
-tarballs), and the network varied between sessions: the rows marked * were measured back to back
-in a later, slower session than the npm and pnpm numbers. Gush downloads with a pool of
-workers, each unpacking its package into the store as soon as it arrives, so a slow file
-never holds up the rest.
+### How many times faster
+
+| Gush vs | Warm cache (Next.js / small) | Nothing changed (Next.js / small) | Cold (Next.js / small) |
+|---|---:|---:|---:|
+| **npm** | **14× / 27×** | **18× / 11×** | 1.7× / 1.0× |
+| **Yarn** | **11× / 41×** | **7× / 7×** | 5.5× / 6.2× |
+| **pnpm** | **6.7× / 11×** | **14× / 12×** | 1.1× / 0.65× |
+| **bun** | **3.2× / 16×** | 1.5× / 1.3× | 1.1× / 0.85× |
+
+Below 1× means that tool was faster.
+
+### How close bun gets
+
+bun is the closest competitor. With a warm cache Gush is still 3–16× faster, mostly because
+it caches what install scripts build (esbuild, sharp) and clones whole package folders in
+parallel. When nothing changed, both finish in a few tens of milliseconds, too fast to
+notice either way. On cold installs the two trade places: Gush was ahead on the large app,
+bun and pnpm on the small one.
+
+### Where it isn't faster (yet)
+
+Cold installs are mostly a test of your network, not the tool: on this connection curl
+alone needed about as long to fetch the same tarballs, and results swing between runs. Gush
+is in the same range as npm, pnpm and bun there; Yarn 1 is several times slower because it
+downloads with less parallelism. Resolving a brand-new `package.json` (no lockfile yet) is
+also network-bound and takes about as long as npm.
+
+### Disk space: one copy per machine, like pnpm
+
+Gush keeps a single shared store (`~/.gush/store`) and clones packages into each project's
+`node_modules` instead of copying them. Installing the Next.js app into **three separate
+projects**:
+
+| | npm | Yarn | pnpm | bun | **Gush** |
+|---|---:|---:|---:|---:|---:|
+| Disk used for 3 projects | 1.59 GB | 1.6 GB | 43–63 MB | ~30 MB | **~30 MB** |
+
+npm and Yarn copy every file into every project (about 530 MB each). Gush, like pnpm,
+downloads each package once per machine and shares it, so another project costs about
+10 MB. What Gush shares with pnpm, and where it differs:
+
+- **One download per machine:** a package already in the store is never downloaded again,
+  for any project, so reinstalls work offline.
+- **Cached builds, like pnpm's side-effects cache:** the results of install scripts are kept
+  in the store and reused.
+- **Safer sharing than hard links:** pnpm hard-links files, so editing one in `node_modules`
+  changes it in every project. Gush's APFS clones share disk blocks until written, so an edit
+  stays in that project.
+- **npm's layout:** `node_modules` looks exactly like npm's, so tools that expect npm work
+  unchanged (pnpm's stricter symlinked layout occasionally needs workarounds).
+
+Commands: `npm ci`, `yarn install --frozen-lockfile`, `pnpm install --frozen-lockfile`,
+`bun install --frozen-lockfile`, `gush ci`; "nothing changed" uses `npm install` for npm.
+Yarn's lockfile was created by Yarn itself (it can't import npm's v3 lockfile), so its
+versions can differ slightly from the others'.
 
 ## Install
 
@@ -73,6 +131,10 @@ gush add user/repo#v2        # GitHub (also github:, gitlab:, bitbucket:, git+ht
 gush add ../my-lib           # a local folder (symlinked, like npm)
 gush add ./pkg-1.0.0.tgz     # a local tarball, or a tarball URL
 gush ci                      # install exactly what package-lock.json says; never changes it
+gush run build               # run a package.json script (with prebuild/postbuild), or just: gush build
+gush run                     # list the scripts
+gush x tsc --noEmit          # run a command from node_modules/.bin
+gush x cowsay@1.5.0 hi       # or install it once into a cache and run it, like npx
 gush ci --omit=dev           # production install
 gush ci --ignore-scripts     # don't run install scripts
 gush ci -C path/to/app       # install another folder
