@@ -30,7 +30,9 @@ priv fn entry(n: gush.resolve.Node, workspaces: [str], depth: u64) -> str {
         return object(fields, depth)
     }
     if n.source {
-        if !n.name.is_empty() { fields.push("${q("name")}: ${q(n.name)}") }
+        // npm names a folder entry only when the package name differs from the folder's.
+        let folder = std.path.file_name(n.path) ?? ""
+        if !n.name.is_empty() && (n.path.is_empty() || n.name != folder) { fields.push("${q("name")}: ${q(n.name)}") }
         if !n.version.is_empty() { fields.push("${q("version")}: ${q(n.version)}") }
         if n.path.is_empty() && !workspaces.is_empty() {
             let items: Vec<str> = []

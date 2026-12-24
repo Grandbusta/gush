@@ -25,6 +25,8 @@ pub struct Node {
     pub link: bool = false
     /// The project or one of its workspaces.
     pub source: bool = false
+    /// A `file:` link target: listed in the lockfile, its dependencies left alone (as npm does).
+    pub inert: bool = false
     pub deps: Vec<(str, str)> = []
     pub dev_deps: Vec<(str, str)> = []
     pub optional_deps: Vec<(str, str)> = []
@@ -56,6 +58,10 @@ pub struct Tree {
     pub warnings: Vec<str> = []
     /// How many packuments were fetched.
     pub fetched: u64 = 0
+    /// The project folder, the store and a scratch folder, for git/file/URL sources.
+    pub dir: str = ""
+    pub store: str = ""
+    pub scratch: str = ""
 }
 
 /// A resolution that cannot complete.
@@ -147,8 +153,8 @@ pub struct Input {
 /// Builds the dependency tree npm would build: each package as high in node_modules as it
 /// can go without clashing, nested under its dependent when an incompatible version already
 /// occupies the spot. Locked versions that still satisfy their ranges are kept.
-pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
-    let t = Tree { workspaces: input.workspace_globs.clone() }
+pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
+    let t = Tree { workspaces: input.workspace_globs.clone(), dir: input.dir.clone(), store: gush.store.root(), scratch: gush.add.scratch_dir() }
     let regs = gush.registry.load_registries(input.dir)
     let auth = gush.npmrc.load(input.dir)
     let packs: Map<str, gush.registry.Packument> = Map.new()
@@ -209,7 +215,7 @@ pub fn resolve(input: Input) -> Tree needs { http.Client, std.sys.Fs, std.sys.En
         }
         let i = queue.swap_remove(best) ?? 0
         let n = t.nodes[i].clone()
-        if n.link { continue }
+        if n.link || n.inert { continue }
         for r in requests_of(n, i) {
             let placed = place(mut t, r, input.old, old_by_name, old_by_path, regs, auth, mut packs, mut failed)?
             if placed is .Some(j) {
@@ -274,7 +280,7 @@ priv fn want_metadata(t: Tree, i: u64, old: [gush.lock.Entry], old_by_name: Map<
 }
 
 /// Fetches packuments in parallel; failures are remembered by name.
-priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, names: [str], mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+priv fn fetch_all(regs: gush.registry.Registries, auth: gush.npmrc.Auth, names: [str], mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } {
     if names.is_empty() { return }
     let cache = gush.registry.cache_dir()
     let now = std.sys.Clock.wall().ns
@@ -325,7 +331,7 @@ priv fn zero() -> gush.semver.Version {
     gush.semver.Version { major: 0, minor: 0, patch: 0 }
 }
 
-priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { ResolveError } {
+priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec<u64>>, by_path: Map<str, u64>, regs: gush.registry.Registries, auth: gush.npmrc.Auth, mut packs: Map<str, gush.registry.Packument>, mut failed: Map<str, str>) -> Option<u64> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { ResolveError } {
     let from = t.nodes[r.from].clone()
     let (real, range) = unalias(r.name, r.spec)
     let existing = t.find(from.path, r.name)
@@ -349,16 +355,23 @@ priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec
         return .None
     }
 
-    // Non-registry specs: keep whatever the lockfile had for them.
+    // Git, file and URL specs.
     if !registry_spec(range) {
-        if by_path.lookup(path) is .Some(oi) {
-            let n = node_from_entry(old[oi], path, r.name)
-            let j = t.add(n)
-            t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
-            return .Some(j)
+        let old_entry: Option<gush.lock.Entry> = match by_path.lookup(path) {
+            .Some(oi) => .Some(old[oi].clone())
+            .None => .None
         }
-        if r.kind == Kind.Optional { return .None }
-        fail ResolveError { message: "${from.name} depends on ${r.name}@${r.spec}; gush can't install git, file or URL dependencies yet" }
+        let placed = try place_source(mut t, r, from, path, old_entry)
+        match move placed {
+            .Ok(j) => return .Some(j)
+            .Err(e) => {
+                if r.kind == Kind.Optional {
+                    t.warnings.push("skipped optional ${r.name}: ${e.message}")
+                    return .None
+                }
+                fail ResolveError { message: "${r.name} (${r.spec}): ${e.message}" }
+            }
+        }
     }
 
     // A locked version that still fits wins: the same spot first, then any spot.
@@ -423,6 +436,107 @@ priv fn place(mut t: Tree, r: Req, old: [gush.lock.Entry], by_name: Map<str, Vec
     let j = t.add(n)
     t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
     .Some(j)
+}
+
+/// Places a git, file or URL dependency. A locked entry for the same source is kept (so a
+/// git dependency stays on its commit until `gush update`).
+priv fn place_source(mut t: Tree, r: Req, from: Node, path: str, old_entry: Option<gush.lock.Entry>) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
+    let spec = r.spec.trim()
+    let k = gush.sources.kind(spec)
+    // Relative paths are relative to the package.json that declares them.
+    let base_dir = if from.path.is_empty() { t.dir.clone() } else { std.path.join(t.dir, from.path) }
+    match k {
+        .Dir => {
+            let rel_decl = gush.sources.strip_file(spec)
+            let target_abs = std.path.normalize(std.path.join(base_dir, rel_decl))
+            let target_rel = std.path.relative(std.path.normalize(t.dir), target_abs)
+            let text = std.sys.Fs.read(std.path.join(target_abs, "package.json")) catch {
+                std.sys.IoError { .. } => fail gush.sources.SourceError { message: "no package.json in $target_abs" }
+            }
+            let pj: Vec<gush.unpack.File> = [gush.unpack.File { path: "package.json", executable: false, data: text }]
+            let m = gush.sources.manifest_of(pj, r.name)?
+            let j = t.add(Node {
+                path: path.clone(), name: r.name.clone(), pkg_name: m.name.clone(), version: m.version.clone(),
+                resolved: target_rel.clone(), link: true, bins: m.bins.clone(),
+            })
+            if !t.by_path.contains(target_rel) {
+                let _ = t.add(Node {
+                    path: target_rel.clone(), name: m.name.clone(), pkg_name: m.name.clone(), version: m.version.clone(),
+                    deps: m.deps.clone(), optional_deps: m.optional_deps.clone(), peer_deps: m.peer_deps.clone(),
+                    peer_optional: m.peer_optional.clone(), bins: m.bins.clone(), source: true, inert: true,
+                })
+            }
+            t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+            j
+        }
+        .File => {
+            let rel_decl = gush.sources.strip_file(spec)
+            let abs = std.path.normalize(std.path.join(base_dir, rel_decl))
+            let rel = std.path.relative(std.path.normalize(t.dir), abs)
+            let data = std.sys.Fs.read(abs) catch {
+                std.sys.IoError { .. } => fail gush.sources.SourceError { message: "can't read $abs" }
+            }
+            let integ = gush.sources.sri(data)
+            if old_entry is .Some(e) {
+                if e.integrity == integ { return add_edge(mut t, r, node_from_entry(e, path, r.name)) }
+            }
+            let files = gush.unpack.read_tgz(data) catch {
+                gush.unpack.UnpackError { reason } => fail gush.sources.SourceError { message: "$abs: $reason" }
+            }
+            let m = gush.sources.manifest_of(files, r.name)?
+            add_edge(mut t, r, manifest_node(m, path, r.name, "file:$rel", integ))
+        }
+        .Url => {
+            if old_entry is .Some(e) {
+                if e.resolved == spec && !e.integrity.is_empty() { return add_edge(mut t, r, node_from_entry(e, path, r.name)) }
+            }
+            let got = gush.fetch.get_one(spec, "")
+            let data = match move got {
+                .Ok(b) => b
+                .Err(e) => fail gush.sources.SourceError { message: "could not download it: ${e.reason}" }
+            }
+            let integ = gush.sources.sri(data)
+            let files = gush.unpack.read_tgz(data) catch {
+                gush.unpack.UnpackError { reason } => fail gush.sources.SourceError { message: reason }
+            }
+            let m = gush.sources.manifest_of(files, r.name)?
+            let integrity = gush.integrity.parse(integ) catch {
+                gush.integrity.BadIntegrity { .. } => fail gush.sources.SourceError { message: "bad hash" }
+            }
+            let _stored: Option<()> = try gush.store.put(t.store, integrity.store_key(), files, std.sys.Clock.now())
+            add_edge(mut t, r, manifest_node(m, path, r.name, spec, integ))
+        }
+        .Git => {
+            let g = gush.sources.parse_git(spec)?
+            if old_entry is .Some(e) {
+                if e.resolved.starts_with("${g.resolved_base}#") {
+                    let _m = gush.add.git_to_store(e.resolved, t.store, t.scratch)?
+                    return add_edge(mut t, r, node_from_entry(e, path, r.name))
+                }
+            }
+            let sha = gush.sources.resolve_commit(g)?
+            let resolved = gush.sources.resolved_of(g, sha)
+            let m = gush.add.git_to_store(resolved, t.store, t.scratch)?
+            add_edge(mut t, r, manifest_node(m, path, r.name, resolved, ""))
+        }
+        .Registry => fail gush.sources.SourceError { message: "not a git, file or URL dependency" }
+    }
+}
+
+priv fn add_edge(mut t: Tree, r: Req, move n: Node) -> u64 {
+    let j = t.add(n)
+    t.edges.push(Edge { from: r.from, to: j, kind: r.kind })
+    j
+}
+
+priv fn manifest_node(m: gush.registry.Manifest, path: str, name: str, resolved: str, integrity: str) -> Node {
+    Node {
+        path: path.clone(), name: name.clone(), pkg_name: m.name.clone(), version: m.version.clone(),
+        resolved: resolved.clone(), integrity: integrity.clone(),
+        deps: m.deps.clone(), optional_deps: m.optional_deps.clone(), peer_deps: m.peer_deps.clone(),
+        peer_optional: m.peer_optional.clone(), bins: m.bins.clone(), os: m.os.clone(), cpu: m.cpu.clone(),
+        has_install_script: m.has_install_script,
+    }
 }
 
 /// Moves a new package deeper when, from its spot, it would see an incompatible version of

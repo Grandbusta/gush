@@ -109,6 +109,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let key = if e.link {
             "link:${e.resolved}"
+        } else if is_git_resolved(e.resolved) {
+            gush.sources.git_key(e.resolved)
         } else if !e.integrity.is_empty() {
             let i = gush.integrity.parse(e.integrity) catch {
                 gush.integrity.BadIntegrity { text } => fail InstallError { message: "${e.path}: unreadable integrity \"$text\"" }
@@ -118,7 +120,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             sum.warnings.push("${e.path} has no integrity hash in the lockfile; it is not verified")
             "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(e.resolved))[..])}"
         } else {
-            fail InstallError { message: "${e.path} comes from \"${e.resolved}\", which gush can't install yet (only registry tarballs and workspace links)" }
+            fail InstallError { message: "${e.path} comes from \"${e.resolved}\", which gush can't install (no integrity hash for a local file)" }
         }
         desired.insert(e.path.clone(), key.clone())
         wants.push(Want { entry: e.clone(), key })
@@ -182,6 +184,26 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
     }
 
+    // Git dependencies are fetched and packed into the store first (they need git or a
+    // GitHub tarball, and possibly a prepare script).
+    let scratch = gush.add.scratch_dir()
+    let git_done: Set<str> = []
+    for w in to_add {
+        if !is_git_resolved(w.entry.resolved) || git_done.contains(w.key) { continue }
+        let _ = git_done.insert(w.key.clone())
+        if gush.store.has(store, w.key) { continue }
+        let _m = gush.add.git_to_store(w.entry.resolved, store, scratch) catch {
+            gush.sources.SourceError { message } => {
+                if w.entry.optional {
+                    sum.warnings.push("skipped optional ${w.entry.name}: $message")
+                    continue
+                }
+                fail InstallError { message: "${w.entry.name} (${w.entry.resolved}): $message" }
+            }
+        }
+        sum.downloaded += 1
+    }
+
     // 3. One pool of workers does the downloads and the top-level placements. Each takes the
     //    next package: download it if the store lacks it, check its hash, unpack it into the
     //    store, and, if it sits directly in node_modules, clone it into place right away. The
@@ -215,6 +237,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             bins: w.entry.bins.clone(),
             store: store.clone(),
             salt,
+            base: o.dir.clone(),
             fetch: fetch_here,
             place_src: if place_here { src } else { "" },
             place_dst: if place_here { std.path.join(o.dir, w.entry.path) } else { "" },
@@ -504,6 +527,11 @@ pub fn registry_url(name: str, version: str) -> str {
     "https://registry.npmjs.org/$name/-/${gush.lock.bare_name(name)}-$version.tgz"
 }
 
+/// A lockfile `resolved` that names a git commit.
+pub fn is_git_resolved(resolved: str) -> bool {
+    resolved.starts_with("git+") || resolved.starts_with("git://") || resolved.starts_with("github:")
+}
+
 /// Node's name for this OS (`process.platform`).
 pub fn node_platform() -> str {
     match std.os.target() {
@@ -699,6 +727,8 @@ priv struct FetchJob {
     pub bins: Vec<(str, str)>
     pub store: str
     pub salt: u64
+    /// The project folder (`file:` tarballs are relative to it).
+    pub base: str = ""
     /// Download it (false: the store has it already).
     pub fetch: bool = true
     /// Clone it to `place_dst` afterwards (both empty: leave placing for later).
@@ -722,7 +752,16 @@ priv fn fetch_and_store(j: FetchJob, n: u64) -> FetchOutcome needs { http.Client
     if !j.fetch {
         return FetchOutcome { ok: true, place_code: place(Job { src: j.place_src.clone(), dst: j.place_dst.clone() }) }
     }
-    let got = gush.fetch.get_one(j.url, j.auth)
+    let got: Result<Vec<u8>, gush.fetch.FetchError> = if j.url.starts_with("file:") {
+        let rel: view str = j.url[5..]
+        let local = std.path.join(j.base, rel.to_owned())
+        match try std.sys.Fs.read(local) {
+            .Ok(b) => Result<Vec<u8>, gush.fetch.FetchError>.Ok(b)
+            .Err(_) => Result<Vec<u8>, gush.fetch.FetchError>.Err(gush.fetch.FetchError { url: local, reason: "file not found" })
+        }
+    } else {
+        gush.fetch.get_one(j.url, j.auth)
+    }
     let body = match move got {
         .Ok(b) => b
         .Err(e) => return FetchOutcome { reason: "could not download ${j.label} from ${e.url}: ${e.reason}" }

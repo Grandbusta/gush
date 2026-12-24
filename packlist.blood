@@ -1,0 +1,279 @@
+namespace gush.packlist
+
+/// Picks the files `npm pack` would publish from a package folder's files (paths relative
+/// to the package root): the `files` list when package.json has one, else everything not
+/// ignored by `.npmignore` (or `.gitignore`) and npm's defaults. package.json, README and
+/// LICENSE always go in; node_modules and VCS folders never do.
+pub fn select(move files: Vec<gush.unpack.File>) -> Vec<gush.unpack.File> {
+    let manifest: Vec<u8> = []
+    let npmignore = ""
+    let gitignore = ""
+    for f in files {
+        if f.path == "package.json" { manifest = f.data.clone() }
+        if f.path == ".npmignore" { npmignore = std.text.from_utf8_slice(f.data) ?? "" }
+        if f.path == ".gitignore" { gitignore = std.text.from_utf8_slice(f.data) ?? "" }
+    }
+    let listed = files_field(manifest)
+    let keep_always = always_files(manifest)
+    let rules = parse_ignore(if npmignore.is_empty() { gitignore } else { npmignore })
+    let out: Vec<gush.unpack.File> = []
+    for f in move files {
+        if never(f.path) { continue }
+        let keep = if is_always(f.path, keep_always) {
+            true
+        } else if !listed.is_empty() {
+            in_files(f.path, listed)
+        } else {
+            !default_ignored(f.path) && !ignored(f.path, rules)
+        }
+        if keep { out.push(f) }
+    }
+    out
+}
+
+/// The `files` patterns of a package.json, or empty.
+priv fn files_field(manifest: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        let .Some(arr) = c.opt_field("files")? else { return out }
+        if arr.kind()? != std.json.Kind.Array { return out }
+        let it = arr
+        while it.next_elem()? is .Some(x) {
+            if x.kind()? == std.json.Kind.Str { out.push(std.path.normalize(x.as_str()?)) }
+        }
+    }
+    out
+}
+
+/// `main` and `bin` targets are always packed.
+priv fn always_files(manifest: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(manifest)
+        if c.opt_str("main")? is .Some(m) { out.push(std.path.normalize(m)) }
+        if c.opt_field("bin")? is .Some(b) {
+            if b.kind()? == std.json.Kind.Str {
+                out.push(std.path.normalize(b.as_str()?))
+            } else if b.kind()? == std.json.Kind.Object {
+                let it = b
+                while it.next_field()? is .Some(f) {
+                    if f.value.kind()? == std.json.Kind.Str { out.push(std.path.normalize(f.value.as_str()?)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_always(path: str, extra: [str]) -> bool {
+    if path.contains("/") {
+        for e in extra { if e == path { return true } }
+        return false
+    }
+    let lower = lowercase(path)
+    if lower == "package.json" { return true }
+    for prefix in ["readme", "license", "licence", "copying"] {
+        if lower == prefix || lower.starts_with("$prefix.") { return true }
+    }
+    for e in extra { if e == path { return true } }
+    false
+}
+
+/// Never packed, whatever the rules say.
+priv fn never(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".git" || seg == "node_modules" || seg == ".svn" || seg == ".hg" || seg == "CVS" { return true }
+    }
+    let base = basename(path)
+    base == ".DS_Store" || base == ".npmrc" || base == "package-lock.json" || base == "npm-shrinkwrap.json" || base.starts_with("._")
+}
+
+/// npm's built-in ignores when there's no `files` list.
+priv fn default_ignored(path: str) -> bool {
+    let base = basename(path)
+    base == ".npmignore" || base == ".gitignore" || base == "npm-debug.log" || base.ends_with(".orig") || (base.starts_with(".") && base.ends_with(".swp")) || base == ".lock-wscript" || base == ".wafpickle-N" || base == "config.gypi" || base.ends_with(".log") && base.starts_with("npm-debug")
+}
+
+/// True when `path` is covered by one of the `files` patterns (a file, a folder, or a glob).
+pub fn in_files(path: str, patterns: [str]) -> bool {
+    for raw in patterns {
+        let p = trim_slashes(raw)
+        if p.is_empty() { continue }
+        if path == p || path.starts_with("$p/") { return true }
+        if p.contains("*") {
+            if glob(p, path) { return true }
+            // `lib/*` also takes everything below a matching folder.
+            let segs = path.split("/")
+            let prefix = ""
+            for i in 0..segs.len() {
+                if i > 0 { prefix.push("/") }
+                prefix.push(segs[i])
+                if glob(p, prefix) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// One `.gitignore`-style rule.
+pub struct Rule {
+    pub pattern: str
+    pub negate: bool = false
+    pub dir_only: bool = false
+    /// Contains a slash: matched against the whole path, not just a name.
+    pub anchored: bool = false
+}
+
+pub fn parse_ignore(text: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let r = Rule { pattern: line.clone() }
+        if r.pattern.starts_with("!") {
+            r.negate = true
+            let rest: view str = r.pattern[1..]
+            r.pattern = rest.to_owned()
+        }
+        if r.pattern.ends_with("/") {
+            r.dir_only = true
+            r.pattern = trim_slashes(r.pattern)
+        }
+        if r.pattern.starts_with("/") {
+            r.anchored = true
+            r.pattern = trim_slashes(r.pattern)
+        } else if r.pattern.contains("/") {
+            r.anchored = true
+        }
+        if !r.pattern.is_empty() { out.push(r) }
+    }
+    out
+}
+
+/// True when the last matching rule ignores `path` (or one of its parent folders).
+pub fn ignored(path: str, rules: [Rule]) -> bool {
+    let result = false
+    let segs = path.split("/")
+    for r in rules {
+        // Check the path itself and each parent folder.
+        let prefix = ""
+        let hit = false
+        for i in 0..segs.len() {
+            if i > 0 { prefix.push("/") }
+            prefix.push(segs[i])
+            let is_dir = i + 1 < segs.len()
+            if r.dir_only && !is_dir { continue }
+            let m = if r.anchored { glob(r.pattern, prefix) } else { glob(r.pattern, segs[i]) }
+            if m { hit = true }
+        }
+        if hit { result = !r.negate }
+    }
+    result
+}
+
+/// Glob match with `*` (within a segment), `**` (across segments) and `?`.
+pub fn glob(pattern: str, text: str) -> bool {
+    glob_at(pattern, 0, text, 0)
+}
+
+priv fn glob_at(p: str, pi: u64, t: str, ti: u64) -> bool {
+    if pi == p.len() { return ti == t.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        let double = pi + 1 < p.len() && p.byte(pi + 1) == '*'
+        let next = if double { pi + 2 } else { pi + 1 }
+        // `**/` may also match nothing.
+        let skip_slash = double && next < p.len() && p.byte(next) == '/'
+        if skip_slash && glob_at(p, next + 1, t, ti) { return true }
+        let k = ti
+        loop {
+            if glob_at(p, next, t, k) { return true }
+            if k == t.len() { return false }
+            if !double && t.byte(k) == '/' { return false }
+            k += 1
+        }
+    }
+    if ti == t.len() { return false }
+    if c == '?' {
+        if t.byte(ti) == '/' { return false }
+        return glob_at(p, pi + 1, t, ti + 1)
+    }
+    if c != t.byte(ti) { return false }
+    glob_at(p, pi + 1, t, ti + 1)
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) == '/' { a += 1 }
+    while b > a && s.byte(b - 1) == '/' { b -= 1 }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn basename(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? std.u64.MAX
+    if at == std.u64.MAX { return path.clone() }
+    let v: view str = path[at + 1..]
+    v.to_owned()
+}
+
+priv fn lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn file(path: str, text: str) -> gush.unpack.File {
+    gush.unpack.File { path: path.clone(), executable: false, data: std.bytes.of_str(text) }
+}
+
+priv fn paths(files: [gush.unpack.File]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { out.push(f.path.clone()) }
+    out.sort()
+    out
+}
+
+test "globs" {
+    assert glob("*.js", "a.js")
+    assert !glob("*.js", "lib/a.js")
+    assert glob("lib/**/*.js", "lib/a/b/c.js")
+    assert glob("lib/**/*.js", "lib/c.js")
+    assert glob("**/test", "a/b/test")
+    assert glob("a?c", "abc")
+}
+
+test "honors the files list like npm" {
+    let files: Vec<gush.unpack.File> = [
+        file("package.json", r#"{ "name": "x", "files": ["index.js", "dist/"], "main": "index.js" }"#),
+        file("index.js", ""), file("README.md", ""), file("LICENSE", ""),
+        file("dist/a.js", ""), file("src/a.ts", ""), file("test.js", ""), file(".git/HEAD", ""),
+    ]
+    assert paths(select(move files)) == ["LICENSE", "README.md", "dist/a.js", "index.js", "package.json"]
+}
+
+test "falls back to ignore files" {
+    let files: Vec<gush.unpack.File> = [
+        file("package.json", r#"{ "name": "x" }"#),
+        file(".gitignore", "coverage/\n*.log\n/build\n!keep.log\n"),
+        file("index.js", ""), file("coverage/x.json", ""), file("debug.log", ""), file("keep.log", ""),
+        file("build/out.js", ""), file("src/build/ok.js", ""), file(".travis.yml", ""),
+        file("node_modules/dep/index.js", ""),
+    ]
+    assert paths(select(move files)) == [".travis.yml", "index.js", "keep.log", "package.json", "src/build/ok.js"]
+}
+
+test ".npmignore wins over .gitignore" {
+    let files: Vec<gush.unpack.File> = [
+        file("package.json", r#"{ "name": "x" }"#),
+        file(".gitignore", "dist\n"),
+        file(".npmignore", "test/\n"),
+        file("dist/a.js", ""), file("test/t.js", ""),
+    ]
+    assert paths(select(move files)) == ["dist/a.js", "package.json"]
+}

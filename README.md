@@ -69,6 +69,9 @@ gush install react zod@^3    # add packages (also: gush add)
 gush add -D typescript       # dev dependency (-O optional, -E exact version)
 gush remove lodash           # remove packages (also: rm, uninstall)
 gush update                  # newest versions your ranges allow (or: gush update react)
+gush add user/repo#v2        # GitHub (also github:, gitlab:, bitbucket:, git+https://…, #semver:^2)
+gush add ../my-lib           # a local folder (symlinked, like npm)
+gush add ./pkg-1.0.0.tgz     # a local tarball, or a tarball URL
 gush ci                      # install exactly what package-lock.json says; never changes it
 gush ci --omit=dev           # production install
 gush ci --ignore-scripts     # don't run install scripts
@@ -103,19 +106,24 @@ problems, and `npm ci` installs from it without changing it.
    Top-level packages are cloned into place by the download workers the moment they're
    unpacked; nested ones follow, a depth level at a time, in parallel. Packages for other
    platforms are skipped, along with anything only they need.
-6. **Links `.bin` commands** and makes them executable.
-7. **Runs install scripts** (`preinstall`, `install`, `postinstall`, plus `node-gyp rebuild` for
+6. **Handles git, folder and tarball dependencies like npm.** Git refs, tags and
+   `#semver:` ranges are pinned to a commit with `git ls-remote`. GitHub repositories download
+   as tarballs (no git needed), others use a shallow fetch. A `prepare` script runs first, with
+   the repository's dependencies installed, and the result is packed by npm's rules (`files`,
+   `.npmignore`/`.gitignore`). Local folders are symlinked; local and remote tarballs are
+   hashed like registry ones. Committed versions stay pinned until `gush update`.
+7. **Links `.bin` commands** and makes them executable.
+8. **Runs install scripts** (`preinstall`, `install`, `postinstall`, plus `node-gyp rebuild` for
    native addons), deepest packages first, independent ones side by side.
-8. **Caches what install scripts built.** After esbuild's or sharp's script runs once, the
+9. **Caches what install scripts built.** After esbuild's or sharp's script runs once, the
    built package is kept in the store, keyed by package, platform, CPU, Node binary and the exact
    dependencies it resolves. Next time it's cloned pre-built and the script is skipped.
-9. **Remembers what it installed** (`node_modules/.gush-state`). The next run compares it with
+10. **Remembers what it installed** (`node_modules/.gush-state`). The next run compares it with
    the lockfile and only adds, removes or replaces the difference.
 
 ## Limitations
 
 - Old v1 lockfiles (npm 6) are re-resolved from `package.json` rather than read.
-- Registry tarballs and workspace links only. Git and `file:` dependencies aren't supported yet.
 - Private registries work through `//host/:_authToken=` (or `_auth`) lines in the project's or
   your `~/.npmrc`, with `${VAR}` expansion.
 - Tested on macOS (APFS). Linux should work through hard links but is untested. Windows isn't supported.
@@ -145,4 +153,6 @@ blood build gush.main -o gush
 | `resolve.blood` | Builds npm's dependency tree |
 | `lockwrite.blood` | Writes package-lock.json v3 |
 | `project.blood` | package.json reading and editing, workspaces |
-| `add.blood` | install / add / remove / update |
+| `add.blood` | install / add / remove / update, git checkouts into the store |
+| `sources.blood` | git, folder and tarball dependency specs |
+| `packlist.blood` | npm's pack rules for git dependencies |

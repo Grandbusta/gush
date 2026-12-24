@@ -50,12 +50,23 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         let auth = gush.npmrc.load(dir)
         let cache = gush.registry.cache_dir()
         for arg in req.adds {
-            let (name, spec) = gush.project.split_spec(arg)
+            // A bare git/file/URL source names its package in its own package.json.
+            let whole = gush.sources.kind(arg)
+            let (name, spec) = if whole != gush.sources.Kind.Registry { ("", arg.clone()) } else { gush.project.split_spec(arg) }
+            if !name.is_empty() && name.starts_with("@") == false && name.contains(":") { fail err("can't read package name in \"$arg\"") }
+            let source = if spec.is_empty() { gush.sources.Kind.Registry } else { gush.sources.kind(spec) }
+            if source != gush.sources.Kind.Registry {
+                let (m, saved) = source_manifest(spec, dir) catch {
+                    gush.sources.SourceError { message } => fail err("$arg: $message")
+                }
+                let final_name = if name.is_empty() { m.name.clone() } else { name.clone() }
+                if final_name.is_empty() { fail err("$arg: its package.json has no name") }
+                changes.push(gush.project.Change { group: req.group.clone(), name: final_name.clone(), spec: saved })
+                out.added.push("$final_name@${m.version}")
+                continue
+            }
             if name.is_empty() { fail err("can't read package name in \"$arg\"") }
             let (real, range) = gush.resolve.unalias(name, spec)
-            if !gush.resolve.registry_spec(range) {
-                fail err("$arg: gush can't install git, file or URL dependencies yet")
-            }
             // Always ask the registry for what's being added: "latest" should be current.
             let p = gush.registry.fetch(regs, auth, cache, real, 0) catch {
                 gush.registry.RegistryError { message } => fail err(message)
@@ -154,6 +165,99 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     out.summary = s
     out.summary.warnings.append_move(warnings)
     out
+}
+
+/// Makes sure the store holds the git dependency `resolved` (`<base>#<commit>`), packed the
+/// way npm packs it (running its `prepare` script first, if any), and answers its manifest.
+pub fn git_to_store(resolved: str, store: str, scratch: str) -> gush.registry.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
+    let key = gush.sources.git_key(resolved)
+    if gush.store.has(store, key) {
+        let text = std.sys.Fs.read(std.path.join(gush.store.package_dir(store, key), "package.json")) catch {
+            std.sys.IoError { .. } => fail gush.sources.SourceError { message: "store copy of $resolved has no package.json" }
+        }
+        let pj: Vec<gush.unpack.File> = [gush.unpack.File { path: "package.json", executable: false, data: text }]
+        return gush.sources.manifest_of(pj, resolved)?
+    }
+    let (g, sha) = gush.sources.parse_resolved_git(resolved)?
+    let raw = gush.sources.git_files(g, sha, scratch)?
+    let files = if gush.sources.has_prepare(raw) { prepare_checkout(raw, scratch, resolved)? } else { raw }
+    let packed = gush.packlist.select(files)
+    let m = gush.sources.manifest_of(packed, resolved)?
+    let stored = try gush.store.put(store, key, packed, std.sys.Clock.now())
+    if stored is .Err(_) { fail gush.sources.SourceError { message: "could not write $resolved to the store" } }
+    m
+}
+
+/// Installs a checkout's dependencies and runs its `prepare` script, as npm does for git
+/// dependencies, then answers its files (without node_modules).
+priv fn prepare_checkout(move files: Vec<gush.unpack.File>, scratch: str, label: str) -> Vec<gush.unpack.File> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
+    let dir = std.path.join(scratch, "prepare-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(label))[..8])}")
+    let ready = try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        gush.unpack.write_files(files, dir)?
+    }
+    if ready is .Err(_) { fail gush.sources.SourceError { message: "could not set up $dir" } }
+    let built: Option<Outcome> = try run(Request { opts: gush.install.Options { dir: dir.clone() } })
+    if built.is_none() { fail gush.sources.SourceError { message: "$label: its prepare script (or installing what it needs) failed" } }
+    let out = gush.sources.read_dir_files(dir) catch {
+        std.sys.IoError { .. } => fail gush.sources.SourceError { message: "could not read $dir" }
+    }
+    let _cleanup: Option<()> = try std.sys.Fs.remove_tree(dir)
+    out
+}
+
+/// The manifest behind a git, file or URL spec typed on the command line, and the spec to
+/// save in package.json (npm's spelling: `github:u/r`, `file:../x`).
+priv fn source_manifest(spec: str, dir: str) -> (gush.registry.Manifest, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.sources.SourceError } {
+    match gush.sources.kind(spec) {
+        .Dir => {
+            let rel = gush.sources.strip_file(spec)
+            let abs = std.path.normalize(std.path.join(dir, rel))
+            let text = std.sys.Fs.read(std.path.join(abs, "package.json")) catch {
+                std.sys.IoError { .. } => fail gush.sources.SourceError { message: "no package.json in $abs" }
+            }
+            let pj: Vec<gush.unpack.File> = [gush.unpack.File { path: "package.json", executable: false, data: text }]
+            (gush.sources.manifest_of(pj, "")?, "file:${std.path.relative(std.path.normalize(dir), abs)}")
+        }
+        .File => {
+            let rel = gush.sources.strip_file(spec)
+            let abs = std.path.normalize(std.path.join(dir, rel))
+            let data = std.sys.Fs.read(abs) catch {
+                std.sys.IoError { .. } => fail gush.sources.SourceError { message: "can't read $abs" }
+            }
+            let files = gush.unpack.read_tgz(data) catch {
+                gush.unpack.UnpackError { reason } => fail gush.sources.SourceError { message: reason }
+            }
+            (gush.sources.manifest_of(files, "")?, "file:${std.path.relative(std.path.normalize(dir), abs)}")
+        }
+        .Url => {
+            let got = gush.fetch.get_one(spec, "")
+            let data = match move got {
+                .Ok(b) => b
+                .Err(e) => fail gush.sources.SourceError { message: e.reason }
+            }
+            let files = gush.unpack.read_tgz(data) catch {
+                gush.unpack.UnpackError { reason } => fail gush.sources.SourceError { message: reason }
+            }
+            (gush.sources.manifest_of(files, "")?, spec.clone())
+        }
+        .Git => {
+            let g = gush.sources.parse_git(spec)?
+            let sha = gush.sources.resolve_commit(g)?
+            let m = git_to_store(gush.sources.resolved_of(g, sha), gush.store.root(), scratch_dir())?
+            // npm saves the `user/repo` shorthand as `github:user/repo`.
+            let saved = if !spec.contains(":") { "github:$spec" } else { spec.clone() }
+            (m, saved)
+        }
+        .Registry => fail gush.sources.SourceError { message: "not a git, file or URL source" }
+    }
+}
+
+/// Where scratch checkouts go: `$GUSH_HOME/tmp`, default `~/.gush/tmp`.
+pub fn scratch_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("GUSH_HOME") ?? ""
+    if !home.is_empty() { return std.path.join(home, "tmp") }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".gush/tmp")
 }
 
 /// The range npm writes into package.json for an added package.
