@@ -15,7 +15,39 @@ pub struct BunLock {
     pub has_trusted: bool = false
     /// What the project and workspaces depend on, as (folder, package name).
     pub roots: Vec<(str, str)> = []
+    pub lockfile_version: u64 = 0
+    /// `configVersion` (0 when absent: lockfiles from Bun before 1.3). With 1, a project
+    /// with workspaces gets Bun's isolated layout unless bunfig says otherwise.
+    pub config_version: u64 = 0
+    /// Per entry (same order as `lock.entries`): its key in `packages`, its first tuple
+    /// element (`name@version`, `name@github:u/r#ref`, ...), its kind (see `KIND_*`), the
+    /// registry written for it ("" = the default) and, for git, Bun's `.bun-tag`.
+    pub keys: Vec<str> = []
+    pub idents: Vec<str> = []
+    pub kinds: Vec<u64> = []
+    pub registries: Vec<str> = []
+    pub tags: Vec<str> = []
+    /// The workspaces (and the project, folder "") as bun.lock records them.
+    pub workspaces: Vec<Workspace> = []
 }
+
+/// A workspace (or the project, folder "") from bun.lock's `workspaces`.
+pub struct Workspace {
+    pub folder: str
+    pub name: str = ""
+    pub version: str = ""
+    pub bins: Vec<(str, str)> = []
+    /// (group, name, spec) in file order, groups as written.
+    pub deps: Vec<(str, str, str)> = []
+    pub optional_peers: Vec<str> = []
+}
+
+pub const KIND_NPM: u64 = 0
+pub const KIND_WORKSPACE: u64 = 1
+pub const KIND_FOLDER: u64 = 2
+pub const KIND_GIT: u64 = 3
+pub const KIND_TARBALL: u64 = 4
+pub const KIND_LINK: u64 = 5
 
 @derive(Show)
 pub struct BunLockError {
@@ -41,10 +73,13 @@ priv struct Raw {
 priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fails { std.json.Bad, BunLockError } {
     let root = std.json.Cursor.new(text)
     let version = root.u64_or("lockfileVersion", 0)?
-    if version > 1 {
-        fail BunLockError { message: "bun.lock is version $version; this Gush reads version 0 and 1. Update Gush." }
+    // 2 and 3 only check more when read (integrity, scoped overrides); the shape is 1's.
+    if version > 3 {
+        fail BunLockError { message: "bun.lock is version $version; this Gush reads versions 0 to 3. Update Gush." }
     }
     let out = BunLock { lock: gush.lock.Lock { version: 3 } }
+    out.lockfile_version = version
+    out.config_version = root.u64_or("configVersion", 0)?
     // Workspaces: folder -> name, version, bins, and specs.
     let ws_by_name: Map<str, str> = Map.new()
     let ws_version: Map<str, str> = Map.new()
@@ -83,6 +118,14 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
                     ws_bins.insert(path.clone(), bins)
                 }
             }
+            let wsi = Workspace { folder: path.clone(), name: name.clone(), version: v.str_or("version", "")?, bins: ws_bins.lookup(path) ?? [] }
+            for g in gush.lock.SPEC_GROUPS {
+                let pairs: Vec<(str, str)> = []
+                gush.lock.read_spec_pairs(v, g, mut pairs)?
+                for p in pairs { wsi.deps.push(("$g", p.0.clone(), p.1.clone())) }
+            }
+            if v.opt_field("optionalPeers")? is .Some(op) { gush.lock.read_strs(op, mut wsi.optional_peers)? }
+            out.workspaces.push(wsi)
             out.workspace_specs.push((path.clone(), specs))
             ws_deps.push((path, deps))
         }
@@ -109,6 +152,8 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
         // 3 git [ident, info, tag, integrity]; 4 tarball URL [ident, info, integrity].
         let mode: u64 = 0
         let reg = ""
+        let tag = ""
+        let ident_text = ""
         let k: u64 = 0
         let it = f.value
         while it.next_elem()? is .Some(x) {
@@ -116,6 +161,7 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
             k += 1
             if idx == 0 {
                 let ident = x.as_str()?
+                ident_text = ident.clone()
                 let at = std.text.rfind(ident, "@") ?? 0
                 if at == 0 { fail BunLockError { message: "bun.lock: can't read \"$ident\" (key $key)" } }
                 let ident2 = ident.clone()
@@ -130,15 +176,24 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
                     e.resolved = target_view.to_owned()
                     e.version = ws_version.lookup(e.resolved) ?? ""
                     e.bins = ws_bins.lookup(e.resolved) ?? []
-                } else if rest.starts_with("file:") || rest.starts_with("link:") {
-                    mode = 2
+                } else if rest.starts_with("link:") {
+                    // `link:<folder>` is a symlink to a folder of the project; `link:<name>`
+                    // one to a package registered with `bun link`.
+                    mode = 5
                     let target_view: view str = rest[5..]
                     let target = target_view.to_owned()
-                    if gush.sources.is_tarball_name(target) {
-                        fail BunLockError { message: "${e.name} comes from the local tarball $target, which Gush can't install from bun.lock yet" }
-                    }
                     e.link = true
-                    e.resolved = std.path.normalize(target)
+                    e.resolved = if is_link_path(target) { std.path.normalize(target) } else { "$${BUN_LINK}/$target" }
+                } else if rest.starts_with("file:") && !gush.sources.is_tarball_name(rest) {
+                    // A folder: Bun copies it into node_modules like a package.
+                    mode = 2
+                    let target_view: view str = rest[5..]
+                    e.resolved = "file:${std.path.normalize(target_view.to_owned())}"
+                } else if (rest.starts_with("file:") || rest.starts_with(".") || rest.starts_with("/")) && gush.sources.is_tarball_name(rest) {
+                    // A tarball on disk: [ident, info, integrity?].
+                    mode = 4
+                    let target = gush.sources.strip_file(rest)
+                    e.resolved = "file:${std.path.normalize(target)}"
                 } else if rest.starts_with("github:") || rest.starts_with("git+") || rest.starts_with("git:") {
                     mode = 3
                     e.resolved = rest.clone()
@@ -156,8 +211,9 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
                 if idx == 1 && is_str { reg = x.as_str()? }
                 if idx == 2 && is_obj { read_info(x, mut e)? }
                 if idx == 3 && is_str { e.integrity = x.as_str()? }
-            } else if mode == 2 || mode == 3 || mode == 4 {
+            } else if mode == 2 || mode == 3 || mode == 4 || mode == 5 {
                 if idx == 1 && is_obj { read_info(x, mut e)? }
+                if mode == 3 && idx == 2 && is_str { tag = x.as_str()? }
                 if mode == 3 && idx == 3 && is_str { e.integrity = x.as_str()? }
                 if mode == 4 && idx == 2 && is_str { e.integrity = x.as_str()? }
             }
@@ -167,6 +223,11 @@ priv fn parse_cursor(text: [u8], regs: gush.registry.Registries) -> BunLock fail
             let base = if reg.is_empty() { regs.base_for(e.name) } else if reg.ends_with("/") { reg.clone() } else { "$reg/" }
             e.resolved = "$base${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"
         }
+        out.keys.push(key.clone())
+        out.idents.push(ident_text)
+        out.kinds.push(mode)
+        out.registries.push(reg.clone())
+        out.tags.push(tag)
         raws.push(Raw { key, entry: move e })
     }
     for r in raws { out.lock.entries.push(r.entry.clone()) }
@@ -251,6 +312,16 @@ priv fn reach(entries: [gush.lock.Entry], present: Map<str, str>, starts: [(str,
         }
     }
     seen
+}
+
+/// Bun's `is_link_path`: a `link:` target names a folder unless it is a package name.
+pub fn is_link_path(target: str) -> bool {
+    if target.is_empty() { return false }
+    if target.starts_with(".") || target.starts_with("/") || target.contains("\\") { return true }
+    let parts: Vec<str> = []
+    for p in target.split("/") { parts.push(p.clone()) }
+    if target.starts_with("@") { return parts.len() != 2 || parts[1].is_empty() }
+    parts.len() != 1
 }
 
 /// `@a/b/c/@d/e` -> ["@a/b", "c", "@d/e"].

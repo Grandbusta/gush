@@ -13,6 +13,8 @@ pub struct Options {
     pub progress: bool = false
     /// Resolve and write package-lock.json without installing anything.
     pub lockfile_only: bool = false
+    /// Bun projects: "hoisted" or "isolated" (`--linker`); empty lets bunfig and bun.lock decide.
+    pub linker: str = ""
 }
 
 /// What an install did.
@@ -70,6 +72,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let has_trusted = false
     let ws_specs: Vec<(str, Map<str, str>)> = []
     let bun_roots: Vec<(str, str)> = []
+    let bun_isolated = false
     let from_pnpm = false
     let from_yarn1 = false
     let pnpm_set = gush.pnpmlock.Settings {}
@@ -90,7 +93,15 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         has_trusted = b.has_trusted
         ws_specs = b.workspace_specs.clone()
         bun_roots = b.roots.clone()
-        b.lock.clone()
+        gush.bunisolated.resolve_global_links(mut b)
+        gush.bunisolated.apply_trust(mut b)
+        let bset = gush.bunisolated.read_settings(o.dir)
+        bun_isolated = gush.bunisolated.use_isolated(o.dir, o.linker, bset, b)
+        if bun_isolated {
+            gush.bunisolated.build(b, bset, gush.bunisolated.Machine { os: node_platform(), cpu: node_arch(), libc: node_libc() }, gush.bunisolated.Filter { omit_dev: o.omit_dev, omit_optional: o.omit_optional })
+        } else {
+            b.lock.clone()
+        }
     } else if std.sys.Fs.exists(std.path.join(o.dir, "yarn.lock"))? {
         let ytext = std.sys.Fs.read_text(std.path.join(o.dir, "yarn.lock")) ?? ""
         from_yarn1 = true
@@ -166,8 +177,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     for locked in lock.entries {
         let e = locked.clone()
         if e.in_bundle { continue }
-        // Bun runs install scripts only for trustedDependencies.
-        if from_bun && has_trusted { e.has_install_script = !e.link && trusted.contains(e.name) }
+        // Bun's trust rules were applied when bun.lock was read (gush.bunisolated.apply_trust).
+        if from_bun && has_trusted && trusted.is_empty() { e.has_install_script = false }
         if e.resolved.is_empty() && !e.link && !e.version.is_empty() {
             // Some lockfiles leave out `resolved` for registry packages.
             e.resolved = registry_url(e.name, e.version)
@@ -184,6 +195,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         let key = if e.link {
             "link:${e.resolved}"
+        } else if from_bun && e.resolved.starts_with("file:") && e.integrity.is_empty() {
+            gush.bunisolated.local_key(o.dir, e.resolved)
         } else if is_git_resolved(e.resolved) {
             gush.add.git_store_key(e.resolved, from_bun)
         } else if !e.integrity.is_empty() {
@@ -219,7 +232,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
     // Nothing goes inside a package that was skipped, and optional packages that nothing kept
     // depends on go too (they were only there for a package this machine can't use).
-    if from_bun {
+    if from_bun && !bun_isolated {
         // Like Bun: only what the project and its workspaces reach through packages this
         // machine installs (bun.lock also lists, e.g., the deps of other platforms' packages).
         let reached = reachable(wants, desired, bun_roots)
@@ -231,7 +244,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         for p in desired.keys_view() { if !kept.contains(p) { gone.push(p.clone()) } }
         for p in gone { desired.remove(p) }
         sum.skipped_platform += before - wants.len()
-    } else {
+    } else if !bun_isolated {
         prune_orphans(mut wants, mut desired, skipped, lock, mut sum)
     }
     sum.total = wants.len()
@@ -308,6 +321,11 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             }
         }
         sum.downloaded += 1
+    }
+    // Bun's `file:` folders are copied into the store like a download.
+    for w in to_add {
+        if !from_bun || w.entry.link || !gush.bunisolated.is_local_folder(w.entry.resolved) { continue }
+        gush.bunisolated.folder_to_store(o.dir, w.entry.resolved, store, w.fetch_key, std.sys.Clock.now())?
     }
 
     // 3. One pool of workers does the downloads and the top-level placements. Each takes the
@@ -517,7 +535,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     for w in wants {
         if !desired.contains(w.entry.path) { continue }
         // Bun links a workspace's commands only when the project depends on it.
-        if from_bun && w.entry.link && !depends_on(lock.root_specs, w.entry.name) { continue }
+        if from_bun && !bun_isolated && w.entry.link && !depends_on(lock.root_specs, w.entry.name) { continue }
         for b in w.entry.bins {
             // Two packages with one command: npm's lockfile order lets the last win, Bun the first.
             link_bin(o.dir, w.entry, b.0, b.1, from_bun)?
