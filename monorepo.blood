@@ -59,6 +59,9 @@ pub struct Graph {
     pub deps: Vec<Vec<u64>> = []
     /// The same through dependencies, optionalDependencies and peerDependencies only.
     pub prod: Vec<Vec<u64>> = []
+    /// The workspace packages in the order package.json's `workspaces` lists them (npm's
+    /// order for `--workspaces`).
+    pub listed: Vec<u64> = []
 }
 
 /// The workspace root for `start`: the nearest folder at or above it with a
@@ -215,6 +218,19 @@ pub fn load(start: str) -> Graph needs { std.sys.Fs } fails { WsError } {
         g.projects.push(read_project(text, dir))
     }
     link(mut g, g.pnpm && !pnpm_links_ranges(root, yaml_text))
+    // npm: pattern by pattern.
+    let negs: Vec<str> = []
+    for p in patterns { if p.trim().starts_with("!") { negs.push(p.clone()) } }
+    for p in patterns {
+        if p.trim().starts_with("!") { continue }
+        let one: Vec<str> = [p.clone()]
+        for n in negs { one.push(n.clone()) }
+        for dir in expand(root, one, g.pnpm) {
+            for i in 1..g.projects.len() {
+                if g.projects[i].dir == dir && !g.listed.contains(i) { g.listed.push(i) }
+            }
+        }
+    }
     g
 }
 
@@ -590,7 +606,8 @@ pub fn select(g: Graph, s: Select, cwd: str, for_run: bool) -> Vec<u64> needs { 
     if npm_style(s) {
         if s.include_root { out.push(0) }
         if s.all {
-            for i in 1..g.projects.len() { out.push(i) }
+            for i in g.listed { out.push(i) }
+            for i in 1..g.projects.len() { if !out.contains(i) { out.push(i) } }
         }
         for w in s.workspaces {
             let found = match_workspace_arg(g, w, cwd)
@@ -689,6 +706,8 @@ pub struct RunSpec {
     pub args: Vec<str> = []
     pub if_present: bool = false
     pub silent: bool = false
+    /// `gush <script>` without `run`: a name no project has is an unknown command.
+    pub implicit: bool = false
 }
 
 /// Runs each step `$2`-and-`$3`, ... of one project with its output prefixed by `$1`,
@@ -729,6 +748,7 @@ pub fn run(start: str, s: Select, spec: RunSpec) -> u8 needs { std.sys.Fs, std.s
         if spec.exec || gush.run.has_script(g.projects[i].manifest, spec.script) { todo.push(i) }
     }
     if todo.is_empty() {
+        if spec.implicit { fail WsError { message: "unknown command or script \"${spec.script}\" (no selected workspace has it)", code: 2 } }
         if !spec.if_present { std.sys.Stdio.eprintln("None of the selected packages has a \"${spec.script}\" script") }
         return 0
     }

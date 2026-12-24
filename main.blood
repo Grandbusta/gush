@@ -434,6 +434,7 @@ priv fn run_command(a: Args) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
             args: a.passthrough.clone(),
             if_present: a.if_present,
             silent: a.silent,
+            implicit: a.implicit_run,
         }
         let code = gush.monorepo.run(a.install.dir, a.ws, spec) catch {
             gush.monorepo.WsError { message, code } => {

@@ -167,6 +167,34 @@ To change dependencies, use `yarn add` / `yarn remove`.
 `patchedDependencies` (Bun's, `pnpm.patchedDependencies`, and pnpm-workspace.yaml's) also apply
 in npm projects.
 
+## Workspaces
+
+Workspaces come from package.json `workspaces` (npm, Yarn, Bun) or pnpm-workspace.yaml.
+Both npm's and pnpm's ways of picking them work:
+
+```sh
+gush run build -w @app/api -w packages/ui   # npm: these workspaces, one after another
+gush run test --workspaces --if-present     # npm: every workspace (-ws), --include-workspace-root
+gush run build -r                           # pnpm: every workspace, dependencies first, 4 at once
+gush run build --filter "@app/web..."       # pnpm selectors: name globs, ./dir, {dir/**}, pkg...,
+gush run lint --filter "...[origin/main]"   #   ...pkg, ^, ! and [git-ref] (changed since)
+gush run dev -r --parallel                  # all at once (watchers, servers); --workspace-concurrency=n, --no-bail
+gush exec -r -- pwd                         # a command in each workspace
+gush add zod -w @app/api                    # edit that workspace's package.json (npm projects)
+gush ci --filter @app/api                   # install only what @app/api needs (Docker-friendly)
+gush deploy @app/api out/api                # standalone copy with its production dependencies
+```
+
+With `-r`/`--filter`, output is prefixed with each workspace's folder, as pnpm prints it, and
+the run stops at the first failure. The order and the selection match pnpm's own on vuejs/core.
+A partial install (`--filter`, `-w` without packages) installs the selected workspaces'
+dependencies, the workspace packages they use and those packages' production dependencies, and
+the root's own dependencies only when the root is selected (`--include-workspace-root`); it
+keeps what an earlier install placed and never writes the lockfile (package-lock.json,
+pnpm-lock.yaml and bun.lock projects). `gush deploy` copies the workspace's packed files (as
+`npm pack` picks them), installs its production dependencies at the versions the lockfile has,
+and copies the workspace packages it depends on into its node_modules, like `pnpm deploy`.
+
 ## Proxies, registries and certificates
 
 Gush reads the same settings as npm, from the project's `.npmrc`, then `~/.npmrc`, then the
