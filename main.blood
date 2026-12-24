@@ -106,7 +106,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     opts.progress = std.sys.Stdio.is_tty(2)
     let t0 = std.sys.Clock.now()
     let result: Result<gush.install.Summary, str> = try {
-        provide { http.Client.Host, gush.store.Sys } {
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), gush.store.Sys } {
             .Ok(gush.install.run(opts)?)
         }
     } catch {
@@ -127,6 +127,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             std.sys.Stdio.eprintln("gush: $msg")
             1
         }
+    }
+}
+
+/// HTTP settings for registry downloads: keep plenty of connections alive (one host serves
+/// hundreds of tarballs, and reconnecting costs a TLS handshake each time), and allow
+/// private-network and plain-HTTP registries, since every download is checked against
+/// its lockfile hash anyway.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 64,
+        max_idle_total: 256,
+        max_conns_per_host: 0,
+        read_chunk_bytes: 262_144,
     }
 }
 

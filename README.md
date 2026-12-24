@@ -29,7 +29,7 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 |---|---:|---:|---:|---:|
 | Warm cache, no `node_modules` | 3,985 ms | 1,878 ms | 838 ms | **268 ms** |
 | Nothing changed | 5,049 ms (`ci`) / 408 ms (`install`) | 311 ms | 34 ms | **20 ms** |
-| Cold (download everything) | 65 s | 70 s | 74 s* | **69 s*** |
+| Cold (download everything) | 65 s | 70 s | 59–74 s* | **54–62 s*** |
 
 **Small app** (85 packages: express, lodash, chalk, typescript, esbuild, vite)
 
@@ -37,7 +37,7 @@ shared between tools. The "cold" rows depend mostly on network speed, and the ne
 |---|---:|---:|---:|---:|
 | Warm cache, no `node_modules` | 906 ms | 439 ms | 545 ms | **36 ms** |
 | Nothing changed | 988 ms (`ci`) / 196 ms (`install`) | 216 ms | 24 ms | **18 ms** |
-| Cold | 8.0 s | 11.3 s | 10.9 s* | 11.7 s* |
+| Cold | 8.0 s | 11.3 s | 10.9 s* (median of 5) | 11.1 s* (median of 5) |
 
 Commands: `npm ci`, `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`, `gush ci`.
 Cold installs are limited by bandwidth here (curl alone needs about as long to fetch the same

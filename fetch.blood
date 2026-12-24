@@ -11,7 +11,7 @@ pub struct FetchError {
 const MAX_TARBALL: u64 = 1_073_741_824
 
 /// How many times a failed download is tried in all.
-const ATTEMPTS: u64 = 4
+const ATTEMPTS: u64 = 5
 
 /// No overall deadline (big packages on slow links take a while), but give up on a
 /// connection that can't open or that stalls.
@@ -129,6 +129,9 @@ priv fn describe(e: http.ClientError) -> (str, bool) {
         http.ClientError.Response { status, kind, .. } => {
             match kind {
                 http.ResponseError.BodyTooLarge { seen, max } => ("too large ($seen bytes, limit $max)", true)
+                // A body cut short (the server or a reused connection hung up mid-download).
+                http.ResponseError.Malformed { detail } => ("download cut short: $detail", true)
+                http.ResponseError.Decode { detail } => ("download garbled: $detail", true)
                 other => ("HTTP $status: ${other}", retryable_status(status))
             }
         }
