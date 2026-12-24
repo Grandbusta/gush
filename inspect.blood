@@ -42,6 +42,9 @@ pub struct Pkg {
     pub author: str = ""
     pub homepage: str = ""
     pub description: str = ""
+    /// `repository.url` and `bugs.url`.
+    pub repo_url: str = ""
+    pub bugs_url: str = ""
     pub resolved: str = ""
     pub integrity: str = ""
     pub root: bool = false
@@ -126,6 +129,7 @@ priv fn add_pkg(mut t: Tree, real: str, name: str) -> u64 needs { std.sys.Fs } {
     let text = std.sys.Fs.read(std.path.join(real, "package.json")) ?? []
     if text.is_empty() { p.has_manifest = false }
     read_info(text, mut p)
+    if p.license.is_empty() && p.has_manifest { p.license = license_from_files(real) }
     if p.name.is_empty() { p.name = if p.pkg_name.is_empty() { std.path.file_name(real) ?? "" } else { p.pkg_name.clone() } }
     let i = t.pkgs.len()
     t.pkgs.push(p)
@@ -154,6 +158,12 @@ priv fn read_info(text: [u8], mut p: Pkg) {
         p.description = c.str_or("description", "")?
         p.homepage = c.str_or("homepage", "")?
         p.license = license_of(c)?
+        if c.opt_field("repository")? is .Some(r) {
+            if r.kind()? == std.json.Kind.Object { p.repo_url = r.str_or("url", "")? }
+        }
+        if c.opt_field("bugs")? is .Some(b) {
+            if b.kind()? == std.json.Kind.Object { p.bugs_url = b.str_or("url", "")? }
+        }
         if c.opt_field("author")? is .Some(a) {
             if a.kind()? == std.json.Kind.Str { p.author = a.as_str()? }
             else if a.kind()? == std.json.Kind.Object { p.author = a.str_or("name", "")? }
@@ -186,6 +196,39 @@ pub fn license_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
         return std.text.join(names, " OR ")
     }
     ""
+}
+
+/// A license guessed from a package's LICENSE/LICENCE/COPYING file when package.json names
+/// none (pnpm does the same); several matches are joined with " OR ". Empty if unknown.
+pub fn license_from_files(dir: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let up = e.name.replace("licen", "LICEN").replace("Licen", "LICEN").replace("copying", "COPYING").replace("Copying", "COPYING")
+        if !(up.starts_with("LICENSE") || up.starts_with("LICENCE") || up.starts_with("COPYING")) { continue }
+        if !(e.kind is .File) { continue }
+        let text = std.sys.Fs.read_text(std.path.join(dir, e.name)) ?? ""
+        for id in detect_license(text) { if !found.contains(id) { found.push(id.clone()) } }
+    }
+    std.text.join(found, " OR ")
+}
+
+/// SPDX ids for the well-known license texts found in `text`.
+pub fn detect_license(text: str) -> Vec<str> {
+    let t = text.replace("\r", "").replace("\n", " ").replace("  ", " ")
+    let out: Vec<str> = []
+    if t.contains("Permission is hereby granted, free of charge") { out.push("MIT") }
+    if t.contains("Permission to use, copy, modify, and/or distribute this software for any") { out.push("ISC") }
+    if t.contains("Apache License") && t.contains("Version 2.0") { out.push("Apache-2.0") }
+    if t.contains("Redistribution and use in source and binary forms") {
+        out.push(if t.contains("Neither the name") || t.contains("names of its contributors") { "BSD-3-Clause" } else { "BSD-2-Clause" })
+    }
+    if t.contains("provided 'as-is', without any express or implied") { out.push("Zlib") }
+    if t.contains("Mozilla Public License Version 2.0") || t.contains("Mozilla Public License, version 2.0") { out.push("MPL-2.0") }
+    if t.contains("This is free and unencumbered software released into the public domain") { out.push("Unlicense") }
+    if t.contains("GNU GENERAL PUBLIC LICENSE") && t.contains("Version 3") { out.push("GPL-3.0") }
+    if t.contains("Blue Oak Model License") { out.push("BlueOak-1.0.0") }
+    out
 }
 
 /// A package's dependency list as npm builds its edges: peer, peerOptional, prod, optional
@@ -1069,26 +1112,30 @@ priv struct Explainer {
 
 priv fn explain(mut ex: Explainer, t: Tree, pkg: u64, seen: Vec<u64>) -> u64 {
     if ex.memo.lookup(pkg) is .Some(k) { return k }
-    let k = ex.exs.len()
-    ex.exs.push(Ex { pkg })
-    ex.memo.insert(pkg, k)
-    if t.pkgs[pkg].root {
-        ex.exs[k].is_root = true
+    if t.pkgs[pkg].root || seen.contains(pkg) {
+        // Cut off (or the project): remembered, but replaced if an outer call for the same
+        // package finishes later, as npm's cache works.
+        let k = ex.exs.len()
+        ex.exs.push(Ex { pkg, is_root: t.pkgs[pkg].root })
+        ex.memo.insert(pkg, k)
         return k
     }
-    if seen.contains(pkg) { return k }
-    ex.exs[k].full = true
     let next = seen.clone()
     next.push(pkg)
-    let edges = sorted_ins(t, pkg)
     let out: Vec<(u64, u64, u64)> = []
-    for e in edges {
+    for e in sorted_ins(t, pkg) {
         let d = t.pkgs[e.0].deps[e.1].clone()
         if d.invalid && !t.pkgs[e.0].root { continue }
+        // A workspace is explained by the project alone (npm stops there too).
+        if t.pkgs[pkg].workspace && !t.pkgs[e.0].root { continue }
         let fk = explain(mut ex, t, e.0, next)
         out.push((e.0, e.1, fk))
     }
-    if t.pkgs[pkg].workspace { ex.exs[k].link_deps = out } else { ex.exs[k].deps = out }
+    let k = ex.exs.len()
+    let x = Ex { pkg, full: true }
+    if t.pkgs[pkg].workspace { x.link_deps = out } else { x.deps = out }
+    ex.exs.push(x)
+    ex.memo.insert(pkg, k)
     k
 }
 

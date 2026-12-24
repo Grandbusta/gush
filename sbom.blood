@@ -170,13 +170,15 @@ priv fn cdx_component(t: gush.inspect.Tree, i: u64, kind: str) -> str {
     if !p.author.is_empty() { f.push("\"author\":${q(p.author)}") }
     if !p.description.is_empty() { f.push("\"description\":${q(p.description)}") }
     f.push("\"purl\":${q(purl(name, p.version))}")
-    let props: Vec<str> = ["{\"name\":\"cdx:npm:package:path\",\"value\":${q(p.loc)}}"]
+    let props: Vec<str> = []
     if p.dev { props.push("{\"name\":\"cdx:npm:package:development\",\"value\":\"true\"}") }
     if p.extraneous { props.push("{\"name\":\"cdx:npm:package:extraneous\",\"value\":\"true\"}") }
     f.push("\"properties\":[${std.text.join(props, ",")}]")
     let refs: Vec<str> = []
     if !p.resolved.is_empty() && !p.workspace && !p.root { refs.push("{\"type\":\"distribution\",\"url\":${q(p.resolved)}}") }
+    if !p.repo_url.is_empty() { refs.push("{\"type\":\"vcs\",\"url\":${q(p.repo_url)}}") }
     if !p.homepage.is_empty() { refs.push("{\"type\":\"website\",\"url\":${q(p.homepage)}}") }
+    if !p.bugs_url.is_empty() { refs.push("{\"type\":\"issue-tracker\",\"url\":${q(p.bugs_url)}}") }
     f.push("\"externalReferences\":[${std.text.join(refs, ",")}]")
     let (alg, hex) = sri_hex(p.integrity)
     if !hex.is_empty() {
@@ -190,10 +192,12 @@ priv fn cdx_component(t: gush.inspect.Tree, i: u64, kind: str) -> str {
 
 /// `gush sbom`: CycloneDX 1.5 or SPDX 2.3 JSON for the installed tree, like `npm sbom`.
 pub fn sbom(t: gush.inspect.Tree, f: gush.inspect.Flags, now_ns: i64) -> str {
-    let nodes = selected(t, f, true)
-    let included: Set<u64> = []
-    included.insert(0)
-    for i in nodes { included.insert(i) }
+    // One entry per name@version (a package installed in several places is one component).
+    let nodes: Vec<u64> = []
+    let refs: Set<str> = []
+    refs.insert(bom_ref(t, 0))
+    for i in selected(t, f, true) { if refs.insert(bom_ref(t, i)) { nodes.push(i) } }
+    let included = refs
     let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
     let uuid = uuid_from("${t.dir}\n$now_ns")
     let raw = if f.format == "spdx" { spdx(t, nodes, included, stamp, uuid) } else { cyclonedx(t, f, nodes, included, stamp, uuid) }
@@ -201,7 +205,7 @@ pub fn sbom(t: gush.inspect.Tree, f: gush.inspect.Flags, now_ns: i64) -> str {
     "$pretty\n"
 }
 
-priv fn cyclonedx(t: gush.inspect.Tree, f: gush.inspect.Flags, nodes: [u64], included: Set<u64>, stamp: str, uuid: str) -> str {
+priv fn cyclonedx(t: gush.inspect.Tree, f: gush.inspect.Flags, nodes: [u64], included: Set<str>, stamp: str, uuid: str) -> str {
     let comps: Vec<str> = []
     for i in nodes { comps.push(cdx_component(t, i, "library")) }
     let deps: Vec<str> = []
@@ -210,7 +214,7 @@ priv fn cyclonedx(t: gush.inspect.Tree, f: gush.inspect.Flags, nodes: [u64], inc
     for i in all {
         let on: Vec<str> = []
         for d in t.pkgs[i].deps {
-            if d.to == std.u64.MAX || !included.contains(d.to) { continue }
+            if d.to == std.u64.MAX || !included.contains(bom_ref(t, d.to)) { continue }
             let r = q(bom_ref(t, d.to))
             if !on.contains(r) { on.push(r) }
         }
@@ -265,7 +269,7 @@ priv fn spdx_package(t: gush.inspect.Tree, i: u64) -> str {
     "{${std.text.join(f, ",")}}"
 }
 
-priv fn spdx(t: gush.inspect.Tree, nodes: [u64], included: Set<u64>, stamp: str, uuid: str) -> str {
+priv fn spdx(t: gush.inspect.Tree, nodes: [u64], included: Set<str>, stamp: str, uuid: str) -> str {
     let root = t.pkgs[0].clone()
     let pkgs: Vec<str> = [spdx_package(t, 0)]
     for i in nodes { pkgs.push(spdx_package(t, i)) }
@@ -275,12 +279,9 @@ priv fn spdx(t: gush.inspect.Tree, nodes: [u64], included: Set<u64>, stamp: str,
     let seen: Set<str> = []
     for i in all {
         for d in t.pkgs[i].deps {
-            if d.to == std.u64.MAX || !included.contains(d.to) { continue }
-            let kind = if d.kind == "peer" { "HAS_PREREQUISITE" } else if d.kind == "optional" { "OPTIONAL_DEPENDENCY_OF" } else if d.kind == "dev" { "DEV_DEPENDENCY_OF" } else { "DEPENDS_ON" }
-            let reversed = kind == "OPTIONAL_DEPENDENCY_OF" || kind == "DEV_DEPENDENCY_OF"
-            let a = if reversed { spdx_ref(t, d.to) } else { spdx_ref(t, i) }
-            let b = if reversed { spdx_ref(t, i) } else { spdx_ref(t, d.to) }
-            let rel = "{\"spdxElementId\":${q(a)},\"relatedSpdxElement\":${q(b)},\"relationshipType\":${q(kind)}}"
+            if d.to == std.u64.MAX || !included.contains(bom_ref(t, d.to)) { continue }
+            let kind = if d.kind == "peer" { "PREREQUISITE_FOR" } else if d.kind == "optional" { "OPTIONAL_DEPENDENCY_OF" } else if d.kind == "dev" { "DEV_DEPENDENCY_OF" } else { "DEPENDENCY_OF" }
+            let rel = "{\"spdxElementId\":${q(spdx_ref(t, d.to))},\"relatedSpdxElement\":${q(spdx_ref(t, i))},\"relationshipType\":${q(kind)}}"
             if seen.insert(rel.clone()) { rels.push(rel) }
         }
     }
