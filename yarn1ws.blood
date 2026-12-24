@@ -1,0 +1,263 @@
+namespace gush.yarn1ws
+
+/// Yarn 1 workspaces, set up as Yarn's `fetchRequestFromCwd` does: every workspace becomes a
+/// package (resolved by name when the requested range fits its version, ahead of yarn.lock),
+/// and a virtual `workspace-aggregator` package depends on the project's dependencies and on
+/// every workspace. The hoister then places it all, and what lands under the aggregator goes
+/// to the workspace folders.
+pub struct Setup {
+    /// The patterns Yarn seeds the hoister with, in its order.
+    pub top: Vec<str> = []
+    /// Requested patterns found neither in yarn.lock nor among the workspaces.
+    pub missing: Vec<str> = []
+    /// Package indices of the workspaces (the aggregator first).
+    pub ws_pkgs: Vec<u64> = []
+}
+
+/// The aggregator's name (Yarn appends a random UUID; nothing depends on its value).
+pub const AGGREGATOR: str = "workspace-aggregator-00000000-0000-4000-8000-000000000000"
+
+/// One manifest's dependency groups, cleaned like Yarn's `cleanDependencies`.
+pub struct Groups {
+    pub deps: Vec<(str, str)> = []
+    pub dev: Vec<(str, str)> = []
+    pub optional: Vec<(str, str)> = []
+    pub peers: Vec<(str, str)> = []
+}
+
+pub fn read_groups(text: [u8]) -> Groups {
+    let g = Groups {}
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        gush.lock.read_spec_pairs(c, "dependencies", mut g.deps)?
+        gush.lock.read_spec_pairs(c, "devDependencies", mut g.dev)?
+        gush.lock.read_spec_pairs(c, "optionalDependencies", mut g.optional)?
+        gush.lock.read_spec_pairs(c, "peerDependencies", mut g.peers)?
+    }
+    clean(g)
+}
+
+/// `cleanDependencies`: a name listed in several groups stays only in the first of
+/// optionalDependencies, dependencies, devDependencies, with the first range that isn't `*`.
+pub fn clean(g: Groups) -> Groups {
+    let firm: Map<str, str> = Map.new()
+    for list in [g.optional.clone(), g.deps.clone(), g.dev.clone()] {
+        for d in list {
+            if !firm.contains(d.0) && !d.1.is_empty() && d.1 != "*" { firm.insert(d.0.clone(), d.1.clone()) }
+        }
+    }
+    let set: Set<str> = []
+    let out = Groups { peers: g.peers.clone() }
+    let lists = [g.optional.clone(), g.deps.clone(), g.dev.clone()]
+    for k in 0..3 {
+        let kept: Vec<(str, str)> = []
+        for d in lists[k] {
+            if !set.insert(d.0.clone()) { continue }
+            kept.push((d.0.clone(), firm.lookup(d.0) ?? d.1.clone()))
+        }
+        if k == 0 { out.optional = kept } else if k == 1 { out.deps = kept } else { out.dev = kept }
+    }
+    out
+}
+
+/// True when Yarn resolves `pattern` to the workspace `name`@`version` (`isWorkspace`).
+pub fn is_workspace_pattern(pattern: str, name: str, version: str) -> bool {
+    if gush.yarnlock.pattern_name(pattern) != name { return false }
+    let range = range_of(pattern)
+    if is_exotic(range) { return false }
+    gush.semver.satisfies_str(if range.is_empty() { "latest" } else { range }, version)
+}
+
+/// The range part of `name@range`.
+pub fn range_of(pattern: str) -> str {
+    let name = gush.yarnlock.pattern_name(pattern)
+    if name.len() >= pattern.len() { return "" }
+    let r: view str = pattern[name.len() + 1..]
+    r.to_owned()
+}
+
+/// Git, file, link, tarball URL and other non-registry ranges.
+pub fn is_exotic(range: str) -> bool {
+    range.contains(":") || (range.contains("/") && !range.starts_with("@"))
+}
+
+/// Adds the workspaces (folder, package.json) and the aggregator to `y`, and answers the
+/// patterns to hoist. `root` is the project's package.json.
+pub fn setup(mut y: gush.yarnlock.YarnLock, root: [u8], wss: [(str, Vec<u8>)]) -> Setup {
+    let out = Setup {}
+    let rg = read_groups(root)
+    let root_private = bool_field(root, "private")
+    // The workspaces, in glob order; Yarn skips folders without a name or version.
+    let names: Vec<str> = []
+    let versions: Vec<str> = []
+    let groups: Vec<Groups> = []
+    let firsts: Vec<u64> = []
+    let agg = AGGREGATOR
+    y.agg = agg.clone()
+    let agg_idx = y.pkgs.len()
+    y.pkgs.push(gush.yarnlock.Pkg { name: agg.clone(), version: "1.0.0", ws: ".", nohoist: if root_private { nohoist_of(root) } else { [] } })
+    y.patterns.insert("$agg@1.0.0", agg_idx)
+    out.ws_pkgs.push(agg_idx)
+    for w in wss {
+        let name = str_field(w.1, "name")
+        let version = str_field(w.1, "version")
+        if name.is_empty() || version.is_empty() || names.contains(name) { continue }
+        let g = read_groups(w.1)
+        let p = gush.yarnlock.Pkg { name: name.clone(), version: version.clone(), ws: w.0.clone() }
+        if bool_field(w.1, "private") { p.nohoist = nohoist_of(w.1) }
+        let _r: Option<()> = try {
+            let c = std.json.Cursor.new(w.1)
+            if c.opt_field("bin")? is .Some(b) { gush.lock.read_bins(b, name, mut p.bins)? }
+        }
+        for d in g.peers {
+            p.peers.push(d.0.clone())
+            p.peer_ranges.push(d.clone())
+        }
+        firsts.push(y.pkgs.len())
+        out.ws_pkgs.push(y.pkgs.len())
+        y.pkgs.push(p)
+        names.push(name)
+        versions.push(version)
+        groups.push(g)
+    }
+    // Each workspace depends on its dependencies, optionalDependencies and devDependencies.
+    for k in 0..names.len() {
+        let pk = firsts[k]
+        add_deps(mut y.pkgs[pk], groups[k])
+    }
+    // The aggregator: the project's dependencies plus every workspace at its version.
+    let agg_deps: Vec<(str, str)> = rg.deps.clone()
+    for k in 0..names.len() {
+        let at = std.u64.MAX
+        for i in 0..agg_deps.len() { if agg_deps[i].0 == names[k] { at = i } }
+        if at == std.u64.MAX { agg_deps.push((names[k].clone(), versions[k].clone())) } else { agg_deps[at] = (names[k].clone(), versions[k].clone()) }
+    }
+    let ag = clean(Groups { deps: agg_deps, dev: rg.dev.clone(), optional: rg.optional.clone() })
+    add_deps(mut y.pkgs[agg_idx], ag)
+    // Patterns that name a workspace resolve to it, ahead of yarn.lock.
+    let seen: Set<str> = []
+    let all: Vec<str> = []
+    for p in y.pkgs { for d in p.deps { if seen.insert(d.clone()) { all.push(d.clone()) } } }
+    for g in [rg.deps.clone(), rg.dev.clone(), rg.optional.clone()] {
+        for d in g {
+            let p = "${d.0}@${d.1}"
+            if seen.insert(p.clone()) { all.push(p) }
+        }
+    }
+    for p in all {
+        let n = gush.yarnlock.pattern_name(p)
+        for k in 0..names.len() {
+            if names[k] == n && is_workspace_pattern(p, names[k], versions[k]) { y.patterns.insert(p.clone(), firsts[k]) }
+        }
+        if !y.patterns.contains(p) { out.missing.push(p.clone()) }
+    }
+    // What the hoister is seeded with: the project's own dependencies, the aggregator, then
+    // the workspaces the project doesn't name itself.
+    let named: Set<str> = []
+    for g in [rg.deps.clone(), rg.dev.clone(), rg.optional.clone()] {
+        for d in g {
+            out.top.push("${d.0}@${d.1}")
+            let _ = named.insert(d.0.clone())
+        }
+    }
+    out.top.push("$agg@1.0.0")
+    for k in 0..names.len() {
+        if !named.contains(names[k]) { out.top.push("${names[k]}@${versions[k]}") }
+    }
+    out
+}
+
+priv fn add_deps(mut p: gush.yarnlock.Pkg, g: Groups) {
+    for d in g.deps { p.deps.push("${d.0}@${d.1}") }
+    for d in g.optional {
+        p.deps.push("${d.0}@${d.1}")
+        p.optional_names.push(d.0.clone())
+    }
+    for d in g.dev { p.deps.push("${d.0}@${d.1}") }
+}
+
+priv fn str_field(text: [u8], key: str) -> str {
+    let r: Option<str> = try { std.json.Cursor.new(text).str_or(key, "")? }
+    r ?? ""
+}
+
+priv fn bool_field(text: [u8], key: str) -> bool {
+    let r: Option<bool> = try {
+        let c = std.json.Cursor.new(text)
+        let .Some(v) = c.opt_field(key)? else { return false }
+        v.kind()? == std.json.Kind.Bool && v.as_bool()?
+    }
+    r ?? false
+}
+
+/// The workspace folders in Yarn's order: glob by glob, each glob's matches sorted the way
+/// node-glob sorts them (localeCompare of `<folder>/package.json`).
+pub fn folders(dir: str, root: [u8]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for g in gush.project.workspace_globs(root) {
+        let found = gush.project.expand_workspaces(dir, [g.clone()])
+        found.sort_by { a, b => gush.yarnlock.locale_cmp("$a/package.json", "$b/package.json") }
+        for f in found { if !out.contains(f) { out.push(f.clone()) } }
+    }
+    out
+}
+
+/// package.json `resolutions` as Yarn's ResolutionMap reads them: (glob of request paths,
+/// pattern), a bare name meaning `**/name`.
+pub fn resolutions(text: [u8]) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let _r: Option<()> = try {
+        gush.lock.read_spec_pairs(std.json.Cursor.new(text), "resolutions", mut pairs)?
+    }
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        let segs: Vec<str> = []
+        let parts: Vec<str> = []
+        for x in p.0.split("/") { parts.push(x.clone()) }
+        let i: u64 = 0
+        while i < parts.len() {
+            if parts[i].starts_with("@") && i + 1 < parts.len() {
+                segs.push("${parts[i]}/${parts[i + 1]}")
+                i += 2
+            } else {
+                segs.push(parts[i].clone())
+                i += 1
+            }
+        }
+        let name = segs.pop() ?? ""
+        if name.is_empty() { continue }
+        let range = p.1.clone()
+        if !gush.semver.is_range(range) && !is_exotic(range) { continue }
+        let glob = if segs.is_empty() { "**/$name" } else { p.0.clone() }
+        out.push((glob, "$name@$range"))
+    }
+    out
+}
+
+/// `workspaces.nohoist` (only the object form has it).
+pub fn nohoist_of(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(text)
+        let .Some(w) = c.opt_field("workspaces")? else { return out }
+        if w.kind()? != std.json.Kind.Object { return out }
+        let .Some(n) = w.opt_field("nohoist")? else { return out }
+        gush.lock.read_strs(n, mut out)?
+    }
+    out
+}
+
+test "cleans dependency groups like yarn" {
+    let g = clean(Groups { deps: [("a", "^1"), ("b", "*")], dev: [("a", "^2"), ("b", "^3"), ("c", "1")], optional: [("d", "^4")] })
+    assert g.deps.len() == 2 && g.deps[0].1 == "^1" && g.deps[1].1 == "^3"
+    assert g.dev.len() == 1 && g.dev[0].0 == "c"
+    assert g.optional.len() == 1
+}
+
+test "matches workspace patterns" {
+    assert is_workspace_pattern("formik@2.4.9", "formik", "2.4.9")
+    assert is_workspace_pattern("formik@^2.1.4", "formik", "2.4.9")
+    assert !is_workspace_pattern("formik@^3.0.0", "formik", "2.4.9")
+    assert !is_workspace_pattern("formik@file:../x", "formik", "2.4.9")
+    assert is_workspace_pattern("@s/a@*", "@s/a", "0.0.1")
+}

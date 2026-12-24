@@ -667,7 +667,19 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         gush.lock.read_spec_pairs(c, "peerDependencies", mut _peers)?
         for p in _peers { specs.insert("peerDependencies ${p.0}", p.1.clone()) }
     }
-    if has_ws { fail InstallError { message: "Yarn 1 workspaces aren't supported yet" } }
+    // Workspaces join as packages of their own (after the locked ones).
+    let n_locked = y.pkgs.len()
+    if has_ws {
+        let wss: Vec<(str, Vec<u8>)> = []
+        for f in gush.yarn1ws.folders(o.dir, pj) {
+            wss.push((f.clone(), std.sys.Fs.read(std.path.join(std.path.join(o.dir, f), "package.json"))?))
+        }
+        let ws = gush.yarn1ws.setup(mut y, pj, wss)
+        top = ws.top.clone()
+        if !ws.missing.is_empty() {
+            fail InstallError { message: "package.json and yarn.lock are out of sync: ${ws.missing[0]} is in a package.json but not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
+        }
+    }
     for t in top {
         if !y.patterns.contains(t) {
             fail InstallError { message: "package.json and yarn.lock are out of sync: $t is in package.json but not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
@@ -682,6 +694,12 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let sris: Vec<str> = []
     let keys: Vec<str> = []
     for p in y.pkgs {
+        if !p.ws.is_empty() {
+            urls.push(p.ws.clone())
+            sris.push("")
+            keys.push("")
+            continue
+        }
         let r = p.resolved.clone()
         let hash = r.find("#") ?? std.u64.MAX
         let url = if hash == std.u64.MAX { r.clone() } else { let u: view str = r[..hash]
@@ -709,7 +727,7 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     // Fetch what the store lacks.
     let jobs: Vec<FetchJob> = []
     let queued: Set<str> = []
-    for i in 0..y.pkgs.len() {
+    for i in 0..n_locked {
         if gush.store.has(store, keys[i]) || !queued.insert(keys[i].clone()) { continue }
         if is_git_resolved(urls[i]) {
             let _m = gush.add.git_to_store(urls[i], store, gush.add.scratch_dir()) catch {
@@ -736,6 +754,14 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
     let oss: Vec<Vec<str>> = []
     let cpus: Vec<Vec<str>> = []
     for i in 0..y.pkgs.len() {
+        if i >= n_locked {
+            names.push(y.pkgs[i].name.clone())
+            bins.push(y.pkgs[i].bins.clone())
+            scripted.push(false)
+            oss.push([])
+            cpus.push([])
+            continue
+        }
         let dir = gush.store.package_dir(store, keys[i])
         let mtext = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
         let name = y.pkgs[i].name.clone()
@@ -782,7 +808,11 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         oss.push(os)
         cpus.push(cpu)
     }
-    gush.yarnlock.resolve_peers(mut y, top)
+    let res = gush.yarn1ws.resolutions(pj)
+    let asked: Vec<str> = []
+    for r in res { asked.push(r.1.clone()) }
+    for t in top { asked.push(t.clone()) }
+    gush.yarnlock.resolve_peers(mut y, asked, res)
     let placed = gush.yarnlock.hoist(y, top)
     let lock = gush.lock.Lock { version: 3, root_specs: specs }
     lock.bin_links = gush.yarnlock.bin_links(y, placed)
@@ -791,8 +821,8 @@ priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, 
         let i = pl.pkg
         let e = gush.lock.Entry {
             path: pl.path.clone(), name: names[i].clone(), version: y.pkgs[i].version.clone(),
-            resolved: urls[i].clone(), integrity: sris[i].clone(),
-            has_install_script: scripted[i], os: oss[i].clone(), cpu: cpus[i].clone(),
+            resolved: if pl.link { pl.real.clone() } else { urls[i].clone() }, integrity: sris[i].clone(),
+            has_install_script: scripted[i], os: oss[i].clone(), cpu: cpus[i].clone(), link: pl.link,
         }
         for d in y.pkgs[i].deps { e.deps.push(gush.yarnlock.pattern_name(d)) }
         lock.entries.push(move e)
