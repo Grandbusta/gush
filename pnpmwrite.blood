@@ -1,0 +1,889 @@
+namespace gush.pnpmwrite
+
+// pnpm-lock.yaml (format 9) as data, read from and written back to text byte for byte
+// the way pnpm writes it (its js-yaml fork: keys sorted by pnpm's priorities, flow style
+// for `resolution`/`engines`/`cpu`/`os`/`libc`, blank lines between top-level entries).
+
+/// One dependency of a project: `name: { specifier, version }`.
+pub struct Dep {
+    pub name: str
+    pub spec: str = ""
+    pub version: str = ""
+}
+
+pub struct Importer {
+    pub id: str
+    pub deps: Vec<Dep> = []
+    pub dev: Vec<Dep> = []
+    pub optional: Vec<Dep> = []
+    /// `dependenciesMeta`: name -> (key, raw value) pairs.
+    pub meta: Vec<(str, Vec<(str, str)>)> = []
+    pub publish_dir: str = ""
+}
+
+/// A `packages:` entry (what is true of the package whatever its peers).
+pub struct Package {
+    pub key: str
+    pub resolution: Vec<(str, str)> = []
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub engines: Vec<(str, str)> = []
+    pub cpu: Vec<str> = []
+    pub os: Vec<str> = []
+    pub libc: Vec<str> = []
+    pub deprecated: str = ""
+    pub has_bin: bool = false
+    pub prepare: bool = false
+    pub requires_build: bool = false
+    pub bundled: Vec<str> = []
+    /// `bundledDependencies: true`.
+    pub bundled_all: bool = false
+    pub peers: Vec<(str, str)> = []
+    /// Peer names marked `optional: true` in `peerDependenciesMeta`.
+    pub peers_optional: Vec<str> = []
+}
+
+/// A `snapshots:` entry (one install of a package, with its resolved dependencies).
+pub struct Snapshot {
+    pub key: str
+    pub id: str = ""
+    pub deps: Vec<(str, str)> = []
+    pub optional_deps: Vec<(str, str)> = []
+    pub transitive_peers: Vec<str> = []
+    pub optional: bool = false
+}
+
+pub struct CatalogEntry {
+    pub name: str
+    pub spec: str
+    pub version: str
+}
+
+pub struct Model {
+    /// Documents before the lockfile's own (pnpm 11+ writes its environment first), verbatim.
+    pub head: str = ""
+    pub version: str = "9.0"
+    /// `settings:` as written (raw YAML values, in order).
+    pub settings: Vec<(str, str)> = []
+    pub catalogs: Vec<(str, Vec<CatalogEntry>)> = []
+    pub overrides: Vec<(str, str)> = []
+    pub ext_checksum: str = ""
+    pub pnpmfile_checksum: str = ""
+    /// `patchedDependencies`: key -> (hash, path).
+    pub patched: Vec<(str, str, str)> = []
+    pub ignored_optional: Vec<str> = []
+    pub importers: Vec<Importer> = []
+    pub packages: Vec<Package> = []
+    pub snapshots: Vec<Snapshot> = []
+    pub time: Vec<(str, str)> = []
+}
+
+@derive(Show)
+pub struct ReadError {
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing
+
+/// pnpm's `ORDERED_KEYS` (packages and snapshots, applied deep).
+priv fn pkg_priority(k: str) -> u64 {
+    match k {
+        "resolution" => 1
+        "id" => 2
+        "name" => 3
+        "version" => 4
+        "engines" => 5
+        "cpu" => 6
+        "os" => 7
+        "libc" => 8
+        "deprecated" => 9
+        "hasBin" => 10
+        "prepare" => 11
+        "requiresBuild" => 12
+        "bundleDependencies" => 13
+        "peerDependencies" => 14
+        "peerDependenciesMeta" => 15
+        "dependencies" => 16
+        "optionalDependencies" => 17
+        "transitivePeerDependencies" => 18
+        "dev" => 19
+        "optional" => 20
+        _ => 0
+    }
+}
+
+/// pnpm's `ROOT_KEYS` order (also applied, deep, inside importers).
+priv fn root_priority(k: str) -> u64 {
+    match k {
+        "lockfileVersion" => 1
+        "settings" => 2
+        "catalogs" => 3
+        "overrides" => 4
+        "packageExtensionsChecksum" => 5
+        "pnpmfileChecksum" => 6
+        "patchedDependencies" => 7
+        "importers" => 8
+        "packages" => 9
+        _ => 0
+    }
+}
+
+/// `compareWithPriority`: prioritized keys first (by priority), the rest by code unit.
+priv fn key_cmp(a: str, b: str, root: bool) -> Ordering {
+    let pa = if root { root_priority(a) } else { pkg_priority(a) }
+    let pb = if root { root_priority(b) } else { pkg_priority(b) }
+    if pa != 0 && pb != 0 { return pa.cmp(pb) }
+    if pa != 0 { return Ordering.Less }
+    if pb != 0 { return Ordering.Greater }
+    a.cmp(b)
+}
+
+priv fn sorted_pairs(v: [(str, str)], mode: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in v { out.push(p.clone()) }
+    if mode == 1 {
+        out.sort_by { a, b => key_cmp(a.0, b.0, false) }
+    } else if mode == 2 {
+        out.sort_by { a, b => key_cmp(a.0, b.0, true) }
+    } else if mode == 3 {
+        out.sort_by { a, b => a.0.cmp(b.0) }
+    }
+    out
+}
+
+priv fn sorted_deps(v: [Dep]) -> Vec<Dep> {
+    let out: Vec<Dep> = []
+    for d in v { out.push(d.clone()) }
+    out.sort_by { a, b => key_cmp(a.name, b.name, true) }
+    out
+}
+
+/// One UTF-8 code point at `i`: (code point, byte length).
+priv fn decode(b: [u8], i: u64) -> (u32, u64) {
+    let c0 = b[i].to_u32()
+    if c0 < 128u32 { return (c0, 1) }
+    if c0 >= 0xF0u32 && i + 3 < b.len() {
+        return (((c0 & 7u32) << 18) | ((b[i + 1].to_u32() & 63u32) << 12) | ((b[i + 2].to_u32() & 63u32) << 6) | (b[i + 3].to_u32() & 63u32), 4)
+    }
+    if c0 >= 0xE0u32 && i + 2 < b.len() {
+        return (((c0 & 15u32) << 12) | ((b[i + 1].to_u32() & 63u32) << 6) | (b[i + 2].to_u32() & 63u32), 3)
+    }
+    if c0 >= 0xC0u32 && i + 1 < b.len() {
+        return (((c0 & 31u32) << 6) | (b[i + 1].to_u32() & 63u32), 2)
+    }
+    (c0, 1)
+}
+
+priv fn printable(c: u32) -> bool {
+    (32u32 <= c && c <= 126u32) || (161u32 <= c && c <= 55295u32 && c != 8232u32 && c != 8233u32) || (57344u32 <= c && c <= 65533u32 && c != 0xFEFFu32) || (65536u32 <= c && c <= 1114111u32)
+}
+
+priv fn white(c: u32) -> bool { c == 32u32 || c == 9u32 }
+
+priv fn ns_or_white(c: u32) -> bool { printable(c) && c != 0xFEFFu32 && c != 13u32 && c != 10u32 }
+
+priv fn flow_char(c: u32) -> bool { c == 44u32 || c == 91u32 || c == 93u32 || c == 123u32 || c == 125u32 }
+
+priv fn plain_safe(c: u32, prev: u32, has_prev: bool, inblock: bool) -> bool {
+    let c_nsw = ns_or_white(c)
+    let c_ns = c_nsw && !white(c)
+    let first = if inblock { c_nsw } else { c_nsw && !flow_char(c) }
+    let prev_colon = has_prev && prev == 58u32
+    (first && c != 35u32 && !(prev_colon && !c_ns)) || (has_prev && ns_or_white(prev) && !white(prev) && c == 35u32) || (prev_colon && c_ns)
+}
+
+priv fn plain_safe_first(c: u32) -> bool {
+    if !printable(c) || c == 0xFEFFu32 || white(c) { return false }
+    // - ? : , [ ] { } # & * ! | = > ' " % @ `
+    for x in [45u32, 63u32, 58u32, 44u32, 91u32, 93u32, 123u32, 125u32, 35u32, 38u32, 42u32, 33u32, 124u32, 61u32, 62u32, 39u32, 34u32, 37u32, 64u32, 96u32] {
+        if c == x { return false }
+    }
+    true
+}
+
+priv fn digits_only(s: [u8], allow_underscore: bool) -> bool {
+    if s.is_empty() { return false }
+    let any = false
+    for b in s {
+        if b == 95u8 && allow_underscore { continue }
+        if b < 48u8 || b > 57u8 { return false }
+        any = true
+    }
+    any
+}
+
+/// js-yaml's implicit resolvers of the default schema: null, bool, int, float, timestamp, merge.
+pub fn ambiguous(s: str) -> bool {
+    if s == "~" || s == "null" || s == "Null" || s == "NULL" { return true }
+    if s == "true" || s == "True" || s == "TRUE" || s == "false" || s == "False" || s == "FALSE" { return true }
+    if s == "<<" { return true }
+    let b = std.bytes.of_str(s)
+    if is_int(b) || is_float(b) || is_timestamp(b) { return true }
+    false
+}
+
+priv fn is_int(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    if b[0] == 45u8 || b[0] == 43u8 { i = 1 }
+    if i >= n { return false }
+    if b[i] == 48u8 {
+        if i + 1 == n { return true }
+        let k = b[i + 1]
+        if k == 98u8 || k == 120u8 || k == 111u8 {
+            let any = false
+            let last: u8 = k
+            for j in i + 2..n {
+                let c = b[j]
+                last = c
+                if c == 95u8 { continue }
+                let ok = if k == 98u8 { c == 48u8 || c == 49u8 } else if k == 111u8 { c >= 48u8 && c <= 55u8 } else { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8) }
+                if !ok { return false }
+                any = true
+            }
+            return any && last != 95u8
+        }
+    }
+    if b[i] == 95u8 { return false }
+    let any = false
+    for j in i..n {
+        let c = b[j]
+        if c == 95u8 { continue }
+        if c < 48u8 || c > 57u8 { return false }
+        any = true
+    }
+    any && b[n - 1] != 95u8
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// `^(?:[-+]?(?:[0-9][0-9_]*)(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9_]+(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$`, not ending in `_`.
+priv fn is_float(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0 || b[n - 1] == 95u8 { return false }
+    let s = std.text.from_utf8_slice(b) ?? ""
+    if s == ".nan" || s == ".NaN" || s == ".NAN" { return true }
+    for inf in [".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF"] { if s == inf { return true } }
+    let i: u64 = 0
+    if b[0] == 45u8 || b[0] == 43u8 { i = 1 }
+    if i < n && is_digit(b[i]) {
+        i += 1
+        while i < n && (is_digit(b[i]) || b[i] == 95u8) { i += 1 }
+        if i < n && b[i] == 46u8 {
+            i += 1
+            while i < n && (is_digit(b[i]) || b[i] == 95u8) { i += 1 }
+        }
+    } else if b[0] == 46u8 && i == 0 {
+        i = 1
+        let any = false
+        while i < n && (is_digit(b[i]) || b[i] == 95u8) {
+            i += 1
+            any = true
+        }
+        if !any { return false }
+    } else {
+        return false
+    }
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1
+        if i < n && (b[i] == 45u8 || b[i] == 43u8) { i += 1 }
+        let any = false
+        while i < n && is_digit(b[i]) {
+            i += 1
+            any = true
+        }
+        if !any { return false }
+    }
+    i == n
+}
+
+priv fn is_timestamp(b: [u8]) -> bool {
+    if b.len() < 10 { return false }
+    for j in [0u64, 1, 2, 3, 5, 6, 8, 9] { if !is_digit(b[j]) { return false } }
+    if b[4] != 45u8 || b[7] != 45u8 { return false }
+    if b.len() == 10 { return true }
+    // A date with a time: close enough to js-yaml's pattern (pnpm never writes these unquoted).
+    b[10] == 84u8 || b[10] == 116u8 || b[10] == 32u8
+}
+
+/// A scalar the way js-yaml dumps it (single-quoted when plain style is unsafe or ambiguous,
+/// double-quoted with escapes when unprintable, a literal block for multi-line text).
+/// `single` is js-yaml's single-line-only (keys and flow collections); `inblock` is false
+/// inside flow collections. `indent` is the literal block's indentation.
+pub fn scalar(s: str, single: bool, inblock: bool, indent: u64) -> str {
+    if s.is_empty() { return "''" }
+    let b = std.bytes.of_str(s)
+    let (c0, _) = decode(b, 0)
+    let last_start = last_char_start(b)
+    let (cl, _) = decode(b, last_start)
+    let plain = plain_safe_first(c0) && !white(cl) && cl != 58u32
+    let has_break = false
+    let prev: u32 = 0
+    let has_prev = false
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, w) = decode(b, i)
+        if c == 10u32 && !single {
+            has_break = true
+        } else if !printable(c) {
+            return double_quoted(s)
+        }
+        plain = plain && plain_safe(c, prev, has_prev, inblock)
+        prev = c
+        has_prev = true
+        i += w
+    }
+    if !has_break {
+        if plain && !ambiguous(s) { return s.clone() }
+        return "'${s.replace("'", "''")}'"
+    }
+    literal(s, indent)
+}
+
+priv fn last_char_start(b: [u8]) -> u64 {
+    let i = b.len() - 1
+    while i > 0 && b[i] >= 128u8 && b[i] < 192u8 { i -= 1 }
+    i
+}
+
+priv fn literal(s: str, indent: u64) -> str {
+    let pad = ""
+    for _ in 0..indent { pad.push(" ") }
+    let b = std.bytes.of_str(s)
+    let lead_space = false
+    let k: u64 = 0
+    while k < b.len() && b[k] == 10u8 { k += 1 }
+    if k < b.len() && b[k] == 32u8 { lead_space = true }
+    let clip = b[b.len() - 1] == 10u8
+    let keep = clip && (b.len() == 1 || b[b.len() - 2] == 10u8)
+    let header = "|"
+    if lead_space { header.push("2") }
+    header.push(if keep { "+" } else if clip { "" } else { "-" })
+    let out = header
+    let body = if clip {
+        let v: view str = s[..s.len() - 1]
+        v.to_owned()
+    } else { s.clone() }
+    for line in body.split("\n") {
+        out.push("\n")
+        if !line.is_empty() {
+            out.push(pad)
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn double_quoted(s: str) -> str {
+    let out = "\""
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, w) = decode(b, i)
+        let esc = match c {
+            0u32 => "\\0"
+            7u32 => "\\a"
+            8u32 => "\\b"
+            9u32 => "\\t"
+            10u32 => "\\n"
+            11u32 => "\\v"
+            12u32 => "\\f"
+            13u32 => "\\r"
+            27u32 => "\\e"
+            34u32 => "\\\""
+            92u32 => "\\\\"
+            133u32 => "\\N"
+            160u32 => "\\_"
+            8232u32 => "\\L"
+            8233u32 => "\\P"
+            _ => ""
+        }
+        if !esc.is_empty() {
+            out.push(esc)
+        } else if printable(c) {
+            let v: view str = s[i..i + w]
+            out.push(v.to_owned())
+        } else {
+            out.push(hex_escape(c))
+        }
+        i += w
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_escape(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let (handle, len) = if c <= 255u32 { ("x", 2u64) } else if c <= 65535u32 { ("u", 4u64) } else { ("U", 8u64) }
+    let out = "\\$handle"
+    let shift = len * 4
+    while shift > 0 {
+        shift -= 4
+        let d = ((c >> shift.to_u32()) & 15u32).to_u64()
+        let v: view str = digits[d..d + 1]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+priv fn key(s: str) -> str { scalar(s, true, true, 0) }
+priv fn val(s: str, indent: u64) -> str { scalar(s, false, true, indent) }
+priv fn fval(s: str) -> str { scalar(s, true, false, 0) }
+
+priv fn pad(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+priv fn flow_map(v: [(str, str)]) -> str {
+    let parts: Vec<str> = []
+    for p in v { parts.push("${fval(p.0)}: ${fval(p.1)}") }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn flow_seq(v: [str]) -> str {
+    let parts: Vec<str> = []
+    for x in v { parts.push(fval(x)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// `name: value` pairs as a block mapping at `indent`, keys sorted with `mode` (0: as given,
+/// 1: package priorities, 2: root priorities, 3: plain).
+priv fn block_pairs(mut out: str, v: [(str, str)], indent: u64, mode: u64) {
+    for p in sorted_pairs(v, mode) {
+        out.push("\n${pad(indent)}${key(p.0)}: ${val(p.1, indent + 2)}")
+    }
+}
+
+/// Renders the lockfile exactly as pnpm would write it.
+pub fn render(m: Model) -> str {
+    let out = m.head.clone()
+    out.push("lockfileVersion: ${val(m.version, 2)}")
+    if !m.settings.is_empty() {
+        out.push("\n\nsettings:")
+        for p in m.settings { out.push("\n  ${key(p.0)}: ${p.1}") }
+    }
+    if !m.catalogs.is_empty() {
+        out.push("\n\ncatalogs:")
+        let cats: Vec<(str, Vec<CatalogEntry>)> = []
+        for c in m.catalogs { cats.push(c.clone()) }
+        cats.sort_by { a, b => a.0.cmp(b.0) }
+        for c in cats {
+            if c.1.is_empty() {
+                out.push("\n  ${key(c.0)}: {}")
+                continue
+            }
+            out.push("\n  ${key(c.0)}:")
+            let es: Vec<CatalogEntry> = []
+            for e in c.1 { es.push(e.clone()) }
+            es.sort_by { a, b => a.name.cmp(b.name) }
+            for e in es {
+                out.push("\n    ${key(e.name)}:\n      specifier: ${val(e.spec, 8)}\n      version: ${val(e.version, 8)}")
+            }
+        }
+    }
+    if !m.overrides.is_empty() {
+        out.push("\n\noverrides:")
+        block_pairs(mut out, m.overrides, 2, 0)
+    }
+    if !m.ext_checksum.is_empty() { out.push("\n\npackageExtensionsChecksum: ${val(m.ext_checksum, 2)}") }
+    if !m.pnpmfile_checksum.is_empty() { out.push("\n\npnpmfileChecksum: ${val(m.pnpmfile_checksum, 2)}") }
+    if !m.patched.is_empty() {
+        out.push("\n\npatchedDependencies:")
+        let ps: Vec<(str, str, str)> = []
+        for p in m.patched { ps.push(p.clone()) }
+        ps.sort_by { a, b => a.0.cmp(b.0) }
+        for p in ps {
+            out.push("\n  ${key(p.0)}:\n    hash: ${val(p.1, 6)}\n    path: ${val(p.2, 6)}")
+        }
+    }
+    out.push("\n\nimporters:")
+    let ims: Vec<Importer> = []
+    for im in m.importers { ims.push(im.clone()) }
+    ims.sort_by { a, b => a.id.cmp(b.id) }
+    for im in ims { render_importer(mut out, im) }
+    if ims.is_empty() { out.push(" {}") }
+    if !m.packages.is_empty() {
+        out.push("\n\npackages:")
+        let ps: Vec<Package> = []
+        for p in m.packages { ps.push(p.clone()) }
+        ps.sort_by { a, b => a.key.cmp(b.key) }
+        for p in ps { render_package(mut out, p) }
+    }
+    // Keys outside pnpm's priority list come after `packages`, in code-unit order.
+    if !m.ignored_optional.is_empty() {
+        out.push("\n\nignoredOptionalDependencies:")
+        for x in m.ignored_optional { out.push("\n  - ${val(x, 4)}") }
+    }
+    if !m.snapshots.is_empty() {
+        out.push("\n\nsnapshots:")
+        let ss: Vec<Snapshot> = []
+        for s in m.snapshots { ss.push(s.clone()) }
+        ss.sort_by { a, b => a.key.cmp(b.key) }
+        for s in ss { render_snapshot(mut out, s) }
+    }
+    if !m.time.is_empty() {
+        out.push("\n\ntime:")
+        block_pairs(mut out, m.time, 2, 3)
+    }
+    out.push("\n")
+    out
+}
+
+priv fn render_importer(mut out: str, im: Importer) {
+    out.push("\n\n  ${key(im.id)}:")
+    // Fields sorted by ROOT_KEYS priority (none match), so alphabetically.
+    let any = false
+    let groups: Vec<(str, Vec<Dep>)> = []
+    if !im.deps.is_empty() { groups.push(("dependencies", im.deps.clone())) }
+    if !im.dev.is_empty() { groups.push(("devDependencies", im.dev.clone())) }
+    if !im.optional.is_empty() { groups.push(("optionalDependencies", im.optional.clone())) }
+    let fields: Vec<str> = []
+    for g in groups { fields.push(g.0.clone()) }
+    if !im.meta.is_empty() { fields.push("dependenciesMeta") }
+    if !im.publish_dir.is_empty() { fields.push("publishDirectory") }
+    fields.sort_by { a, b => key_cmp(a, b, true) }
+    for f in fields {
+        any = true
+        if f == "dependenciesMeta" {
+            out.push("\n    dependenciesMeta:")
+            let ms: Vec<(str, Vec<(str, str)>)> = []
+            for x in im.meta { ms.push(x.clone()) }
+            ms.sort_by { a, b => key_cmp(a.0, b.0, true) }
+            for x in ms {
+                out.push("\n      ${key(x.0)}:")
+                for kv in sorted_pairs(x.1, 2) { out.push("\n        ${key(kv.0)}: ${raw_or_val(kv.1, 10)}") }
+            }
+            continue
+        }
+        if f == "publishDirectory" {
+            out.push("\n    publishDirectory: ${val(im.publish_dir, 6)}")
+            continue
+        }
+        for g in groups {
+            if g.0 != f { continue }
+            out.push("\n    ${g.0}:")
+            for d in sorted_deps(g.1) {
+                out.push("\n      ${key(d.name)}:\n        specifier: ${val(d.spec, 10)}\n        version: ${val(d.version, 10)}")
+            }
+        }
+    }
+    if !any { out.push(" {}") }
+}
+
+/// Booleans stay plain; anything else is a string.
+priv fn raw_or_val(s: str, indent: u64) -> str {
+    if s == "true" || s == "false" { return s.clone() }
+    val(s, indent)
+}
+
+priv fn render_package(mut out: str, p: Package) {
+    out.push("\n\n  ${key(p.key)}:")
+    let fields: Vec<str> = []
+    if !p.resolution.is_empty() { fields.push("resolution") }
+    if !p.id.is_empty() { fields.push("id") }
+    if !p.name.is_empty() { fields.push("name") }
+    if !p.version.is_empty() { fields.push("version") }
+    if !p.engines.is_empty() { fields.push("engines") }
+    if !p.cpu.is_empty() { fields.push("cpu") }
+    if !p.os.is_empty() { fields.push("os") }
+    if !p.libc.is_empty() { fields.push("libc") }
+    if !p.deprecated.is_empty() { fields.push("deprecated") }
+    if p.has_bin { fields.push("hasBin") }
+    if p.prepare { fields.push("prepare") }
+    if p.requires_build { fields.push("requiresBuild") }
+    if !p.bundled.is_empty() || p.bundled_all { fields.push("bundledDependencies") }
+    if !p.peers.is_empty() { fields.push("peerDependencies") }
+    if !p.peers_optional.is_empty() { fields.push("peerDependenciesMeta") }
+    fields.sort_by { a, b => key_cmp(a, b, false) }
+    if fields.is_empty() {
+        out.push(" {}")
+        return
+    }
+    for f in fields {
+        if f == "resolution" {
+            out.push("\n    resolution: ${flow_map(sorted_pairs(p.resolution, 1))}")
+        } else if f == "id" {
+            out.push("\n    id: ${val(p.id, 6)}")
+        } else if f == "name" {
+            out.push("\n    name: ${val(p.name, 6)}")
+        } else if f == "version" {
+            out.push("\n    version: ${val(p.version, 6)}")
+        } else if f == "engines" {
+            out.push("\n    engines: ${flow_map(sorted_pairs(p.engines, 1))}")
+        } else if f == "cpu" {
+            out.push("\n    cpu: ${flow_seq(p.cpu)}")
+        } else if f == "os" {
+            out.push("\n    os: ${flow_seq(p.os)}")
+        } else if f == "libc" {
+            out.push("\n    libc: ${flow_seq(p.libc)}")
+        } else if f == "deprecated" {
+            out.push("\n    deprecated: ${val(p.deprecated, 6)}")
+        } else if f == "hasBin" {
+            out.push("\n    hasBin: true")
+        } else if f == "prepare" {
+            out.push("\n    prepare: true")
+        } else if f == "requiresBuild" {
+            out.push("\n    requiresBuild: true")
+        } else if f == "bundledDependencies" {
+            if p.bundled_all {
+                out.push("\n    bundledDependencies: true")
+            } else {
+                out.push("\n    bundledDependencies:")
+                for b in p.bundled { out.push("\n      - ${val(b, 8)}") }
+            }
+        } else if f == "peerDependencies" {
+            out.push("\n    peerDependencies:")
+            block_pairs(mut out, p.peers, 6, 1)
+        } else if f == "peerDependenciesMeta" {
+            out.push("\n    peerDependenciesMeta:")
+            let names: Vec<str> = []
+            for n in p.peers_optional { names.push(n.clone()) }
+            names.sort_by { a, b => key_cmp(a, b, false) }
+            for n in names { out.push("\n      ${key(n)}:\n        optional: true") }
+        }
+    }
+}
+
+priv fn render_snapshot(mut out: str, s: Snapshot) {
+    out.push("\n\n  ${key(s.key)}:")
+    let fields: Vec<str> = []
+    if !s.id.is_empty() { fields.push("id") }
+    if !s.deps.is_empty() { fields.push("dependencies") }
+    if !s.optional_deps.is_empty() { fields.push("optionalDependencies") }
+    if !s.transitive_peers.is_empty() { fields.push("transitivePeerDependencies") }
+    if s.optional { fields.push("optional") }
+    if fields.is_empty() {
+        out.push(" {}")
+        return
+    }
+    fields.sort_by { a, b => key_cmp(a, b, false) }
+    for f in fields {
+        if f == "id" {
+            out.push("\n    id: ${val(s.id, 6)}")
+        } else if f == "dependencies" {
+            out.push("\n    dependencies:")
+            block_pairs(mut out, s.deps, 6, 1)
+        } else if f == "optionalDependencies" {
+            out.push("\n    optionalDependencies:")
+            block_pairs(mut out, s.optional_deps, 6, 1)
+        } else if f == "transitivePeerDependencies" {
+            out.push("\n    transitivePeerDependencies:")
+            for t in s.transitive_peers { out.push("\n      - ${val(t, 8)}") }
+        } else if f == "optional" {
+            out.push("\n    optional: true")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Reading
+
+priv fn yscalar(doc: yaml.Doc, id: yaml.NodeId) -> str { doc.as_str(id) ?? "" }
+
+priv fn ypairs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(id) != yaml.NodeKind.Map { return out }
+    let k = doc.first_child(id)
+    while k is .Some(kid) {
+        let .Some(v) = doc.next_child(id, kid) else { break }
+        out.push((yscalar(doc, kid), v))
+        k = doc.next_child(id, v)
+    }
+    out
+}
+
+priv fn ystrs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let c = doc.first_child(id)
+        while c is .Some(x) {
+            out.push(yscalar(doc, x))
+            c = doc.next_child(id, x)
+        }
+    } else if doc.kind(id) == yaml.NodeKind.Scalar {
+        out.push(yscalar(doc, id))
+    }
+    out
+}
+
+priv fn ykv(doc: yaml.Doc, id: yaml.NodeId) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in ypairs(doc, id) { out.push((p.0.clone(), yscalar(doc, p.1))) }
+    out
+}
+
+priv fn yfield(doc: yaml.Doc, id: yaml.NodeId, k: str) -> str {
+    match doc.get(id, k) {
+        .Some(v) => yscalar(doc, v)
+        .None => ""
+    }
+}
+
+/// Where the lockfile's own document starts: after the last `---` line, if any.
+pub fn split_head(text: str) -> (str, str) {
+    let at: u64 = std.u64.MAX
+    let pos: u64 = 0
+    for line in text.split("\n") {
+        if line == "---" || line.starts_with("--- ") { at = pos + line.len() + 1 }
+        pos += line.len() + 1
+    }
+    if at == std.u64.MAX || at > text.len() { return ("", text.clone()) }
+    let h: view str = text[..at]
+    let b: view str = text[at..]
+    (h.to_owned(), b.to_owned())
+}
+
+/// Reads pnpm-lock.yaml text into a [[Model]].
+pub fn read(text: str) -> Model fails { ReadError } {
+    let (head, body) = split_head(text)
+    let doc = yaml.parse_all_bytes(std.bytes.of_str(body)) catch {
+        yaml.Error { line, msg, .. } => fail ReadError { message: "pnpm-lock.yaml is not valid YAML (line $line: $msg)" }
+    }
+    let m = Model { head }
+    if doc.doc_count() == 0 { return m }
+    let .Some(root) = doc.doc_root(doc.doc_count() - 1) else { return m }
+    m.version = yfield(doc, root, "lockfileVersion")
+    if doc.get(root, "settings") is .Some(s) {
+        for p in ypairs(doc, s) { m.settings.push((p.0.clone(), raw_of(doc, p.1))) }
+    }
+    if doc.get(root, "catalogs") is .Some(cs) {
+        for c in ypairs(doc, cs) {
+            let es: Vec<CatalogEntry> = []
+            for e in ypairs(doc, c.1) {
+                es.push(CatalogEntry { name: e.0.clone(), spec: yfield(doc, e.1, "specifier"), version: yfield(doc, e.1, "version") })
+            }
+            m.catalogs.push((c.0.clone(), es))
+        }
+    }
+    if doc.get(root, "overrides") is .Some(o) { m.overrides = ykv(doc, o) }
+    m.ext_checksum = yfield(doc, root, "packageExtensionsChecksum")
+    m.pnpmfile_checksum = yfield(doc, root, "pnpmfileChecksum")
+    if doc.get(root, "patchedDependencies") is .Some(pd) {
+        for p in ypairs(doc, pd) {
+            if doc.kind(p.1) == yaml.NodeKind.Map {
+                m.patched.push((p.0.clone(), yfield(doc, p.1, "hash"), yfield(doc, p.1, "path")))
+            } else {
+                m.patched.push((p.0.clone(), yscalar(doc, p.1), ""))
+            }
+        }
+    }
+    if doc.get(root, "ignoredOptionalDependencies") is .Some(io) { m.ignored_optional = ystrs(doc, io) }
+    if doc.get(root, "importers") is .Some(ims) {
+        for p in ypairs(doc, ims) {
+            let im = Importer { id: p.0.clone() }
+            im.deps = read_deps(doc, p.1, "dependencies")
+            im.dev = read_deps(doc, p.1, "devDependencies")
+            im.optional = read_deps(doc, p.1, "optionalDependencies")
+            if doc.get(p.1, "dependenciesMeta") is .Some(dm) {
+                for x in ypairs(doc, dm) {
+                    let kvs: Vec<(str, str)> = []
+                    for kv in ypairs(doc, x.1) { kvs.push((kv.0.clone(), yscalar(doc, kv.1))) }
+                    im.meta.push((x.0.clone(), kvs))
+                }
+            }
+            im.publish_dir = yfield(doc, p.1, "publishDirectory")
+            m.importers.push(im)
+        }
+    }
+    if doc.get(root, "packages") is .Some(ps) {
+        for p in ypairs(doc, ps) {
+            let pk = Package { key: p.0.clone() }
+            if doc.get(p.1, "resolution") is .Some(r) { pk.resolution = ykv(doc, r) }
+            pk.id = yfield(doc, p.1, "id")
+            pk.name = yfield(doc, p.1, "name")
+            pk.version = yfield(doc, p.1, "version")
+            if doc.get(p.1, "engines") is .Some(e) { pk.engines = ykv(doc, e) }
+            if doc.get(p.1, "cpu") is .Some(x) { pk.cpu = ystrs(doc, x) }
+            if doc.get(p.1, "os") is .Some(x) { pk.os = ystrs(doc, x) }
+            if doc.get(p.1, "libc") is .Some(x) { pk.libc = ystrs(doc, x) }
+            pk.deprecated = yfield(doc, p.1, "deprecated")
+            pk.has_bin = yfield(doc, p.1, "hasBin") == "true"
+            pk.prepare = yfield(doc, p.1, "prepare") == "true"
+            pk.requires_build = yfield(doc, p.1, "requiresBuild") == "true"
+            if doc.get(p.1, "bundledDependencies") is .Some(b) {
+                if doc.kind(b) == yaml.NodeKind.Seq { pk.bundled = ystrs(doc, b) } else { pk.bundled_all = yscalar(doc, b) == "true" }
+            }
+            if doc.get(p.1, "peerDependencies") is .Some(x) { pk.peers = ykv(doc, x) }
+            if doc.get(p.1, "peerDependenciesMeta") is .Some(x) {
+                for kv in ypairs(doc, x) { if yfield(doc, kv.1, "optional") == "true" { pk.peers_optional.push(kv.0.clone()) } }
+            }
+            m.packages.push(pk)
+        }
+    }
+    if doc.get(root, "snapshots") is .Some(ss) {
+        for p in ypairs(doc, ss) {
+            let sn = Snapshot { key: p.0.clone() }
+            sn.id = yfield(doc, p.1, "id")
+            if doc.get(p.1, "dependencies") is .Some(x) { sn.deps = ykv(doc, x) }
+            if doc.get(p.1, "optionalDependencies") is .Some(x) { sn.optional_deps = ykv(doc, x) }
+            if doc.get(p.1, "transitivePeerDependencies") is .Some(x) { sn.transitive_peers = ystrs(doc, x) }
+            sn.optional = yfield(doc, p.1, "optional") == "true"
+            m.snapshots.push(sn)
+        }
+    }
+    if doc.get(root, "time") is .Some(t) { m.time = ykv(doc, t) }
+    m
+}
+
+/// A scalar as YAML text again: kept plain when it reads back the same, else quoted.
+priv fn raw_of(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let s = yscalar(doc, id)
+    if s == "true" || s == "false" || is_int(std.bytes.of_str(s)) { return s }
+    val(s, 4)
+}
+
+priv fn read_deps(doc: yaml.Doc, id: yaml.NodeId, g: str) -> Vec<Dep> {
+    let out: Vec<Dep> = []
+    let .Some(x) = doc.get(id, g) else { return out }
+    for p in ypairs(doc, x) {
+        out.push(Dep { name: p.0.clone(), spec: yfield(doc, p.1, "specifier"), version: yfield(doc, p.1, "version") })
+    }
+    out
+}
+
+test "quotes scalars like js-yaml" {
+    assert scalar("9.0", false, true, 0) == "'9.0'"
+    assert scalar("catalog:", false, true, 0) == "'catalog:'"
+    assert scalar("workspace:*", false, true, 0) == "workspace:*"
+    assert scalar("@babel/parser", true, true, 0) == "'@babel/parser'"
+    assert scalar(">=18", true, false, 0) == "'>=18'"
+    assert scalar("^14.18.0 || >=16.0.0", true, false, 0) == "^14.18.0 || >=16.0.0"
+    assert scalar("*", false, true, 0) == "'*'"
+    assert scalar("2", false, true, 0) == "'2'"
+    assert scalar("1.2.3", false, true, 0) == "1.2.3"
+    assert scalar("true", false, true, 0) == "'true'"
+    assert scalar("it's", false, true, 0) == "it's"
+    assert scalar("a: b", false, true, 0) == "'a: b'"
+    assert scalar("a, b", true, false, 0) == "'a, b'"
+    assert scalar("a, b", false, true, 0) == "a, b"
+    assert scalar(".", true, true, 0) == "."
+    assert scalar("1e3", false, true, 0) == "'1e3'"
+    assert scalar("x\ny", false, true, 4) == "|-\n    x\n    y"
+}
+
+test "round-trips a lockfile" {
+    let text = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      react-dom:\n        specifier: ^18.2.0\n        version: 18.2.0(react@18.2.0)\n\n  packages/a: {}\n\npackages:\n\n  js-tokens@4.0.0:\n    resolution: {integrity: sha512-x==}\n\n  react-dom@18.2.0:\n    resolution: {integrity: sha512-y==}\n    engines: {node: '>=0.10.0'}\n    peerDependencies:\n      react: ^18.2.0\n\nsnapshots:\n\n  js-tokens@4.0.0: {}\n\n  react-dom@18.2.0(react@18.2.0):\n    dependencies:\n      react: 18.2.0\n    transitivePeerDependencies:\n      - supports-color\n    optional: true\n"
+    let m = read(text)?
+    assert render(m) == text
+}
+
+test "round-trips the lockfile in GUSH_PNPM_RT" {
+    provide { std.sys.Host } { rt_env()? }
+}
+
+priv fn rt_env() needs { std.sys.Env, std.sys.Fs } fails { ReadError } {
+    let path = std.sys.Env.var("GUSH_PNPM_RT") ?? ""
+    if path.is_empty() { return }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let m = read(text)?
+    let out = render(m)
+    if out != text {
+        let _ = try std.sys.Fs.write(path.replace(".yaml", ".rt.yaml"), std.bytes.of_str(out))
+    }
+    assert out == text
+}
