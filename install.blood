@@ -9,6 +9,8 @@ pub struct Options {
     pub ignore_scripts: bool = false
     /// Downloads kept open at once.
     pub jobs: u64 = 48
+    /// Show a live download counter on stderr (when it is a terminal).
+    pub progress: bool = false
 }
 
 /// What an install did.
@@ -52,7 +54,7 @@ priv struct Want {
 /// Installs the project at `o.dir` from its `package-lock.json`, like `npm ci`, but
 /// incrementally: packages already in place stay, and packages already in the store are
 /// cloned instead of downloaded.
-pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
     let sum = Summary {}
     let lock_path = std.path.join(o.dir, "package-lock.json")
     if !std.sys.Fs.exists(lock_path)? {
@@ -163,6 +165,9 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let salt = std.sys.Clock.now()
     let start: u64 = 0
     while start < fetch.len() {
+        if o.progress {
+            show_progress("Downloading ${start}/${fetch.len()} packages (${format_size(sum.downloaded_bytes)})")
+        }
         let end = std.num.min(start + BATCH, fetch.len())
         let urls: Vec<str> = []
         for i in start..end { urls.push(fetch[i].entry.resolved.clone()) }
@@ -200,6 +205,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         }
         start = end
     }
+    if o.progress && !fetch.is_empty() { show_progress("") }
 
     // Packages whose install scripts already ran once in this exact setting come from the
     // store pre-built, and their scripts are skipped.
@@ -370,6 +376,20 @@ priv fn side_key(w: Want, desired: Map<str, str>, node_id: str) -> str {
         text.push("|$d=${resolve_dep(w.entry.path, d, desired)}")
     }
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))[..])
+}
+
+/// Rewrites the status line on stderr (an empty text clears it).
+priv fn show_progress(text: str) needs { std.sys.Stdio } {
+    let line = "\r\u{1b}[K$text"
+    let _ignored: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+}
+
+/// `15.4 MB`-style sizes.
+pub fn format_size(n: u64) -> str {
+    if n < 1024 * 1024 { return "${n / 1024} KB" }
+    let mb = n / (1024 * 1024)
+    let tenth = (n % (1024 * 1024)) * 10 / (1024 * 1024)
+    "$mb.$tenth MB"
 }
 
 /// Node's name for this OS (`process.platform`).
@@ -589,4 +609,10 @@ test "reads lifecycle scripts" {
 test "bin paths are normalized" {
     assert clean_rel("./bin/cli.js") == "bin/cli.js"
     assert clean_rel("bin//x") == "bin/x"
+}
+
+test "escape sequences and sizes" {
+    assert "\u{1b}".len() == 1
+    assert format_size(2048) == "2 KB"
+    assert format_size(3 * 1024 * 1024) == "3.0 MB"
 }

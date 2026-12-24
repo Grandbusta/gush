@@ -108,11 +108,11 @@ pub fn put(store: str, key: str, files: [gush.unpack.File], salt: u64) needs { s
 /// Places the stored package `src` at `dst` (which must not exist yet), using the cheapest
 /// method the filesystem allows: a clone, else hard links, else a copy.
 pub fn link_tree(src: str, dst: str) -> LinkMethod needs { std.sys.Fs, Sys } fails { std.sys.IoError } {
+    let parent = std.path.parent(dst) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
     if std.os.target() is .MacOs {
         if try_clone(src, dst) { return LinkMethod.Clone }
     }
-    let parent = std.path.parent(dst) ?? "."
-    std.sys.Fs.make_dir_all(parent)?
     let hard = hardlink_tree(src, dst) catch {
         std.sys.IoError { .. } => false
     }

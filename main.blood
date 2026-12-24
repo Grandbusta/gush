@@ -18,6 +18,7 @@ const HELP: str = """
       --omit=optional          Skip optionalDependencies
       --production             Same as --omit=dev
       --ignore-scripts         Don't run install scripts
+      --verbose                Say how packages were placed and where the store is
       -C, --dir <path>         Install the project in <path> (default: here)
       -j, --jobs <n>           Downloads at once (default: 48)
 
@@ -31,6 +32,7 @@ pub struct Args {
     pub command: str = ""
     pub sub: str = ""
     pub install: gush.install.Options = gush.install.Options {}
+    pub verbose: bool = false
     pub error: str = ""
 }
 
@@ -45,6 +47,8 @@ pub fn parse_args(argv: [str]) -> Args {
             a.install.omit_dev = true
         } else if t == "--omit=optional" || t == "--no-optional" {
             a.install.omit_optional = true
+        } else if t == "--verbose" || t == "-d" {
+            a.verbose = true
         } else if t == "--ignore-scripts" {
             a.install.ignore_scripts = true
         } else if t == "-C" || t == "--dir" {
@@ -98,10 +102,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.eprintln("gush: unknown command `${a.command}`\nRun `gush --help` for usage.")
         return 2
     }
+    let opts = a.install.clone()
+    opts.progress = std.sys.Stdio.is_tty(2)
     let t0 = std.sys.Clock.now()
     let result: Result<gush.install.Summary, str> = try {
         provide { http.Client.Host, gush.store.Sys } {
-            .Ok(gush.install.run(a.install)?)
+            .Ok(gush.install.run(opts)?)
         }
     } catch {
         gush.install.InstallError { message } => .Err(message),
@@ -112,6 +118,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         .Ok(s) => {
             for w in s.warnings { std.sys.Stdio.eprintln("warning: $w") }
             let _ = try std.sys.Stdio.write_out(report(s, ms))
+            if a.verbose {
+                let _ = try std.sys.Stdio.write_out("  placed: ${s.cloned} cloned, ${s.hardlinked} hard-linked, ${s.copied} copied\n  store: ${gush.store.root()}\n")
+            }
             0
         }
         .Err(msg) => {
