@@ -1284,14 +1284,15 @@ priv fn compute_flags(mut t: Tree) {
     let dev_any = reach(t, true, true)
     for i in 0..n {
         if t.nodes[i].source || t.nodes[i].link { continue }
-        let flags = if prod_req.contains(i) {
+        // npm's calcDepFlags: `dev` unless some production path reaches it, `optional` unless
+        // some path without optional edges does, `devOptional` when neither but no plain
+        // production path does either.
+        let flags = if !prod_any.contains(i) && !dev_any.contains(i) {
             (false, false, false)
-        } else if prod_any.contains(i) {
-            if dev_any.contains(i) { (false, false, true) } else { (false, true, false) }
-        } else if dev_any.contains(i) {
-            (true, !dev_req.contains(i), false)
         } else {
-            (false, false, false)
+            let dev = !prod_any.contains(i)
+            let optional = !prod_req.contains(i) && !dev_req.contains(i)
+            (dev, optional, !prod_req.contains(i) && !dev && !optional)
         }
         t.nodes[i].dev = flags.0
         t.nodes[i].optional = flags.1
