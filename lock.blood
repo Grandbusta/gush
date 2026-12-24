@@ -45,6 +45,8 @@ pub struct Lock {
     /// The project's declared dependencies as the lockfile recorded them: "group name" -> spec.
     pub root_specs: Map<str, str> = Map.new()
     pub entries: Vec<Entry> = []
+    /// Yarn 1: command links as Yarn makes them, (bin folder, command, target file).
+    pub bin_links: Vec<(str, str, str)> = []
 }
 
 /// Why a lockfile could not be used.

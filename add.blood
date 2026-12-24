@@ -37,10 +37,10 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     // A Bun project (bun.lock, no package-lock.json): install exactly what bun.lock pins.
     // Changing it stays Bun's job.
     let has_npm_lock = std.sys.Fs.exists(std.path.join(dir, "package-lock.json"))?
-    let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else { "" }
+    let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else if std.sys.Fs.exists(std.path.join(dir, "yarn.lock"))? { "yarn" } else { "" }
     if !has_npm_lock && !other.is_empty() {
         if !req.adds.is_empty() || !req.removes.is_empty() || req.update {
-            let file = if other == "bun" { "bun.lock" } else { "pnpm-lock.yaml" }
+            let file = if other == "bun" { "bun.lock" } else if other == "yarn" { "yarn.lock" } else { "pnpm-lock.yaml" }
             fail err("this project is locked with $file, which gush installs from but doesn't change yet. Use `$other add` / `$other remove` / `$other update`, then `gush install`.")
         }
         out.summary = gush.install.run(req.opts)?

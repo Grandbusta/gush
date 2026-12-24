@@ -71,6 +71,7 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     let ws_specs: Vec<(str, Map<str, str>)> = []
     let bun_roots: Vec<(str, str)> = []
     let from_pnpm = false
+    let from_yarn1 = false
     let pnpm_set = gush.pnpmlock.Settings {}
     let pnpm_path = std.path.join(o.dir, "pnpm-lock.yaml")
     let lock = if std.sys.Fs.exists(lock_path)? {
@@ -90,6 +91,13 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         ws_specs = b.workspace_specs.clone()
         bun_roots = b.roots.clone()
         b.lock.clone()
+    } else if std.sys.Fs.exists(std.path.join(o.dir, "yarn.lock"))? {
+        let ytext = std.sys.Fs.read_text(std.path.join(o.dir, "yarn.lock")) ?? ""
+        if ytext.contains("__metadata:") {
+            fail InstallError { message: "Yarn 2+ lockfiles aren't supported yet" }
+        }
+        from_yarn1 = true
+        yarn1_lock(o, ytext)?
     } else if std.sys.Fs.exists(pnpm_path)? {
         from_pnpm = true
         pnpm_set = gush.pnpmlock.read_settings(o.dir)
@@ -105,8 +113,8 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     } else {
         fail InstallError { message: "no package-lock.json or bun.lock in ${o.dir}. gush ci installs from an existing lockfile: run `gush install` (or `npm install`) once to create one." }
     }
-    let lock_name = if from_bun { "bun.lock" } else if from_pnpm { "pnpm-lock.yaml" } else { "package-lock.json" }
-    let relock = if from_bun { "bun install" } else if from_pnpm { "pnpm install" } else { "npm install" }
+    let lock_name = if from_bun { "bun.lock" } else if from_pnpm { "pnpm-lock.yaml" } else if from_yarn1 { "yarn.lock" } else { "package-lock.json" }
+    let relock = if from_bun { "bun install" } else if from_pnpm { "pnpm install" } else if from_yarn1 { "yarn install" } else { "npm install" }
 
     // npm ci refuses a lockfile that no longer matches package.json; so does gush.
     let manifest_path = std.path.join(o.dir, "package.json")
@@ -492,7 +500,23 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             bin_dirs.insert(bin_dir_of(o.dir, w.entry))
         }
     }
+    for bl in lock.bin_links { bin_dirs.insert(std.path.join(o.dir, bl.0)) }
+    // Any package's own node_modules/.bin: links left by an earlier layout go too.
+    for w in wants {
+        if !w.entry.link { bin_dirs.insert(std.path.join(std.path.join(o.dir, w.entry.path), "node_modules/.bin")) }
+    }
     for d in bin_dirs.items_view() { remove_path(d)? }
+    for bl in lock.bin_links {
+        if bl.1.is_empty() || bl.1.contains("/") { continue }
+        let target = std.path.join(o.dir, clean_rel(bl.2))
+        if !(std.sys.Fs.exists(target) ?? false) { continue }
+        let dir = std.path.join(o.dir, bl.0)
+        std.sys.Fs.make_dir_all(dir)?
+        let link = std.path.join(dir, bl.1)
+        remove_path(link)?
+        std.sys.Fs.symlink(std.path.relative(dir, target), link)?
+        gush.store.make_executable(target)
+    }
     for w in wants {
         if !desired.contains(w.entry.path) { continue }
         // Bun links a workspace's commands only when the project depends on it.
@@ -618,6 +642,168 @@ priv fn reachable(wants: [Want], present: Map<str, str>, roots: [(str, str)]) ->
     }
     seen
 }
+
+/// Yarn 1: yarn.lock pins versions but not places. Everything is fetched into the store
+/// first (Yarn fetches every locked package too), each package's own package.json supplies
+/// what the lockfile leaves out (peer dependencies, platforms, commands, scripts), and the
+/// layout comes from the port of Yarn's hoister.
+priv fn yarn1_lock(o: Options, text: str) -> gush.lock.Lock needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, http.Client, gush.store.Sys, std.tasks.Tasks } fails { InstallError, std.sys.IoError } {
+    let y = gush.yarnlock.parse(text) catch {
+        gush.yarnlock.YarnLockError { message } => fail InstallError { message }
+    }
+    let pj = std.sys.Fs.read(std.path.join(o.dir, "package.json"))?
+    let top: Vec<str> = []
+    let specs: Map<str, str> = Map.new()
+    let has_ws = false
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(pj)
+        has_ws = c.opt_field("workspaces")?.is_some()
+        for g in ["dependencies", "devDependencies", "optionalDependencies"] {
+            let pairs: Vec<(str, str)> = []
+            gush.lock.read_spec_pairs(c, g, mut pairs)?
+            for p in pairs {
+                top.push("${p.0}@${p.1}")
+                specs.insert("$g ${p.0}", p.1.clone())
+            }
+        }
+        let _peers: Vec<(str, str)> = []
+        gush.lock.read_spec_pairs(c, "peerDependencies", mut _peers)?
+        for p in _peers { specs.insert("peerDependencies ${p.0}", p.1.clone()) }
+    }
+    if has_ws { fail InstallError { message: "Yarn 1 workspaces aren't supported yet" } }
+    for t in top {
+        if !y.patterns.contains(t) {
+            fail InstallError { message: "package.json and yarn.lock are out of sync: $t is in package.json but not in yarn.lock.\nRun `yarn install` to update the lockfile, then run gush again." }
+        }
+    }
+    // Where each package comes from, and its store key.
+    let store = root_store()
+    std.sys.Fs.make_dir_all(store)?
+    let auth = gush.npmrc.load(o.dir)
+    let salt = std.sys.Clock.now()
+    let urls: Vec<str> = []
+    let sris: Vec<str> = []
+    let keys: Vec<str> = []
+    for p in y.pkgs {
+        let r = p.resolved.clone()
+        let hash = r.find("#") ?? std.u64.MAX
+        let url = if hash == std.u64.MAX { r.clone() } else { let u: view str = r[..hash]
+            u.to_owned() }
+        let frag = if hash == std.u64.MAX { "" } else { let f: view str = r[hash + 1..]
+            f.to_owned() }
+        if url.starts_with("file:") || url.is_empty() {
+            fail InstallError { message: "${p.name}@${p.version} comes from \"${p.resolved}\", which gush can't install from yarn.lock yet" }
+        }
+        let sri = if !p.integrity.is_empty() { p.integrity.clone() } else if frag.len() == 40 { gush.registry.sha1_sri(frag) } else { "" }
+        let key = if is_git_resolved(url) {
+            gush.sources.git_key(r)
+        } else if !sri.is_empty() {
+            let i = gush.integrity.parse(sri) catch {
+                gush.integrity.BadIntegrity { text } => fail InstallError { message: "${p.name}: unreadable integrity \"$text\"" }
+            }
+            i.store_key()
+        } else {
+            "url-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(url))[..])}"
+        }
+        urls.push(if is_git_resolved(url) { r.clone() } else { url })
+        sris.push(sri)
+        keys.push(key)
+    }
+    // Fetch what the store lacks.
+    let jobs: Vec<FetchJob> = []
+    let queued: Set<str> = []
+    for i in 0..y.pkgs.len() {
+        if gush.store.has(store, keys[i]) || !queued.insert(keys[i].clone()) { continue }
+        if is_git_resolved(urls[i]) {
+            let _m = gush.add.git_to_store(urls[i], store, gush.add.scratch_dir()) catch {
+                gush.sources.SourceError { message } => fail InstallError { message: "${y.pkgs[i].name}: $message" }
+            }
+            continue
+        }
+        jobs.push(FetchJob {
+            url: urls[i].clone(), auth: gush.npmrc.header_for(auth, urls[i]), integrity: sris[i].clone(),
+            key: keys[i].clone(), label: "${y.pkgs[i].name}@${y.pkgs[i].version}", bins: [], store: store.clone(),
+            salt, base: o.dir.clone(),
+        })
+    }
+    let outs = std.tasks.for_n_bounded(jobs.len(), std.num.max(o.jobs, 1)) { i => fetch_and_store(jobs[i], i) }
+    for k in 0..outs.len() {
+        if !outs[k].ok { fail InstallError { message: outs[k].reason.clone() } }
+    }
+    // What the lockfile leaves out, from each package.json.
+    let platform = node_platform()
+    let arch = node_arch()
+    let names: Vec<str> = []
+    let bins: Vec<Vec<(str, str)>> = []
+    let scripted: Vec<bool> = []
+    let oss: Vec<Vec<str>> = []
+    let cpus: Vec<Vec<str>> = []
+    for i in 0..y.pkgs.len() {
+        let dir = gush.store.package_dir(store, keys[i])
+        let mtext = std.sys.Fs.read(std.path.join(dir, "package.json")) ?? []
+        let name = y.pkgs[i].name.clone()
+        let b: Vec<(str, str)> = []
+        let os: Vec<str> = []
+        let cpu: Vec<str> = []
+        let peers: Vec<str> = []
+        let has_script = std.sys.Fs.exists(std.path.join(dir, "binding.gyp")) ?? false
+        let _m: Option<()> = try {
+            let c = std.json.Cursor.new(mtext)
+            let real = c.str_or("name", "")?
+            if c.opt_field("bin")? is .Some(bv) {
+                gush.lock.read_bins(bv, if real.is_empty() { name.clone() } else { real.clone() }, mut b)?
+            } else if c.opt_field("directories")? is .Some(dirs) {
+                // `directories.bin`: every file in that folder is a command (as Yarn reads it).
+                if dirs.kind()? == std.json.Kind.Object {
+                    let bin_dir = dirs.str_or("bin", "")?
+                    if !bin_dir.is_empty() {
+                        let rel = std.path.normalize(bin_dir)
+                        for f in std.sys.Fs.list(std.path.join(dir, rel)) ?? [] {
+                            if f.name.starts_with(".") { continue }
+                            b.push((f.name.clone(), "$rel/${f.name}"))
+                        }
+                    }
+                }
+            }
+            if c.opt_field("os")? is .Some(x) { gush.lock.read_strs(x, mut os)? }
+            if c.opt_field("cpu")? is .Some(x) { gush.lock.read_strs(x, mut cpu)? }
+            if c.opt_field("peerDependencies")? is .Some(x) {
+                gush.lock.read_keys(x, mut peers)?
+                gush.lock.read_spec_pairs(c, "peerDependencies", mut y.pkgs[i].peer_ranges)?
+            }
+            for ev in ["preinstall", "install", "postinstall"] {
+                if !script_for(mtext, ev).is_empty() { has_script = true }
+            }
+            if !real.is_empty() { name = real }
+        }
+        y.pkgs[i].peers = peers
+        y.pkgs[i].bins = b.clone()
+        y.pkgs[i].incompatible = !allowed(os, platform) || !allowed(cpu, arch)
+        names.push(name)
+        bins.push(b)
+        scripted.push(has_script)
+        oss.push(os)
+        cpus.push(cpu)
+    }
+    gush.yarnlock.resolve_peers(mut y, top)
+    let placed = gush.yarnlock.hoist(y, top)
+    let lock = gush.lock.Lock { version: 3, root_specs: specs }
+    lock.bin_links = gush.yarnlock.bin_links(y, placed)
+    let _ = bins
+    for pl in placed {
+        let i = pl.pkg
+        let e = gush.lock.Entry {
+            path: pl.path.clone(), name: names[i].clone(), version: y.pkgs[i].version.clone(),
+            resolved: urls[i].clone(), integrity: sris[i].clone(),
+            has_install_script: scripted[i], os: oss[i].clone(), cpu: cpus[i].clone(),
+        }
+        for d in y.pkgs[i].deps { e.deps.push(gush.yarnlock.pattern_name(d)) }
+        lock.entries.push(move e)
+    }
+    lock
+}
+
+priv fn root_store() -> str needs { std.sys.Env } { gush.store.root() }
 
 /// `patchedDependencies` from package.json (Bun's top-level field and pnpm's
 /// `pnpm.patchedDependencies`): (package spec, patch file relative to the project).

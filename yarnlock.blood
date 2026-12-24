@@ -1,0 +1,693 @@
+namespace gush.yarnlock
+
+/// Yarn 1's `yarn.lock` ("yarn lockfile v1"): which version and tarball each requested
+/// range resolved to. It doesn't say where packages go, so the layout comes from a port of
+/// Yarn 1's hoister (`PackageHoister`), run on the same inputs Yarn uses.
+pub struct Pkg {
+    /// The folder name (the requested name; an alias keeps its own name).
+    pub name: str
+    pub version: str = ""
+    pub resolved: str = ""
+    pub integrity: str = ""
+    /// Dependencies as patterns (`name@range`), regular first, then optional.
+    pub deps: Vec<str> = []
+    pub optional_names: Vec<str> = []
+    /// From the package's own package.json once downloaded.
+    pub peers: Vec<str> = []
+    pub peer_ranges: Vec<(str, str)> = []
+    pub incompatible: bool = false
+    pub bins: Vec<(str, str)> = []
+}
+
+pub struct YarnLock {
+    pub pkgs: Vec<Pkg> = []
+    /// pattern -> index in `pkgs`
+    pub patterns: Map<str, u64> = Map.new()
+}
+
+@derive(Show)
+pub struct YarnLockError {
+    pub message: str
+}
+
+/// Reads a v1 lockfile.
+pub fn parse(text: str) -> YarnLock fails { YarnLockError } {
+    let out = YarnLock {}
+    let cur: u64 = std.u64.MAX
+    let section = ""
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line = raw.trim_end()
+        if line.is_empty() || line.trim_start().starts_with("#") { continue }
+        let indent = line.len() - line.trim_start().len()
+        let body = line.trim()
+        if indent == 0 {
+            if !body.ends_with(":") { fail YarnLockError { message: "yarn.lock line $line_no: expected a package key" } }
+            let keys_view: view str = body[..body.len() - 1]
+            let keys = keys_view.to_owned()
+            let first = ""
+            let idx = out.pkgs.len()
+            for k in keys.split(", ") {
+                let pat = unquote(k.trim())
+                if first.is_empty() { first = pat.clone() }
+                out.patterns.insert(pat, idx)
+            }
+            out.pkgs.push(Pkg { name: pattern_name(first) })
+            cur = idx
+            section = ""
+            continue
+        }
+        if cur == std.u64.MAX { continue }
+        let (key, value) = split_kv(body)
+        if indent == 2 {
+            if value.is_empty() && body.ends_with(":") {
+                section = key.clone()
+                continue
+            }
+            section = ""
+            if key == "version" { out.pkgs[cur].version = value }
+            else if key == "resolved" { out.pkgs[cur].resolved = value }
+            else if key == "integrity" { out.pkgs[cur].integrity = value }
+        } else if section == "dependencies" {
+            out.pkgs[cur].deps.push("$key@$value")
+        } else if section == "optionalDependencies" {
+            out.pkgs[cur].deps.push("$key@$value")
+            out.pkgs[cur].optional_names.push(key)
+        }
+    }
+    out
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner: view str = s[1..s.len() - 1]
+        return inner.to_owned().replace("\\\"", "\"")
+    }
+    s.clone()
+}
+
+/// `key value` / `"key" "value"` / `key:`.
+priv fn split_kv(body: str) -> (str, str) {
+    if body.starts_with("\"") {
+        let rest_view: view str = body[1..]
+        let rest = rest_view.to_owned()
+        let end = rest.find("\"") ?? rest.len()
+        let k_view: view str = rest[..end]
+        let tail_view: view str = rest[std.num.min(end + 1, rest.len())..]
+        let tail = tail_view.to_owned()
+        let t = tail.trim()
+        let v = if t == ":" { "" } else { unquote(t) }
+        return (k_view.to_owned(), v)
+    }
+    let sp = body.find(" ") ?? std.u64.MAX
+    if sp == std.u64.MAX {
+        let k = if body.ends_with(":") { let kv: view str = body[..body.len() - 1]
+            kv.to_owned() } else { body.clone() }
+        return (k, "")
+    }
+    let k_view: view str = body[..sp]
+    let v_view: view str = body[sp + 1..]
+    (k_view.to_owned(), unquote(v_view.to_owned().trim()))
+}
+
+/// `@scope/name@^1.0.0` -> `@scope/name`.
+pub fn pattern_name(p: str) -> str {
+    let from = if p.starts_with("@") { 1 } else { 0 }
+    let tail_view: view str = p[from..]
+    let tail = tail_view.to_owned()
+    let at = tail.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX { return p.clone() }
+    let n: view str = p[..from + at]
+    n.to_owned()
+}
+
+/// One position in Yarn's hoisting tree.
+priv struct Hm {
+    pub key: str
+    pub parts: Vec<str>
+    pub pkg: u64
+    pub required: bool
+    pub incompatible: bool
+    pub direct: bool = false
+}
+
+priv struct Hoister {
+    pub lock: YarnLock
+    pub hms: Vec<Hm> = []
+    /// Insertion-ordered like the JavaScript Map Yarn uses (a re-set key moves to the end).
+    pub tree: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    pub taint: Map<str, u64> = Map.new()
+    pub queue: Vec<(str, u64)> = []
+}
+
+/// One installed package: path under the project, package index, and whether the project
+/// requires it directly.
+pub struct Placed {
+    pub path: str
+    pub pkg: u64
+    pub direct: bool
+}
+
+/// Yarn 1's flat tree in Yarn's order, for packages that get installed (incompatible
+/// optional ones and what only they need are left out).
+pub fn hoist(lock: YarnLock, top: [str]) -> Vec<Placed> {
+    let h = Hoister { lock: lock.clone() }
+    let patterns = dedupe(h.lock, top)
+    prepass(mut h, patterns.clone())
+    for p in patterns {
+        let i = seed_one(mut h, p, true, std.u64.MAX)
+        if i != std.u64.MAX { h.hms[i].direct = true }
+    }
+    loop {
+        if h.queue.is_empty() { break }
+        let q = h.queue.clone()
+        h.queue = []
+        // Sort by pattern (stable), then packages without peer dependencies first.
+        let order: Vec<u64> = []
+        for i in 0..q.len() { order.push(i) }
+        order.sort_by { a, b =>
+            let c = q[a].0.cmp(q[b].0)
+            if c == Ordering.Equal { a.cmp(b) } else { c }
+        }
+        let sorted: Vec<(str, u64)> = []
+        let with_peers: Vec<(str, u64)> = []
+        for i in order {
+            let pk = h.lock.patterns.lookup(q[i].0) ?? std.u64.MAX
+            if pk != std.u64.MAX && !h.lock.pkgs[pk].peers.is_empty() { with_peers.push(q[i].clone()) } else { sorted.push(q[i].clone()) }
+        }
+        for x in with_peers { sorted.push(x.clone()) }
+        for item in sorted {
+            let info = seed_one(mut h, item.0, false, item.1)
+            if info != std.u64.MAX { hoist_one(mut h, info) }
+        }
+    }
+    propagate_required(mut h)
+    let out: Vec<Placed> = []
+    h.tree.for_each { key, i =>
+        if h.hms[i].required {
+            let path = "node_modules/${std.text.join(h.hms[i].parts.clone(), "/node_modules/")}"
+            out.push(Placed { path, pkg: h.hms[i].pkg, direct: h.hms[i].direct })
+        }
+        let _ = key
+    }
+    out
+}
+
+/// Yarn's `resolvePeerModules`: each peer dependency resolves to the installed version
+/// requested nearest along the package's shortest request path, and every pattern of it
+/// joins the package's dependencies (so the hoister keeps them together).
+pub fn resolve_peers(mut lock: YarnLock, top: [str]) {
+    // Requests as Yarn's resolver makes them: one per dependency edge, from each package's
+    // first resolution, breadth first; parentNames is the path of names above it.
+    let reqs: Vec<Vec<Vec<str>>> = []
+    let pats: Vec<Vec<str>> = []
+    for _ in 0..lock.pkgs.len() {
+        reqs.push([])
+        pats.push([])
+    }
+    let order: Vec<u64> = []
+    let done: Set<u64> = []
+    let queue: Vec<(str, Vec<str>)> = []
+    for t in top { queue.push((t.clone(), [])) }
+    let at: u64 = 0
+    while at < queue.len() {
+        let (p, parents) = queue[at].clone()
+        at += 1
+        let .Some(pk) = lock.patterns.lookup(p) else { continue }
+        reqs[pk].push(parents.clone())
+        if !pats[pk].contains(p) { pats[pk].push(p.clone()) }
+        if !done.insert(pk) { continue }
+        order.push(pk)
+        let next = parents.clone()
+        next.push(lock.pkgs[pk].name.clone())
+        let deps: Vec<str> = lock.pkgs[pk].deps.clone()
+        for d in deps {
+            let dd = d.clone()
+            queue.push((dd, next.clone()))
+        }
+    }
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for pk in order {
+        let n = lock.pkgs[pk].name.clone()
+        let l = by_name.lookup(n) ?? []
+        l.push(pk)
+        by_name.insert(n, l)
+    }
+    for pk in order {
+        if lock.pkgs[pk].peer_ranges.is_empty() || reqs[pk].is_empty() { continue }
+        // The shortest request path (the first of the shortest).
+        let tree_path = reqs[pk][0].clone()
+        for r in reqs[pk] { if r.len() < tree_path.len() { tree_path = r.clone() } }
+        let added: Vec<str> = []
+        for pr in lock.pkgs[pk].peer_ranges.clone() {
+            let best = std.u64.MAX
+            let chosen = std.u64.MAX
+            for cand in by_name.lookup(pr.0) ?? [] {
+                let dist = std.u64.MAX
+                for r in reqs[cand] {
+                    if r.len() > tree_path.len() { continue }
+                    let prefix = true
+                    for i in 0..r.len() { if r[i] != tree_path[i] { prefix = false } }
+                    if prefix && tree_path.len() - r.len() < dist { dist = tree_path.len() - r.len() }
+                }
+                if dist != std.u64.MAX && dist < best {
+                    let v = lock.pkgs[cand].version.clone()
+                    if gush.semver.satisfies_str(pr.1, v) {
+                        best = dist
+                        chosen = cand
+                    }
+                }
+            }
+            if chosen != std.u64.MAX { for p in pats[chosen] { added.push(p.clone()) } }
+        }
+        for p in added { lock.pkgs[pk].deps.push(p.clone()) }
+    }
+}
+
+/// Yarn's command links: each package's own node_modules/.bin gets its dependencies'
+/// commands (nearest installed copy), and the project's node_modules/.bin gets every
+/// installed package's commands (direct dependencies win, otherwise the first in tree
+/// order). Returns (bin folder, command, target file), in linking order (later ones win).
+pub fn bin_links(lock: YarnLock, placed_in: [Placed]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    // Yarn sorts its flat tree by path with localeCompare before linking.
+    let placed: Vec<Placed> = []
+    for p in placed_in { placed.push(p.clone()) }
+    placed.sort_by { a, b => locale_cmp(a.path, b.path) }
+    let locations: Map<u64, Vec<str>> = Map.new()
+    for pl in placed {
+        let l = locations.lookup(pl.pkg) ?? []
+        l.push(pl.path.clone())
+        locations.insert(pl.pkg, l)
+    }
+    for pl in placed {
+        let seen_dep: Set<u64> = []
+        for d in lock.pkgs[pl.pkg].deps {
+            let .Some(dk) = lock.patterns.lookup(d) else { continue }
+            if lock.pkgs[dk].bins.is_empty() || !seen_dep.insert(dk) { continue }
+            let .Some(locs) = locations.lookup(dk) else { continue }
+            let loc = nearest(locs, pl.path, lock.pkgs[dk].name)
+            for b in lock.pkgs[dk].bins {
+                out.push(("${pl.path}/node_modules/.bin", b.0.clone(), "$loc/${b.1}"))
+            }
+        }
+    }
+    // Top level.
+    let first: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for i in 0..placed.len() {
+        let name = lock.pkgs[placed[i].pkg].name.clone()
+        if placed[i].direct || !first.contains(name) { first.insert(name, i) }
+    }
+    let transient: Vec<u64> = []
+    let direct: Vec<u64> = []
+    first.for_each { _, i => if placed[i].direct { direct.push(i) } else { transient.push(i) } }
+    for i in transient { push_top(mut out, lock, placed[i]) }
+    for i in direct { push_top(mut out, lock, placed[i]) }
+    out
+}
+
+/// An approximation of JavaScript's `localeCompare` (ICU root collation) for package paths:
+/// punctuation before digits before letters, letters compared without case first.
+pub fn locale_cmp(a: str, b: str) -> Ordering {
+    let ka = collation_key(a)
+    let kb = collation_key(b)
+    let c = ka.cmp(kb)
+    if c != Ordering.Equal { return c }
+    a.cmp(b)
+}
+
+priv fn collation_key(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) {
+        let r: u8 = if b >= 97u8 && b <= 122u8 { 100u8 + (b - 97u8) }
+            else if b >= 65u8 && b <= 90u8 { 100u8 + (b - 65u8) }
+            else if b >= 48u8 && b <= 57u8 { 80u8 + (b - 48u8) }
+            else if b == 95u8 { 10u8 }
+            else if b == 45u8 { 11u8 }
+            else if b == 44u8 { 12u8 }
+            else if b == 59u8 { 13u8 }
+            else if b == 58u8 { 14u8 }
+            else if b == 33u8 { 15u8 }
+            else if b == 63u8 { 16u8 }
+            else if b == 46u8 { 17u8 }
+            else if b == 39u8 { 18u8 }
+            else if b == 34u8 { 19u8 }
+            else if b == 40u8 { 20u8 }
+            else if b == 41u8 { 21u8 }
+            else if b == 64u8 { 30u8 }
+            else if b == 42u8 { 31u8 }
+            else if b == 47u8 { 32u8 }
+            else if b == 92u8 { 33u8 }
+            else if b == 38u8 { 34u8 }
+            else if b == 35u8 { 35u8 }
+            else if b == 37u8 { 36u8 }
+            else if b == 43u8 { 40u8 }
+            else if b == 126u8 { 45u8 }
+            else if b == 36u8 { 50u8 }
+            else { 60u8 }
+        out.push(r)
+    }
+    out
+}
+
+priv fn push_top(mut out: Vec<(str, str, str)>, lock: YarnLock, pl: Placed) {
+    for b in lock.pkgs[pl.pkg].bins { out.push(("node_modules/.bin", b.0.clone(), "${pl.path}/${b.1}")) }
+}
+
+/// `findNearestInstalledVersionOfPackage`: the location of `name` closest above `from`.
+priv fn nearest(locs: [str], from: str, name: str) -> str {
+    let best = locs[0].clone()
+    let best_d = std.u64.MAX
+    for loc in locs {
+        let cur = "$from/node_modules"
+        let d: u64 = 0
+        loop {
+            if "$cur/$name" == loc || "$cur/node_modules/$name" == loc {
+                if d < best_d {
+                    best_d = d
+                    best = loc.clone()
+                }
+                break
+            }
+            let up = std.path.parent(cur) ?? ""
+            if up == cur || up.is_empty() {
+                if ("node_modules/$name" == loc) && d + 1 < best_d {
+                    best_d = d + 1
+                    best = loc.clone()
+                }
+                break
+            }
+            cur = up
+            d += 1
+        }
+    }
+    best
+}
+
+priv fn dedupe(lock: YarnLock, patterns: [str]) -> Vec<str> {
+    let seen: Set<u64> = []
+    let out: Vec<str> = []
+    for p in patterns {
+        let .Some(i) = lock.patterns.lookup(p) else { continue }
+        if seen.insert(i) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn implode(parts: Vec<str>) -> str { std.text.join(parts, "#") }
+
+priv fn taint_key(mut h: Hoister, key: str, info: u64) -> bool {
+    if h.taint.lookup(key) is .Some(t) {
+        if h.hms[t].pkg != h.hms[info].pkg { return false }
+    }
+    h.taint.insert(key.clone(), info)
+    true
+}
+
+/// `_seed`: a package placed under `parent` (or at the top), its dependencies queued.
+priv fn seed_one(mut h: Hoister, pattern: str, direct: bool, parent: u64) -> u64 {
+    let .Some(pk) = h.lock.patterns.lookup(pattern) else { return std.u64.MAX }
+    let incompatible = h.lock.pkgs[pk].incompatible
+    let required = direct && !incompatible
+    let parts: Vec<str> = []
+    if parent != std.u64.MAX {
+        let pkey = h.hms[parent].key.clone()
+        if (h.tree.get_cloned(pkey) ?? std.u64.MAX) != parent { return std.u64.MAX }
+        if !direct && !incompatible && h.hms[parent].required { required = true }
+        parts = h.hms[parent].parts.clone()
+    }
+    parts.push(h.lock.pkgs[pk].name.clone())
+    let key = implode(parts.clone())
+    let idx = h.hms.len()
+    h.hms.push(Hm { key: key.clone(), parts, pkg: pk, required, incompatible })
+    h.tree.insert(key.clone(), idx)
+    let _ = taint_key(mut h, key, idx)
+    let pushed: Set<str> = []
+    let deps: Vec<str> = h.lock.pkgs[pk].deps.clone()
+    for d in deps {
+        let dd = d.clone()
+        if pushed.insert(d.clone()) { h.queue.push((dd, idx)) }
+    }
+    idx
+}
+
+priv fn hoist_one(mut h: Hoister, info: u64) {
+    let old_key = h.hms[info].key.clone()
+    let raw = h.hms[info].parts.clone()
+    let _ = h.tree.remove(old_key)
+    let (parts, dup) = new_parts(mut h, old_key, info, raw.clone())
+    let new_key = implode(parts.clone())
+    if dup {
+        taint_parents(mut h, info, raw.clone(), parts.len() - 1)
+        return
+    }
+    if old_key == new_key {
+        set_key(mut h, info, old_key.clone(), raw.clone())
+        return
+    }
+    taint_parents(mut h, info, raw.clone(), parts.len() - 1)
+    set_key(mut h, info, new_key.clone(), parts.clone())
+}
+
+priv fn set_key(mut h: Hoister, info: u64, key: str, parts: Vec<str>) {
+    h.hms[info].key = key.clone()
+    h.hms[info].parts = parts.clone()
+    h.tree.insert(key.clone(), info)
+}
+
+/// `taintParents`: reserve this name at each level between the new and old positions.
+priv fn taint_parents(mut h: Hoister, info: u64, old_parts: Vec<str>, start: u64) {
+    if old_parts.is_empty() { return }
+    let process = old_parts.slice(0, old_parts.len() - 1)
+    let name = h.lock.pkgs[h.hms[info].pkg].name.clone()
+    for i in start..process.len() {
+        let p = process.slice(0, i)
+        p.push(name.clone())
+        let _ = taint_key(mut h, implode(p), info)
+    }
+}
+
+/// `getNewParts`: the highest position this package can take.
+priv fn new_parts(mut h: Hoister, key: str, info: u64, parts_in: Vec<str>) -> (Vec<str>, bool) {
+    let parts = parts_in.clone()
+    let step_up = false
+    let name = parts.pop() ?? ""
+    let me = h.hms[info].pkg
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let check = parts.slice(0, i)
+        check.push(name.clone())
+        let ck = implode(check.clone())
+        if h.tree.get_cloned(ck) is .Some(ex) {
+            if h.hms[ex].pkg == me {
+                if !h.hms[ex].required && h.hms[info].required { h.hms[ex].required = true }
+                return (check, true)
+            }
+            break
+        }
+        if h.taint.lookup(ck) is .Some(t) { if h.hms[t].pkg != me { break } }
+    }
+    let peers = h.lock.pkgs[me].peers.clone()
+    let stack: Vec<str> = []
+    while parts.len() > 0 {
+        // Never above the level where a peer dependency sits.
+        let peer_here = false
+        for peer in peers {
+            let pc = parts.clone()
+            pc.push(peer.clone())
+            if h.tree.contains(implode(pc)) { peer_here = true }
+        }
+        if peer_here { break }
+        let cp = parts.clone()
+        cp.push(name.clone())
+        let ck = implode(cp)
+        if h.tree.contains(ck) {
+            step_up = true
+            break
+        }
+        if key != ck && h.taint.contains(ck) {
+            step_up = true
+            break
+        }
+        stack.push(parts.pop() ?? "")
+    }
+    parts.push(name.clone())
+    if !valid_position(h, parts.clone(), me) { step_up = true }
+    while step_up && !stack.is_empty() {
+        let _ = parts.pop() ?? ""
+        parts.push(stack.pop() ?? "")
+        parts.push(name.clone())
+        if valid_position(h, parts.clone(), me) { step_up = false }
+    }
+    (parts, false)
+}
+
+priv fn valid_position(h: Hoister, parts: Vec<str>, me: u64) -> bool {
+    if parts.is_empty() { return false }
+    let key = implode(parts)
+    if h.tree.get_cloned(key) is .Some(ex) { if h.hms[ex].pkg == me { return true } }
+    if h.taint.lookup(key) is .Some(t) { if h.hms[t].pkg != me { return false } }
+    true
+}
+
+/// `prepass`: when a package has several versions, the one most packages use goes to the top.
+priv fn prepass(mut h: Hoister, patterns_in: Vec<str>) {
+    let patterns = patterns_in.clone()
+    patterns.sort()
+    let root_names: Set<str> = []
+    let names: Vec<str> = []
+    // name -> [(version, pattern, parents)]
+    let occ = Occ {}
+    let visited: Map<str, Vec<(u64, Vec<u64>, str)>> = Map.new()
+    for p in patterns {
+        let .Some(pk) = h.lock.patterns.lookup(p) else { continue }
+        let _ = root_names.insert(h.lock.pkgs[pk].name.clone())
+        add(h.lock, p.clone(), [], [], mut visited, mut occ, mut names)
+    }
+    for name in names {
+        let versions = occ.versions.lookup(name) ?? []
+        if versions.len() == 1 { continue }
+        if h.tree.contains(name) { continue }
+        if root_names.contains(name) { continue }
+        let best: u64 = 0
+        let best_pattern = ""
+        // Yarn sorts the version strings first: ties go to the first in string order.
+        let sorted = versions.clone()
+        sorted.sort_by { x, y => x.0.cmp(y.0) }
+        for v in sorted {
+            let n = (occ.parents.lookup("$name@${v.0}") ?? []).len()
+            if best == 0 || n > best {
+                best = n
+                best_pattern = v.1.clone()
+            }
+        }
+        if best > 1 { let _ = seed_one(mut h, best_pattern, false, std.u64.MAX) }
+    }
+}
+
+priv fn visit_add(lock: YarnLock, pk: u64, ancestry: Vec<u64>, pattern: str, mut occ: Occ, mut names: Vec<str>) {
+    let name = lock.pkgs[pk].name.clone()
+    let version = lock.pkgs[pk].version.clone()
+    if !occ.versions.contains(name) {
+        occ.versions.insert(name.clone(), [])
+        names.push(name.clone())
+    }
+    let vkey = "$name@$version"
+    if !occ.parents.contains(vkey) {
+        let list = occ.versions.lookup(name) ?? []
+        list.push((version.clone(), pattern.clone()))
+        occ.versions.insert(name.clone(), list)
+        occ.parents.insert(vkey.clone(), [])
+    }
+    if !ancestry.is_empty() {
+        let set = occ.parents.lookup(vkey) ?? []
+        let _ = set.insert(ancestry[ancestry.len() - 1])
+        occ.parents.insert(vkey, set)
+    }
+}
+
+/// prepass bookkeeping: name -> [(version, first pattern)], "name@version" -> dependents.
+priv struct Occ {
+    pub versions: Map<str, Vec<(str, str)>> = Map.new()
+    pub parents: Map<str, Set<u64>> = Map.new()
+}
+
+priv fn add(lock: YarnLock, pattern: str, ancestry: Vec<u64>, ancestry_patterns: Vec<str>, mut visited: Map<str, Vec<(u64, Vec<u64>, str)>>, mut occ: Occ, mut names: Vec<str>) {
+    let .Some(pk) = lock.patterns.lookup(pattern) else { return }
+    if ancestry.contains(pk) { return }
+    if visited.lookup(pattern) is .Some(seen) {
+        for v in seen { visit_add(lock, v.0, v.1.clone(), v.2.clone(), mut occ, mut names) }
+        visit_add(lock, pk, ancestry.clone(), pattern.clone(), mut occ, mut names)
+        return
+    }
+    visit_add(lock, pk, ancestry.clone(), pattern.clone(), mut occ, mut names)
+    let anc = ancestry.clone()
+    anc.push(pk)
+    for d in lock.pkgs[pk].deps.clone() {
+        let ap = ancestry_patterns.clone()
+        ap.push(d.clone())
+        add(lock, d, anc.clone(), ap, mut visited, mut occ, mut names)
+    }
+    let mine = visited.lookup(pattern) ?? []
+    mine.push((pk, ancestry.clone(), pattern.clone()))
+    visited.insert(pattern.clone(), mine)
+    for a in ancestry_patterns {
+        if visited.lookup(a) is .Some(list) {
+            let l2 = list.clone()
+            l2.push((pk, ancestry.clone(), pattern.clone()))
+            visited.insert(a.clone(), l2)
+        }
+    }
+}
+
+/// `_propagateRequired`: what a required package depends on is required too.
+priv fn propagate_required(mut h: Hoister) {
+    let todo: Vec<u64> = []
+    h.tree.for_each { _, i => if h.hms[i].required { todo.push(i) } }
+    let at: u64 = 0
+    while at < todo.len() {
+        let info = todo[at]
+        at += 1
+        for d in h.lock.pkgs[h.hms[info].pkg].deps.clone() {
+            let .Some(dpk) = h.lock.patterns.lookup(d) else { continue }
+            let dname = h.lock.pkgs[dpk].name.clone()
+            let parts = h.hms[info].parts.clone()
+            let found = std.u64.MAX
+            let i = parts.len() + 1
+            while i > 0 {
+                i -= 1
+                let c = parts.slice(0, i)
+                c.push(dname.clone())
+                if h.tree.get_cloned(implode(c)) is .Some(x) {
+                    found = x
+                    break
+                }
+            }
+            if found == std.u64.MAX { continue }
+            if !h.hms[found].required && !h.hms[found].incompatible {
+                h.hms[found].required = true
+                todo.push(found)
+            }
+        }
+    }
+}
+
+test "reads a v1 lockfile" {
+    let text = "# yarn lockfile v1\n\n\n\"@babel/a@^7.0.0\", \"@babel/a@^7.1.0\":\n  version \"7.2.0\"\n  resolved \"https://registry.yarnpkg.com/@babel/a/-/a-7.2.0.tgz#abc\"\n  integrity sha512-xyz\n  dependencies:\n    b \"^1.0.0\"\n  optionalDependencies:\n    fsevents \"~2.3.1\"\n\nb@^1.0.0:\n  version \"1.4.0\"\n"
+    let l = parse(text)?
+    assert l.pkgs.len() == 2
+    assert l.pkgs[0].name == "@babel/a" && l.pkgs[0].version == "7.2.0"
+    assert l.pkgs[0].integrity == "sha512-xyz"
+    assert (l.patterns.lookup("@babel/a@^7.1.0") ?? 9) == 0
+    assert l.pkgs[0].deps[0] == "b@^1.0.0" && l.pkgs[0].deps[1] == "fsevents@~2.3.1"
+    assert l.pkgs[0].optional_names[0] == "fsevents"
+}
+
+test "sorts paths like localeCompare" {
+    assert locale_cmp("node_modules/@babel/core/node_modules/semver", "node_modules/semver") == Ordering.Less
+    assert locale_cmp("node_modules/a-b", "node_modules/a/node_modules/x") == Ordering.Less
+    assert locale_cmp("node_modules/Zed", "node_modules/apple") == Ordering.Greater
+}
+
+test "hoists like yarn 1" {
+    // root -> a@1 (-> c@1), b@1 (-> c@2): c@1 goes to the top (a was first), c@2 nests under b.
+    let l = YarnLock {}
+    l.pkgs.push(Pkg { name: "a", version: "1.0.0", deps: ["c@^1"] })
+    l.pkgs.push(Pkg { name: "b", version: "1.0.0", deps: ["c@^2"] })
+    l.pkgs.push(Pkg { name: "c", version: "1.0.0" })
+    l.pkgs.push(Pkg { name: "c", version: "2.0.0" })
+    l.patterns.insert("a@^1", 0)
+    l.patterns.insert("b@^1", 1)
+    l.patterns.insert("c@^1", 2)
+    l.patterns.insert("c@^2", 3)
+    let t = hoist(l, ["a@^1", "b@^1"])
+    assert t.len() == 4
+    let paths: Map<str, u64> = Map.new()
+    for p in t { paths.insert(p.path.clone(), p.pkg) }
+    assert (paths.lookup("node_modules/a") ?? 9) == 0
+    assert (paths.lookup("node_modules/b") ?? 9) == 1
+    assert (paths.lookup("node_modules/b/node_modules/c") ?? 9) == 3
+    assert (paths.lookup("node_modules/c") ?? 9) == 2
+}

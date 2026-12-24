@@ -382,7 +382,7 @@ priv fn read_list(v: std.json.Cursor, key: str, mut out: Vec<str>) fails { std.j
 }
 
 /// A hex sha1 shasum as an SRI string.
-priv fn sha1_sri(hex: str) -> str {
+pub fn sha1_sri(hex: str) -> str {
     let raw: [u8; 20] = [0u8; 20]
     let n = std.enc.hex_decode(hex, mut raw) ?? 0
     if n != 20 { return "" }
