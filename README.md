@@ -3,8 +3,9 @@
 **Fast npm installs from a shared store.** Gush installs, adds and removes packages like npm
 and writes the same `package-lock.json`, but downloads each package once per machine, clones
 it into `node_modules` instead of copying, and only touches what changed since the last
-install. With a warm cache it's 13× faster than npm, 6× faster than pnpm and 3× faster than
-bun, and a second project costs about 10 MB of disk instead of 500.
+install. With a warm cache it's 13× faster than npm, 6× faster than pnpm and as fast as Bun;
+when nothing changed it's about 4× faster than Bun. A second project costs about 10 MB of disk
+instead of 500.
 
 ![npm vs Gush installing the same Next.js app with a warm cache: npm 4.33s, Gush 0.27s](docs/demo.gif)
 
@@ -26,18 +27,21 @@ Already up to date: 403 packages (2ms)
 
 Installing a Next.js app (403 packages):
 
-| | npm | Yarn | pnpm | bun | **Gush** |
+| | npm | Yarn | pnpm | Bun | **Gush** |
 |---|---:|---:|---:|---:|---:|
-| Warm cache | 3.94 s | 3.50 s | 1.88 s | 0.89 s | **0.29 s** |
-| Nothing changed | 0.24 s | 0.14 s | 0.25 s | 0.03 s | **0.02 s** |
+| Warm cache | 3.94 s | 3.50 s | 1.88 s | 0.30 s | **0.29 s** |
+| Nothing changed | 0.24 s | 0.14 s | 0.25 s | 0.07 s | **0.02 s** |
 | Disk used by 3 projects | 1.6 GB | 1.6 GB | 63 MB | 30 MB | **30 MB** |
 
-**With a warm cache, Gush is 13× faster than npm, 12× faster than Yarn, 6× faster than pnpm
-and 3× faster than bun.**
+**With a warm cache, Gush is 13× faster than npm, 12× faster than Yarn and 6× faster than pnpm,
+and level with Bun. When nothing changed, it's about 4× faster than Bun.**
 
-<sub>Apple Silicon Mac, Node 26.15, npm 11.21, Yarn 1.22, pnpm 10.20, bun 1.2; each tool with
+<sub>Apple Silicon Mac, Node 26.15, npm 11.21, Yarn 1.22, pnpm 10.20, Bun 1.5; each tool with
 its own cache, best of 3 runs. First-time installs (downloading everything) depend mostly on
-your network and are about even across npm, pnpm, bun and Gush.</sub>
+your network and are about even across npm, pnpm, Bun and Gush.</sub>
+
+The same comparison runs on Linux (x64 and arm64) in GitHub Actions whenever
+[`benchmarks/`](benchmarks/) changes; that folder also explains how to run it yourself.
 
 ## Install
 
@@ -331,4 +335,5 @@ than the lockfile's gets a one-line note and never blocks the install.
 blood test --all-reaching   # unit tests
 blood check && blood lint
 blood build gush.main -o gush
+bash benchmarks/bench.sh ./gush   # time npm, pnpm, Yarn, Bun and Gush (see benchmarks/)
 ```
