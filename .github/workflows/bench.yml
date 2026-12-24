@@ -41,6 +41,8 @@ jobs:
           blood-version: ${{ env.BLOOD_VERSION }}
       - uses: oven-sh/setup-bun@v2
         if: ${{ !matrix.optional || inputs.macos }}
+        with:
+          bun-version: 1.5.x
       - name: pnpm and Yarn
         if: ${{ !matrix.optional || inputs.macos }}
         run: npm install -g pnpm@10 yarn@1

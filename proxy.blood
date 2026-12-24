@@ -244,9 +244,40 @@ priv fn host_at(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, index: u64) ->
 
 /// Adds the certificates of a PEM file to the system's trusted roots (for proxies that
 /// re-sign TLS with a company CA).
-pub layer gush.proxy.Roots(move extra_pem: Vec<u8>): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+/// Where `Roots` keeps the system roots once loaded.
+pub fn roots_cache() -> std.sync.Shared<std.sync.Mutex<Option<std.sys.RootSource>>> {
+    std.sync.Shared.new(std.sync.Mutex.new(Option.None))
+}
+
+/// The system roots, loaded once. The HTTP client caches roots only after its first load
+/// finishes, so the dozens of downloads an install starts at once would each load the whole
+/// system trust store; on macOS those loads queue up behind one system service and new
+/// connections came online about ten a second. Here the first caller loads while the others
+/// wait for it under the lock.
+fn cached_system_roots(cache: std.sync.Shared<std.sync.Mutex<Option<std.sys.RootSource>>>) -> std.sys.RootSource needs { std.sys.TlsRoots } fails { std.sys.IoError } {
+    let got: Result<std.sys.RootSource, std.sys.IoError> = std.sync.Shared.with_mutex(cache) { mut c =>
+        match c {
+            .Some(r) => Result.Ok(r.clone()),
+            .None => {
+                let loaded: Result<std.sys.RootSource, std.sys.IoError> = try {
+                    Result.Ok(std.sys.TlsRoots.system_roots()?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if loaded is .Ok(r) { c = Option.Some(r.clone()) }
+                loaded
+            }
+        }
+    }
+    match move got {
+        .Ok(r) => r,
+        .Err(err) => fail err,
+    }
+}
+
+pub layer gush.proxy.Roots(move extra_pem: Vec<u8>, move cache: std.sync.Shared<std.sync.Mutex<Option<std.sys.RootSource>>>): std.sys.TlsRoots needs { std.sys.TlsRoots } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        let base = std.sys.TlsRoots.system_roots()?
+        let base = cached_system_roots(cache)?
         if extra_pem.is_empty() { return base }
         match move base {
             std.sys.RootSource.Pem { bytes } => {
