@@ -278,13 +278,22 @@ pub fn parse(text: [u8], dir: str, regs: gush.registry.Registries, set: Settings
 
 /// Workspace folders hoisted under their package names, found from the link targets.
 priv fn hoist(mut entries: Vec<gush.lock.Entry>, mut rec: Vec<(str, str, bool)>, nodes: [Node], index: Map<str, u64>, ws_links: [(str, str)], direct: [(str, str)], root_aliases: Set<str>, set: Settings) {
-    let hoisted: Set<str> = root_aliases.clone()
-    // Depth -1: workspace packages, then the projects' direct dependencies (first alias wins).
+    // Depth -1: workspace packages (hoisted privately even when the project depends on
+    // them), then the projects' direct dependencies (first alias wins).
+    let hoisted: Set<str> = []
     let first: Vec<(str, str)> = []
     let seen_alias: Set<str> = []
     for w in ws_links {
-        if seen_alias.insert(w.0.clone()) { first.push(w.clone()) }
+        if !seen_alias.insert(w.0.clone()) { continue }
+        let public = matches(set.public_hoist_pattern, w.0)
+        if !public && !matches(set.hoist_pattern, w.0) { continue }
+        let low = lower(w.0)
+        if public && root_aliases.contains(low) { continue }
+        if !hoisted.insert(low) { continue }
+        let p = if public { "node_modules/${w.0}" } else { "node_modules/.pnpm/node_modules/${w.0}" }
+        push_link(mut entries, p, w.0, w.1, nodes, index, false, false, "")
     }
+    for a in root_aliases.items_view() { let _ = hoisted.insert(a.clone()) }
     for d in direct {
         if seen_alias.insert(d.0.clone()) { first.push(d.clone()) }
     }
@@ -390,9 +399,8 @@ priv fn read_resolution(doc: yaml.Doc, p: yaml.NodeId, regs: gush.registry.Regis
         let commit = field(doc, r, "commit")
         e.resolved = if repo.starts_with("git+") || repo.starts_with("git:") { "$repo#$commit" } else { "git+$repo#$commit" }
     } else if kind == "directory" {
-        fail PnpmLockError { message: "${e.name} comes from the local folder ${field(doc, r, "directory")}, which gush can't install from pnpm-lock.yaml yet" }
+        e.resolved = "dir:${field(doc, r, "directory")}"
     } else if !tarball.is_empty() {
-        if tarball.starts_with("file:") { fail PnpmLockError { message: "${e.name} comes from the local tarball $tarball, which gush can't install from pnpm-lock.yaml yet" } }
         e.resolved = tarball
     } else {
         e.resolved = "${regs.base_for(e.name)}${e.name}/-/${gush.lock.bare_name(e.name)}-${e.version}.tgz"

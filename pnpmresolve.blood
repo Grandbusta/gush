@@ -1192,7 +1192,7 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
     if w.spec.starts_with("workspace:") || w.spec.starts_with("link:") {
         let target = if w.spec.starts_with("link:") {
             let v: view str = w.spec[5..]
-            std.path.normalize(std.path.join(project_dir(im_id), v.to_owned()))
+            std.path.normalize(std.path.join(if f_depth == 0 { project_dir(im_id) } else { "" }, v.to_owned()))
         } else {
             let v: view str = w.spec[10..]
             let rest = v.to_owned()
@@ -1205,15 +1205,32 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
             }
         }
         let clean = if target == "." { "" } else { target }
+        // pnpm 10.20 links workspace: dependencies even when injected
+        // (dependenciesMeta.injected, injectWorkspacePackages): checked against it.
+        let base = if f_depth == 0 { project_dir(im_id) } else { "" }
         addr.link = true
-        addr.pkg = "link:${rel_path(project_dir(im_id), clean)}"
+        addr.pkg = "link:${rel_path(base, clean)}"
         addr.node = link_node(mut ctx, if clean.is_empty() { "." } else { clean.clone() })
         return .Some(addr)
     }
-    if !is_registry_spec(w.spec) {
+    let local: Option<Man> = .None
+    let local_id = ""
+    if w.spec.starts_with("file:") {
+        let v: view str = w.spec[5..]
+        let base = if f_depth == 0 { project_dir(im_id) } else {
+            match ctx.pkgs.get_view(f_parent) {
+                .Some(pp) => pp.dir.clone()
+                .None => ""
+            }
+        }
+        let rel = std.path.normalize(std.path.join(if base.is_empty() { "." } else { base.clone() }, v.to_owned()))
+        let m = local_manifest(ctx.dir, rel)?
+        local_id = "${m.name}@file:$rel"
+        local = .Some(m)
+    } else if !is_registry_spec(w.spec) {
         fail ResolveError { message: "${w.alias}@${w.spec}: gush can't resolve this kind of dependency for pnpm-lock.yaml yet" }
     }
-    let (real, range0) = unalias(w.alias, w.spec)
+    let (real, range0) = if local is .Some(lm) { (lm.name.clone(), lm.version.clone()) } else { unalias(w.alias, w.spec) }
     let range = if !preferred.is_empty() { preferred.clone() } else { range0.clone() }
     // The current lockfile's choice for a project's dependency, when it still fits.
     let version = ""
@@ -1229,6 +1246,7 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
             }
         }
     }
+    if local.is_some() { version = range0.clone() }
     if version.is_empty() && selector_kind(range) == 0u8 && ctx.old_pkgs.contains("$real@${range.trim()}") {
         version = range.trim()
     }
@@ -1245,7 +1263,7 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
             fail ResolveError { message: "no version of $real matches \"$range\"" }
         }
     }
-    let id = "$real@$version"
+    let id = if local_id.is_empty() { "$real@$version" } else { local_id.clone() }
     let ap = ctx.all_pref.lookup(real) ?? []
     if !ap.contains(version) {
         ap.push(version.clone())
@@ -1254,7 +1272,8 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
     if contains_sequence(f_parent_ids, f_parent, id) || id == f_parent { return .None }
     let is_new = !ctx.pkgs.contains(id)
     if is_new {
-        let .Some(m0) = get_man(mut ctx, real, version) else {
+        let got: Option<Man> = if local is .Some(lm) { Option.Some(lm.clone()) } else { get_man(mut ctx, real, version) }
+        let .Some(m0) = got else {
             if w.optional { return .None }
             fail ResolveError { message: "can't read the manifest of $id" }
         }
@@ -1262,6 +1281,13 @@ priv fn resolve_one(mut ctx: Ctx, fi: u64, w0: Wanted) -> Option<Addr> needs { h
         extend(mut m, ctx.ext)
         apply_overrides(mut m, ctx.overrides)
         let p = make_pkg(ctx, m)
+        if !local_id.is_empty() {
+            p.id = local_id.clone()
+            p.path_id = local_id.clone()
+            let (_, d) = split_name_range(local_id)
+            let dv: view str = d[5..]
+            p.dir = dv.to_owned()
+        }
         for x in p.man.peers { let _ = ctx.all_peer_names.insert(x.0.clone()) }
         for x in p.man.peers_meta { let _ = ctx.all_peer_names.insert(x.0.clone()) }
         ctx.pkgs.insert(id.clone(), p)
@@ -2673,7 +2699,11 @@ priv fn build_model(ctx: Ctx, pc: PCtx, directs: [Vec<Addr>], deps_by_project: [
     m.catalogs = cats
     for i in 0..ctx.projects.len() {
         let p = ctx.projects[i].clone()
-        let im = gush.pnpmwrite.Importer { id: p.id.clone(), meta: p.meta.clone(), publish_dir: p.publish_dir.clone() }
+        let im = gush.pnpmwrite.Importer { id: p.id.clone(), publish_dir: p.publish_dir.clone() }
+        // dependenciesMeta is recorded with the project's non-linked dependencies.
+        let any_pkg = false
+        for a in directs[i] { if !a.link { any_pkg = true } }
+        if any_pkg { im.meta = p.meta.clone() }
         let names: Vec<str> = []
         for g in [p.dev.clone(), p.deps.clone(), p.optional.clone()] { for d in g { if !names.contains(d.0) { names.push(d.0.clone()) } } }
         let peer_deps: Vec<(str, str)> = []
@@ -2728,6 +2758,9 @@ priv fn build_model(ctx: Ctx, pc: PCtx, directs: [Vec<Addr>], deps_by_project: [
         if !seen_pkgs.insert(key.clone()) { continue }
         let pe = gush.pnpmwrite.Package { key }
         pe.resolution = lock_resolution(ctx, pkg.to_owned())
+        let is_dir = false
+        for r in pe.resolution { if r.0 == "type" && r.1 == "directory" { is_dir = true } }
+        if pe.key.contains(":") && !is_dir { pe.version = pkg.version.clone() }
         pe.engines = pkg.man.engines.clone()
         pe.cpu = pkg.man.cpu.clone()
         pe.os = pkg.man.os.clone()
@@ -2803,4 +2836,42 @@ priv fn satisfiable(set: [gush.semver.Comparator]) -> bool {
         }
     }
     true
+}
+
+/// The manifest of a local folder or tarball (`rel` relative to the lockfile's folder), with
+/// pnpm's resolution for it.
+priv fn local_manifest(root: str, rel: str) -> Man needs { std.sys.Fs } fails { ResolveError } {
+    let abs = std.path.join(root, rel)
+    let tarball = rel.ends_with(".tgz") || rel.ends_with(".tar.gz") || rel.ends_with(".tar")
+    if tarball {
+        let data = std.sys.Fs.read(abs) catch {
+            std.sys.IoError { .. } => fail ResolveError { message: "can't read $abs" }
+        }
+        let files = gush.unpack.read_tgz(data) catch {
+            gush.unpack.UnpackError { reason } => fail ResolveError { message: "$abs: $reason" }
+        }
+        let pj: Vec<u8> = []
+        for f in files { if f.path == "package.json" { pj = f.data.clone() } }
+        let mo: Option<Man> = try read_version_manifest(std.json.Cursor.new(pj), "", "")
+        let .Some(m0) = mo else { fail ResolveError { message: "$abs has no readable package.json" } }
+        let m = m0
+        m.version = json_version(pj)
+        let sri = "sha512-${std.enc.base64_str(std.crypto.sha512(data)[..], std.enc.Base64.Standard)}"
+        m.resolution = [("integrity", sri), ("tarball", "file:$rel")]
+        return m
+    }
+    let pj = std.sys.Fs.read(std.path.join(abs, "package.json")) catch {
+        std.sys.IoError { .. } => fail ResolveError { message: "no package.json in $abs" }
+    }
+    let mo: Option<Man> = try read_version_manifest(std.json.Cursor.new(pj), "", "")
+    let .Some(m0) = mo else { fail ResolveError { message: "$abs/package.json is not valid JSON" } }
+    let m = m0
+    m.version = json_version(pj)
+    m.resolution = [("directory", rel.clone()), ("type", "directory")]
+    m
+}
+
+priv fn json_version(pj: [u8]) -> str {
+    let v: Option<str> = try std.json.Cursor.new(pj).str_or("version", "")
+    v ?? ""
 }

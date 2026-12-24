@@ -190,6 +190,10 @@ pub fn run(o: Options) -> Summary needs { std.sys.Fs, std.sys.Env, std.sys.Proce
             "link:${e.resolved}"
         } else if is_git_resolved(e.resolved) {
             gush.add.git_store_key(e.resolved, from_bun)
+        } else if e.resolved.starts_with("dir:") {
+            // A local folder copied in (pnpm's `directory` resolution).
+            let rel_v: view str = e.resolved[4..]
+            gush.pnpmlocal.dir_key(o.dir, rel_v.to_owned())?
         } else if !e.integrity.is_empty() {
             let i = gush.integrity.parse(e.integrity) catch {
                 gush.integrity.BadIntegrity { text } => fail InstallError { message: "${e.path}: unreadable integrity \"$text\"" }
