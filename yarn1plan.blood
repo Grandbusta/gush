@@ -1,0 +1,107 @@
+namespace gush.yarn1plan
+
+/// The Yarn 1 install plan (layout, command links, integrity record) cached per project and
+/// keyed by a hash of everything it is computed from: yarn.lock, package.json, the
+/// workspaces' manifests, and the machine's platform. A no-op install then skips reading every
+/// package.json and re-running the hoister.
+const FORMAT: str = "gush-yarn1-plan 1"
+
+/// The cache key for a project.
+pub fn key(lock_text: str, pj: [u8], wss: [(str, Vec<u8>)]) -> str needs { std.sys.Env } {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("$FORMAT\n${gush.install.node_platform()}-${gush.install.node_arch()}\n"))
+    h.update(std.bytes.of_str(lock_text))
+    h.update(std.bytes.of_str("\n--package.json--\n"))
+    h.update(pj)
+    for w in wss {
+        h.update(std.bytes.of_str("\n--${w.0}--\n"))
+        h.update(w.1)
+    }
+    std.enc.hex_str(h.finish()[..])
+}
+
+priv fn path_for(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let abs = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let id = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(abs))[..12])
+    std.path.join(std.path.join(gush.store.root(), "yarn1-plans"), id)
+}
+
+/// The cached plan for `dir`, when its key still matches.
+pub fn load(dir: str, k: str) -> Option<gush.lock.Lock> needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text(path_for(dir)) ?? ""
+    if text.is_empty() { return .None }
+    let lock = gush.lock.Lock { version: 3 }
+    let integ = gush.yarn1integrity.Integrity { on: true }
+    let first = true
+    for line in text.lines() {
+        let f: Vec<str> = []
+        for x in line.split("\t") { f.push(x.clone()) }
+        if first {
+            if f.len() != 2 || f[0] != FORMAT || f[1] != k { return .None }
+            first = false
+            continue
+        }
+        let tag = f[0].clone()
+        if tag == "spec" && f.len() == 3 { lock.root_specs.insert(f[1].clone(), f[2].clone()) }
+        else if tag == "bin" && f.len() == 4 { lock.bin_links.push((f[1].clone(), f[2].clone(), f[3].clone())) }
+        else if tag == "ipat" && f.len() == 2 { integ.patterns.push(f[1].clone()) }
+        else if tag == "ient" && f.len() == 3 { integ.entries.push((f[1].clone(), f[2].clone())) }
+        else if tag == "ifold" && f.len() == 2 { integ.folders.push(f[1].clone()) }
+        else if tag == "entry" && f.len() == 11 {
+            let e = gush.lock.Entry { path: f[1].clone(), name: f[2].clone(), version: f[3].clone(), resolved: f[4].clone(), integrity: f[5].clone(), has_install_script: f[6] == "1", link: f[7] == "1" }
+            e.os = list(f[8])
+            e.cpu = list(f[9])
+            e.deps = list(f[10])
+            lock.entries.push(move e)
+        } else {
+            return .None
+        }
+    }
+    if first { return .None }
+    lock.yarn_integrity = integ
+    .Some(lock)
+}
+
+priv fn list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    for x in s.split(",") { out.push(x.clone()) }
+    out
+}
+
+/// Remembers `lock` as the plan for `dir` under key `k` (skipped when a value can't be
+/// written in this line format).
+pub fn save(dir: str, k: str, lock: gush.lock.Lock) needs { std.sys.Fs, std.sys.Env } {
+    let out = "$FORMAT\t$k\n"
+    let ok = true
+    lock.root_specs.for_each { a, b =>
+        if !clean(a) || !clean(b) { ok = false }
+        out.push("spec\t$a\t$b\n")
+    }
+    for e in lock.entries {
+        for v in [e.path.clone(), e.name.clone(), e.version.clone(), e.resolved.clone(), e.integrity.clone()] { if !clean(v) { ok = false } }
+        for l in [e.os.clone(), e.cpu.clone(), e.deps.clone()] { for v in l { if !clean(v) || v.contains(",") { ok = false } } }
+        out.push("entry\t${e.path}\t${e.name}\t${e.version}\t${e.resolved}\t${e.integrity}\t${if e.has_install_script { "1" } else { "0" }}\t${if e.link { "1" } else { "0" }}\t${std.text.join(e.os.clone(), ",")}\t${std.text.join(e.cpu.clone(), ",")}\t${std.text.join(e.deps.clone(), ",")}\n")
+    }
+    for b in lock.bin_links {
+        if !clean(b.0) || !clean(b.1) || !clean(b.2) { ok = false }
+        out.push("bin\t${b.0}\t${b.1}\t${b.2}\n")
+    }
+    for p in lock.yarn_integrity.patterns {
+        if !clean(p) { ok = false }
+        out.push("ipat\t$p\n")
+    }
+    for e in lock.yarn_integrity.entries {
+        if !clean(e.0) || !clean(e.1) { ok = false }
+        out.push("ient\t${e.0}\t${e.1}\n")
+    }
+    for f in lock.yarn_integrity.folders { out.push("ifold\t$f\n") }
+    if !ok { return }
+    let path = path_for(dir)
+    let _r: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?
+    }
+}
+
+priv fn clean(s: str) -> bool { !s.contains("\t") && !s.contains("\n") && !s.contains("\r") }

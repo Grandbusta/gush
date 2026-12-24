@@ -77,9 +77,13 @@ pub fn get_all(urls: [str], auth: [str], max_in_flight: u64) -> Vec<Result<Vec<u
 
 /// Downloads one URL, retrying failures that may be temporary. `auth` is the
 /// `Authorization` header (empty for none).
-pub fn get_one(url: str, auth: str) -> Result<Vec<u8>, FetchError> needs { http.Client } {
+pub fn get_one(url_in: str, auth_in: str) -> Result<Vec<u8>, FetchError> needs { http.Client } {
     let last = "not attempted"
-    for attempt in 0..ATTEMPTS {
+    let url = url_in.clone()
+    let auth = auth_in.clone()
+    let hops: u64 = 0
+    for attempt in 0..ATTEMPTS + 5 {
+        if attempt >= ATTEMPTS + hops { break }
         let r = http.ClientRequest.get(url)
             .with_max_response_bytes(MAX_TARBALL)
             .with_timeout(timeout())
@@ -95,6 +99,14 @@ pub fn get_one(url: str, auth: str) -> Result<Vec<u8>, FetchError> needs { http.
             .Ok(resp) => {
                 if resp.status == 200 { return .Ok(resp.body) }
                 last = "HTTP ${resp.status}"
+                // Redirects (GitHub archive URLs answer 302 to codeload), up to five.
+                let to = resp.headers.get("location") ?? ""
+                if (resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308) && !to.is_empty() && hops < 5 {
+                    hops += 1
+                    url = redirect_target(url, to)
+                    auth = ""
+                    continue
+                }
                 if !retryable_status(resp.status) { break }
             }
             .Err(e) => {
@@ -105,6 +117,19 @@ pub fn get_one(url: str, auth: str) -> Result<Vec<u8>, FetchError> needs { http.
         }
     }
     .Err(FetchError { url: url.clone(), reason: last })
+}
+
+/// A `Location` header made absolute against the URL that answered it.
+pub fn redirect_target(base: str, to: str) -> str {
+    if to.starts_with("https://") || to.starts_with("http://") { return to.clone() }
+    let scheme_end = (base.find("://") ?? 0) + 3
+    let rest: view str = base[scheme_end..]
+    let host_end = scheme_end + (rest.to_owned().find("/") ?? rest.len())
+    let origin: view str = base[..host_end]
+    if to.starts_with("/") { return "${origin.to_owned()}$to" }
+    let dir_end = std.text.rfind(base, "/") ?? host_end
+    let dir: view str = base[..dir_end + 1]
+    "${dir.to_owned()}$to"
 }
 
 /// Statuses worth asking again for.
@@ -145,6 +170,12 @@ pub fn describe(e: http.ClientError) -> (str, bool) {
             }
         }
     }
+}
+
+test "follows relative redirects" {
+    assert redirect_target("https://github.com/a/b/archive/x.tar.gz", "https://codeload.github.com/a/b/tar.gz/x") == "https://codeload.github.com/a/b/tar.gz/x"
+    assert redirect_target("https://h.io/a/b", "/c") == "https://h.io/c"
+    assert redirect_target("https://h.io/a/b", "c") == "https://h.io/a/c"
 }
 
 test "retries the right statuses" {

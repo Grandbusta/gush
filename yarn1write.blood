@@ -1,0 +1,547 @@
+namespace gush.yarn1write
+
+/// Rewriting a Yarn 1 `yarn.lock` the way Yarn's resolver and lockfile writer do: locked
+/// patterns keep their entries (written back untouched), new patterns resolve on the registry
+/// (the `latest` tag when it fits, else the highest matching version), patterns nothing
+/// reaches any more are dropped, and the file is serialized like Yarn's `stringify`
+/// (sorted keys, merged patterns, Yarn's quoting).
+pub struct Relock {
+    /// `yarn upgrade` with no arguments: resolve everything afresh.
+    pub upgrade_all: bool = false
+    /// `yarn upgrade <names>`: unlock these direct dependencies (and what only they pinned).
+    pub upgrade: Vec<str> = []
+    /// Versions already chosen for patterns (`yarn add foo@next` keeps the tag's version).
+    pub pinned: Vec<(str, str)> = []
+}
+
+pub struct Relocked {
+    pub text: str = ""
+    /// Packuments fetched.
+    pub fetched: u64 = 0
+    /// Patterns resolved afresh.
+    pub fresh: u64 = 0
+}
+
+@derive(Show)
+pub struct RelockError {
+    pub message: str
+}
+
+/// The new yarn.lock for the project at `dir` (`old` is the current file, possibly empty).
+pub fn relock(dir: str, old: str, pj: [u8], wss: [(str, Vec<u8>)], req: Relock) -> Relocked needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { RelockError } {
+    let y = if old.is_empty() || req.upgrade_all { gush.yarnlock.YarnLock {} } else {
+        gush.yarnlock.parse(old) catch {
+            gush.yarnlock.YarnLockError { message } => fail RelockError { message }
+        }
+    }
+    let rg = gush.yarn1ws.read_groups(pj)
+    let top: Vec<str> = []
+    for g in [rg.deps.clone(), rg.dev.clone(), rg.optional.clone()] { for d in g { top.push("${d.0}@${d.1}") } }
+    let has_ws = !wss.is_empty() || has_workspaces(pj)
+    let ws_names: Vec<(str, str)> = []
+    if has_ws {
+        let s = gush.yarn1ws.setup(mut y, pj, wss)
+        top = s.top.clone()
+        for i in s.ws_pkgs { ws_names.push((y.pkgs[i].name.clone(), y.pkgs[i].version.clone())) }
+    }
+    let res = gush.yarn1ws.resolutions(pj)
+    let asked: Vec<str> = []
+    for r in res { asked.push(r.1.clone()) }
+    for t in top { asked.push(t.clone()) }
+    // `yarn upgrade <name>`: forget the locked patterns of those dependencies, and of what
+    // they depend on (direct dependencies aside).
+    if !req.upgrade.is_empty() {
+        for t in asked {
+            if !req.upgrade.contains(gush.yarnlock.pattern_name(t)) { continue }
+            unlock(mut y, t, 1, asked)
+        }
+    }
+    let regs = gush.registry.load_registries(dir)
+    let auth = gush.npmrc.load(dir)
+    let cache = gush.registry.cache_dir()
+    let to_yarnpkg = yarn_default_registry(dir)
+    let now = std.sys.Clock.now().to_i64()
+    let packs: Map<str, gush.registry.Packument> = Map.new()
+    // name@version -> package, for fresh patterns that land on a version already known.
+    let by_nv: Map<str, u64> = Map.new()
+    for i in 0..y.pkgs.len() {
+        if y.pkgs[i].ws.is_empty() && !by_nv.contains("${y.pkgs[i].name}@${y.pkgs[i].version}") { by_nv.insert("${y.pkgs[i].name}@${y.pkgs[i].version}", i) }
+    }
+    let out = Relocked {}
+    let reached: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    let expanded: Set<u64> = []
+    let delayed: Vec<(str, str)> = []
+    for t in asked {
+        let frontier: Vec<(str, Vec<str>, bool)> = [(t.clone(), [], true)]
+        while !frontier.is_empty() {
+            // Fetch, side by side, the packuments this level needs.
+            let names: Vec<str> = []
+            for f in frontier {
+                if reached.contains(f.0) || usable(y, f.0) { continue }
+                let n = gush.yarnlock.pattern_name(f.0)
+                if !packs.contains(n) && !names.contains(n) && !gush.yarn1ws.is_exotic(gush.yarn1ws.range_of(f.0)) { names.push(n) }
+            }
+            let got = std.tasks.for_n_bounded(names.len(), 16) { i =>
+                let r = try gush.registry.fetch(regs, auth, cache, names[i], now)
+                r
+            }
+            let k: u64 = 0
+            for g in move got {
+                let i = k
+                k += 1
+                match move g {
+                    .Ok(p) => packs.insert(names[i].clone(), p)
+                    .Err(e) => fail RelockError { message: e.message }
+                }
+                out.fetched += 1
+            }
+            let next: Vec<(str, Vec<str>, bool)> = []
+            for f in frontier {
+                let p = f.0.clone()
+                if reached.contains(p) { continue }
+                let name = gush.yarnlock.pattern_name(p)
+                if !f.2 && !res.is_empty() {
+                    let path = f.1.clone()
+                    path.push(name.clone())
+                    let mp = std.text.join(path, "/")
+                    let hit = ""
+                    for r in res { if hit.is_empty() && gush.yarnlock.glob_match(r.0, mp) { hit = r.1.clone() } }
+                    if !hit.is_empty() {
+                        if reached.get_cloned(hit) is .Some(ri) { reached.insert(p.clone(), ri) } else { delayed.push((p.clone(), hit)) }
+                        continue
+                    }
+                }
+                let idx = if usable(y, p) { y.patterns.lookup(p) ?? 0 } else {
+                    let range = gush.yarn1ws.range_of(p)
+                    if gush.yarn1ws.is_exotic(range) {
+                        fail RelockError { message: "$p: gush can't resolve this source into yarn.lock yet; run `yarn install` once" }
+                    }
+                    let pack = packs.lookup(name) ?? gush.registry.Packument { name: name.clone() }
+                    let version = ""
+                    for pin in req.pinned { if pin.0 == p { version = pin.1.clone() } }
+                    if version.is_empty() { version = pick(pack, range) }
+                    if version.is_empty() { fail RelockError { message: "no version of $name matches \"$range\"" } }
+                    out.fresh += 1
+                    let known = by_nv.lookup("$name@$version") ?? std.u64.MAX
+                    let i = if known != std.u64.MAX { known } else {
+                        let np = fresh_pkg(pack, name, version, to_yarnpkg)?
+                        y.pkgs.push(np)
+                        by_nv.insert("$name@$version", y.pkgs.len() - 1)
+                        y.pkgs.len() - 1
+                    }
+                    y.patterns.insert(p.clone(), i)
+                    i
+                }
+                reached.insert(p.clone(), idx)
+                if expanded.insert(idx) {
+                    let parents = f.1.clone()
+                    parents.push(y.pkgs[idx].name.clone())
+                    for d in y.pkgs[idx].deps { next.push((d.clone(), parents.clone(), false)) }
+                }
+            }
+            frontier = next
+        }
+    }
+    for d in delayed {
+        if reached.get_cloned(d.1) is .Some(ri) { reached.insert(d.0.clone(), ri) }
+    }
+    // Serialize: entries in order of their first pattern, patterns sharing a tarball merged.
+    let groups: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+    let body_of: Map<str, u64> = Map.new()
+    reached.for_each { p, i =>
+        if y.pkgs[i].ws.is_empty() {
+            let key = if y.pkgs[i].resolved.is_empty() { "#$i" } else { "${y.pkgs[i].resolved}#${y.pkgs[i].name}" }
+            let l = groups.get_cloned(key) ?? []
+            l.push(p.clone())
+            groups.insert(key.clone(), l)
+            if !body_of.contains(key) { body_of.insert(key.clone(), i) }
+        }
+    }
+    let entries: Vec<(Vec<str>, u64)> = []
+    groups.for_each { key, pats =>
+        let ps = pats.clone()
+        ps.sort()
+        entries.push((ps, body_of.lookup(key) ?? 0))
+    }
+    entries.sort_by { a, b => a.0[0].cmp(b.0[0]) }
+    let text = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n"
+    for e in entries {
+        let keys: Vec<str> = []
+        for p in e.0 { keys.push(maybe_wrap(p)) }
+        text.push("\n${std.text.join(keys, ", ")}:\n${y.pkgs[e.1].raw}\n")
+    }
+    out.text = text
+    let _ = ws_names
+    out
+}
+
+priv fn has_workspaces(pj: [u8]) -> bool {
+    let r: Option<bool> = try { (std.json.Cursor.new(pj).opt_field("workspaces")?).is_some() }
+    r ?? false
+}
+
+/// A locked pattern Yarn keeps: present, and its version still in its range.
+priv fn usable(y: gush.yarnlock.YarnLock, p: str) -> bool {
+    let .Some(i) = y.patterns.lookup(p) else { return false }
+    if !y.pkgs[i].ws.is_empty() { return true }
+    let range = gush.yarn1ws.range_of(p)
+    if range.is_empty() || gush.yarn1ws.is_exotic(range) || !gush.semver.is_range(range) { return true }
+    let v = y.pkgs[i].version
+    let valid = try {
+        let _ = gush.semver.parse(v)?
+        true
+    } catch {
+        gush.semver.BadSemver { .. } => false
+    }
+    !valid || gush.semver.satisfies_str(range, v)
+}
+
+/// Upgrade's `cleanLockfile`: drop a pattern and, recursively, the patterns its entry pinned.
+priv fn unlock(mut y: gush.yarnlock.YarnLock, p: str, depth: u64, direct: Vec<str>) {
+    let .Some(i) = y.patterns.lookup(p) else { return }
+    if depth > 1 && direct.contains(p) { return }
+    if !y.pkgs[i].ws.is_empty() { return }
+    y.patterns.remove(p)
+    let deps = y.pkgs[i].deps.clone()
+    for d in deps { unlock(mut y, d, depth + 1, direct) }
+}
+
+/// Yarn's NpmResolver choice: a dist-tag names its version; the `latest` version when it is
+/// in the range; otherwise the highest version in the range.
+pub fn pick(p: gush.registry.Packument, range_in: str) -> str {
+    let range = if range_in.trim().is_empty() { "latest" } else { range_in.trim() }
+    let tagged = p.tag(range)
+    if !tagged.is_empty() { range = tagged }
+    let latest = p.tag("latest")
+    if !latest.is_empty() && gush.semver.satisfies_str(range, latest) { return latest }
+    let r = gush.semver.parse_range(range) catch {
+        gush.semver.BadSemver { .. } => return ""
+    }
+    let best = ""
+    let best_v: Option<gush.semver.Version> = .None
+    for vs in p.versions() {
+        let v = gush.semver.parse(vs) catch {
+            gush.semver.BadSemver { .. } => continue
+        }
+        if !gush.semver.satisfies(r, v) { continue }
+        let higher = match best_v {
+            .Some(b) => gush.semver.compare(v, b) == Ordering.Greater
+            .None => true
+        }
+        if higher {
+            best = vs.clone()
+            best_v = .Some(v)
+        }
+    }
+    best
+}
+
+/// A registry package as Yarn locks it, with its entry text.
+priv fn fresh_pkg(p: gush.registry.Packument, name: str, version: str, to_yarnpkg: bool) -> gush.yarnlock.Pkg fails { RelockError } {
+    let m = p.manifest(version) catch {
+        gush.registry.RegistryError { message } => fail RelockError { message }
+    }
+    let shasum = ""
+    let integrity = ""
+    let _r: Option<()> = try {
+        let c = std.json.Cursor.new(p.raw)
+        let d = c.field("versions")?.field(version)?.field("dist")?
+        shasum = d.str_or("shasum", "")?
+        integrity = d.str_or("integrity", "")?
+    }
+    if integrity.is_empty() { integrity = gush.registry.sha1_sri(shasum) }
+    // Several hashes are written sorted.
+    let parts: Vec<str> = []
+    for x in integrity.split(" ") { if !x.is_empty() { parts.push(x.clone()) } }
+    parts.sort()
+    integrity = std.text.join(parts, " ")
+    let tarball = m.tarball.clone()
+    if to_yarnpkg && tarball.starts_with("https://registry.npmjs.org/") {
+        let rest: view str = tarball["https://registry.npmjs.org/".len()..]
+        tarball = "https://registry.yarnpkg.com/${rest.to_owned()}"
+    }
+    let resolved = if shasum.is_empty() { tarball } else { "$tarball#$shasum" }
+    // cleanDependencies: a name in optionalDependencies leaves dependencies.
+    let g = gush.yarn1ws.clean(gush.yarn1ws.Groups { deps: m.deps.clone(), optional: m.optional_deps.clone() })
+    let pkg = gush.yarnlock.Pkg { name: name.clone(), version: version.clone(), resolved: resolved.clone(), integrity: integrity.clone() }
+    for d in g.deps { pkg.deps.push("${d.0}@${d.1}") }
+    for d in g.optional {
+        pkg.deps.push("${d.0}@${d.1}")
+        pkg.optional_names.push(d.0.clone())
+    }
+    let raw = "  version ${maybe_wrap(version)}\n  resolved ${maybe_wrap(resolved)}"
+    if !integrity.is_empty() { raw.push("\n  integrity ${maybe_wrap(integrity)}") }
+    for sec in [("dependencies", g.deps.clone()), ("optionalDependencies", g.optional.clone())] {
+        if sec.1.is_empty() { continue }
+        let list = sec.1.clone()
+        list.sort_by { a, b => a.0.cmp(b.0) }
+        raw.push("\n  ${sec.0}:")
+        for d in list { raw.push("\n    ${maybe_wrap(d.0)} ${maybe_wrap(d.1)}") }
+    }
+    pkg.raw = raw
+    pkg
+}
+
+/// Yarn's lockfile quoting (`maybeWrap`): quoted when it starts with true/false, contains
+/// `:`, whitespace, `\`, `"`, `,`, `[` or `]`, or doesn't start with a letter.
+pub fn maybe_wrap(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let wrap = s.starts_with("true") || s.starts_with("false") || b.is_empty()
+    if !wrap {
+        let c = b[0]
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) { wrap = true }
+    }
+    for x in b {
+        if x == 58u8 || x == 32u8 || x == 9u8 || x == 10u8 || x == 13u8 || x == 12u8 || x == 11u8 || x == 92u8 || x == 34u8 || x == 44u8 || x == 91u8 || x == 93u8 { wrap = true }
+    }
+    if wrap { gush.yarn1integrity.quote(s) } else { s.clone() }
+}
+
+/// True when Yarn would use its own registry (no `registry` set in .npmrc or .yarnrc), so
+/// npmjs tarball URLs are written as registry.yarnpkg.com ones.
+priv fn yarn_default_registry(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for f in [std.path.join(home, ".npmrc"), std.path.join(dir, ".npmrc"), std.path.join(home, ".yarnrc"), std.path.join(dir, ".yarnrc")] {
+        let text = std.sys.Fs.read_text(f) ?? ""
+        for line in text.lines() {
+            let t = line.trim()
+            if t.starts_with("registry") { return false }
+        }
+    }
+    true
+}
+
+/// Applies `yarn add` / `yarn remove` changes to package.json text like Yarn: an added
+/// package is set in its group (left where it is when that group already has it at this
+/// range), a removed one leaves every group, and every dependency group is written sorted.
+pub fn edit_manifest(text: str, adds: [gush.project.Change], removes: [str]) -> str fails { RelockError } {
+    let src = std.bytes.of_str(text)
+    let out = try {
+        let c = std.json.Cursor.new(src)
+        let groups: Map<str, Vec<(str, str)>> = Map.new()
+        let present: Set<str> = []
+        for g in GROUPS {
+            let pairs: Vec<(str, str)> = []
+            if c.opt_field(g)? is .Some(obj) {
+                if obj.kind()? == std.json.Kind.Object {
+                    let _ = present.insert(g.clone())
+                    let it = obj
+                    while it.next_field()? is .Some(f) {
+                        pairs.push((std.text.from_utf8_slice(f.key_raw) ?? "", std.text.from_utf8_slice(f.value.raw()?) ?? "\"\""))
+                    }
+                }
+            }
+            groups.insert(g.clone(), pairs)
+        }
+        for name in removes {
+            for g in GROUPS {
+                let list = groups.lookup(g) ?? []
+                list.retain { p => p.0 != name }
+                groups.insert(g.clone(), list)
+            }
+        }
+        for ch in adds {
+            let quoted = gush.lockwrite.q(ch.spec)
+            let target = ch.group.clone()
+            for g in GROUPS {
+                for p in groups.lookup(g) ?? [] { if p.0 == ch.name && p.1 == quoted { target = g.clone() } }
+            }
+            let list = groups.lookup(target) ?? []
+            let at = std.u64.MAX
+            for i in 0..list.len() { if list[i].0 == ch.name { at = i } }
+            if at == std.u64.MAX { list.push((ch.name.clone(), quoted)) } else { list[at] = (ch.name.clone(), quoted) }
+            groups.insert(target.clone(), list)
+            let _ = present.insert(target.clone())
+        }
+        let compact = "{"
+        let written: Set<str> = []
+        let first = true
+        let it = c
+        while it.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let value = if groups.contains(key) && present.contains(key) {
+                written.insert(key.clone())
+                render_sorted(groups.lookup(key) ?? [])
+            } else {
+                std.text.from_utf8_slice(f.value.raw()?) ?? "null"
+            }
+            if !first { compact.push(",") }
+            first = false
+            compact.push("${gush.lockwrite.q(key)}:$value")
+        }
+        for g in GROUPS {
+            if written.contains(g) || !present.contains(g) { continue }
+            if !first { compact.push(",") }
+            first = false
+            compact.push("${gush.lockwrite.q(g)}:${render_sorted(groups.lookup(g) ?? [])}")
+        }
+        compact.push("}")
+        std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: gush.project.indent_of(text) })?
+    } catch {
+        std.json.Bad { at, .. } => fail RelockError { message: "package.json is not valid JSON (at byte $at)" }
+    }
+    if out.ends_with("\n") { out } else { "$out\n" }
+}
+
+const GROUPS: [str; 4] = ["devDependencies", "dependencies", "optionalDependencies", "peerDependencies"]
+
+priv fn render_sorted(pairs_in: [(str, str)]) -> str {
+    let pairs: Vec<(str, str)> = []
+    for p in pairs_in { pairs.push(p.clone()) }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let s = "{"
+    for i in 0..pairs.len() {
+        if i > 0 { s.push(",") }
+        s.push("${gush.lockwrite.q(pairs[i].0)}:${pairs[i].1}")
+    }
+    s.push("}")
+    s
+}
+
+/// The range `yarn add` saves (`getPatternVersion`): a range typed and met by the version is
+/// kept (an exact version stays exact), otherwise `^version` (`version` with --exact).
+pub fn save_spec(typed: str, version: str, exact: bool) -> str {
+    let r = typed.trim()
+    let kept = if !r.is_empty() && (gush.yarn1ws.is_exotic(r) || gush.semver.satisfies_str(r, version)) { r.clone() } else { "" }
+    if !kept.is_empty() && !is_exact(kept) { return kept }
+    if !kept.is_empty() || exact { return version.clone() }
+    "^$version"
+}
+
+priv fn is_exact(s: str) -> bool {
+    let r = try {
+        let v = gush.semver.parse(s)?
+        v.to_str() == s
+    } catch {
+        gush.semver.BadSemver { .. } => false
+    }
+    r
+}
+
+test "quotes like yarn" {
+    assert maybe_wrap("b@^1.0.0") == "b@^1.0.0"
+    assert maybe_wrap("@babel/core@^7.0.0") == "\"@babel/core@^7.0.0\""
+    assert maybe_wrap("1.2.3") == "\"1.2.3\""
+    assert maybe_wrap("sha512-ab+/c==") == "sha512-ab+/c=="
+    assert maybe_wrap("a@>= 1") == "\"a@>= 1\""
+    assert maybe_wrap("https://x") == "\"https://x\""
+    assert maybe_wrap("true-case") == "\"true-case\""
+}
+
+test "saves ranges like yarn add" {
+    assert save_spec("", "1.2.3", false) == "^1.2.3"
+    assert save_spec("latest", "1.2.3", false) == "^1.2.3"
+    assert save_spec("^1.0.0", "1.2.3", false) == "^1.0.0"
+    assert save_spec("1.2.3", "1.2.3", false) == "1.2.3"
+    assert save_spec("", "1.2.3", true) == "1.2.3"
+    assert save_spec("~1.2", "1.2.3", true) == "~1.2"
+}
+
+/// `gush install` / `add` / `remove` / `update` in a Yarn 1 project: edits package.json like
+/// `yarn add` / `yarn remove`, rewrites yarn.lock like Yarn's resolver (`yarn upgrade` for
+/// update), then installs from it.
+pub fn run(req: gush.add.Request) -> gush.add.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, gush.store.Sys, std.tasks.Tasks } fails { gush.install.InstallError, std.sys.IoError } {
+    let out = gush.add.Outcome { lock_name: "yarn.lock" }
+    let dir = req.opts.dir.clone()
+    let manifest_path = std.path.join(dir, "package.json")
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } => fail err("package.json is not UTF-8 text"),
+    }
+    // 1. package.json, as `yarn add` / `yarn remove` edit it.
+    let pinned: Vec<(str, str)> = []
+    let adds: Vec<gush.project.Change> = []
+    if !req.adds.is_empty() {
+        let regs = gush.registry.load_registries(dir)
+        let auth = gush.npmrc.load(dir)
+        let cache = gush.registry.cache_dir()
+        let names: Vec<str> = []
+        let specs: Vec<str> = []
+        for arg in req.adds {
+            let (name, spec) = gush.project.split_spec(arg)
+            if name.is_empty() || gush.sources.kind(arg) != gush.sources.Kind.Registry || (!spec.is_empty() && gush.yarn1ws.is_exotic(spec)) {
+                fail err("$arg: gush adds registry packages to Yarn 1 projects; use `yarn add` for git, file and URL sources")
+            }
+            names.push(name)
+            specs.push(spec)
+        }
+        let fetched = std.tasks.for_n_bounded(names.len(), 16) { i =>
+            let r = try gush.registry.fetch(regs, auth, cache, names[i], 0)
+            r
+        }
+        let k: u64 = 0
+        for got in move fetched {
+            let i = k
+            k += 1
+            let p = match move got {
+                .Ok(p) => p
+                .Err(e) => fail err(e.message)
+            }
+            let version = pick(p, specs[i])
+            if version.is_empty() { fail err("no version of ${names[i]} matches \"${if specs[i].is_empty() { "latest" } else { specs[i].clone() }}\"") }
+            let saved = save_spec(specs[i], version, req.exact)
+            pinned.push(("${names[i]}@$saved", version.clone()))
+            adds.push(gush.project.Change { group: req.group.clone(), name: names[i].clone(), spec: saved })
+            out.added.push("${names[i]}@$version")
+        }
+    }
+    if !req.removes.is_empty() {
+        let specs: Map<str, str> = Map.new()
+        let _ok: Option<()> = try gush.lock.read_specs(std.json.Cursor.new(std.bytes.of_str(text)), mut specs)
+        for name in req.removes {
+            let found = false
+            for g in GROUPS { if specs.contains("$g $name") { found = true } }
+            if !found { fail err("$name isn't specified in package.json") }
+            out.removed.push(name.clone())
+        }
+    }
+    if !adds.is_empty() || !req.removes.is_empty() {
+        let edited = edit_manifest(text, adds, req.removes) catch {
+            RelockError { message } => fail err(message)
+        }
+        if edited != text {
+            std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str(edited))?
+            text = edited
+        }
+    }
+    // 2. yarn.lock, as Yarn's resolver would save it.
+    let lock_path = std.path.join(dir, "yarn.lock")
+    let old = std.sys.Fs.read_text(lock_path) ?? ""
+    let pj = std.bytes.of_str(text)
+    let wss: Vec<(str, Vec<u8>)> = []
+    for f in gush.yarn1ws.folders(dir, pj) {
+        wss.push((f.clone(), std.sys.Fs.read(std.path.join(std.path.join(dir, f), "package.json"))?))
+    }
+    let plan = Relock { pinned, upgrade_all: req.update && req.targets.is_empty() }
+    if req.update { plan.upgrade = req.targets.clone() }
+    if req.opts.progress { show("Resolving dependencies…") }
+    let r = relock(dir, old, pj, wss, plan) catch {
+        RelockError { message } => fail err(message)
+    }
+    if req.opts.progress { show("") }
+    if r.text != old {
+        std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(r.text))?
+        out.lock_written = true
+    }
+    out.resolved = out.lock_written || r.fresh > 0
+    out.metadata_requests = r.fetched
+    out.resolved_count = r.fresh
+    // 3. Install from it.
+    if req.opts.lockfile_only { return out }
+    let added = std.mem.replace(mut out.added, [])
+    let removed = std.mem.replace(mut out.removed, [])
+    let s = gush.install.run(req.opts)?
+    out.summary = s
+    out.added = added
+    out.removed = removed
+    out
+}
+
+priv fn err(message: str) -> gush.install.InstallError {
+    gush.install.InstallError { message: message.clone() }
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } {
+    let line = "\r\u{1b}[K$text"
+    let _ignored: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+}

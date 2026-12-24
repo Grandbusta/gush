@@ -37,6 +37,8 @@ pub struct Outcome {
     /// `name@version` of each package added to package.json.
     pub added: Vec<str> = []
     pub removed: Vec<str> = []
+    /// The lockfile resolved and written.
+    pub lock_name: str = "package-lock.json"
 }
 
 /// Runs an install request: edits package.json, re-resolves when needed, writes
@@ -48,6 +50,10 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     // Changing it stays Bun's job.
     let has_npm_lock = std.sys.Fs.exists(gush.npmcompat.lock_path(dir))?
     let other = if std.sys.Fs.exists(std.path.join(dir, "bun.lock"))? { "bun" } else if std.sys.Fs.exists(std.path.join(dir, "pnpm-lock.yaml"))? { "pnpm" } else if std.sys.Fs.exists(std.path.join(dir, "yarn.lock"))? { "yarn" } else { "" }
+    if !has_npm_lock && other == "yarn" && !(std.sys.Fs.read_text(std.path.join(dir, "yarn.lock")) ?? "").contains("__metadata:") {
+        // Yarn 1: yarn.lock is rewritten the way Yarn would.
+        return gush.yarn1write.run(req)?
+    }
     // A project without a lockfile whose package.json names Bun as its package manager gets a
     // bun.lock too.
     if !has_npm_lock && other.is_empty() {

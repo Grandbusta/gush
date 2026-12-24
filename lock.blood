@@ -56,6 +56,8 @@ pub struct Lock {
     pub node_options: str = ""
     /// Text files to write once packages are in place: (path relative to the project, text).
     pub after_files: Vec<(str, str)> = []
+    /// Yarn 1: what goes into node_modules/.yarn-integrity.
+    pub yarn_integrity: gush.yarn1integrity.Integrity = gush.yarn1integrity.Integrity {}
 }
 
 /// Why a lockfile could not be used.

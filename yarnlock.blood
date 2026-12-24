@@ -17,12 +17,25 @@ pub struct Pkg {
     pub peer_ranges: Vec<(str, str)> = []
     pub incompatible: bool = false
     pub bins: Vec<(str, str)> = []
+    /// A workspace: its folder relative to the project ("." for Yarn's virtual
+    /// `workspace-aggregator` package, which stands for the project root).
+    pub ws: str = ""
+    /// `workspaces.nohoist` globs of a private workspace manifest.
+    pub nohoist: Vec<str> = []
+    /// The entry's lines as written in yarn.lock (without the key line), to write it back as is.
+    pub raw: str = ""
+    /// The entry's first pattern.
+    pub pattern: str = ""
+    /// A `link:` dependency: the folder it links to (relative to the project).
+    pub link_to: str = ""
 }
 
 pub struct YarnLock {
     pub pkgs: Vec<Pkg> = []
     /// pattern -> index in `pkgs`
     pub patterns: Map<str, u64> = Map.new()
+    /// With workspaces: the name of Yarn's virtual root package (`workspace-aggregator-<uuid>`).
+    pub agg: str = ""
 }
 
 @derive(Show)
@@ -53,12 +66,14 @@ pub fn parse(text: str) -> YarnLock fails { YarnLockError } {
                 if first.is_empty() { first = pat.clone() }
                 out.patterns.insert(pat, idx)
             }
-            out.pkgs.push(Pkg { name: pattern_name(first) })
+            out.pkgs.push(Pkg { name: pattern_name(first), pattern: first.clone() })
             cur = idx
             section = ""
             continue
         }
         if cur == std.u64.MAX { continue }
+        if !out.pkgs[cur].raw.is_empty() { out.pkgs[cur].raw.push("\n") }
+        out.pkgs[cur].raw.push(line)
         let (key, value) = split_kv(body)
         if indent == 2 {
             if value.is_empty() && body.ends_with(":") {
@@ -130,6 +145,11 @@ priv struct Hm {
     pub required: bool
     pub incompatible: bool
     pub direct: bool = false
+    /// NohoistResolver state: the inherited nohoist globs, whether this one is nohoisted,
+    /// and the path it was first requested at (`/_project_/ws/dep`).
+    pub nohoist_list: Vec<str> = []
+    pub nohoist: bool = false
+    pub orig_parent: str = ""
 }
 
 priv struct Hoister {
@@ -147,6 +167,15 @@ pub struct Placed {
     pub path: str
     pub pkg: u64
     pub direct: bool
+    /// Where Yarn's flat tree puts it (may go through a workspace symlink), and that folder's
+    /// real location.
+    pub dest: str = ""
+    pub real: str = ""
+    /// A workspace: a symlink to its folder (`real`).
+    pub link: bool = false
+    pub nohoist: bool = false
+    /// The hoister's key (`a#b`).
+    pub key: str = ""
 }
 
 /// Yarn 1's flat tree in Yarn's order, for packages that get installed (incompatible
@@ -183,23 +212,57 @@ pub fn hoist(lock: YarnLock, top: [str]) -> Vec<Placed> {
         }
     }
     propagate_required(mut h)
+    // `init`: entries under the virtual root package belong to its workspace's folder.
+    let ws_locs: Map<str, str> = Map.new()
+    for p in h.lock.pkgs { if !p.ws.is_empty() && p.ws != "." { ws_locs.insert(p.name.clone(), p.ws.clone()) } }
+    let agg = h.lock.agg.clone()
     let out: Vec<Placed> = []
     h.tree.for_each { key, i =>
-        if h.hms[i].required {
-            let path = "node_modules/${std.text.join(h.hms[i].parts.clone(), "/node_modules/")}"
-            out.push(Placed { path, pkg: h.hms[i].pkg, direct: h.hms[i].direct })
+        let parts = h.hms[i].parts.clone()
+        let under_agg = !agg.is_empty() && parts[0] == agg
+        if h.hms[i].required && !(under_agg && parts.len() <= 2) {
+            let path = if under_agg {
+                let rest = parts.slice(2, parts.len())
+                "${ws_locs.lookup(parts[1]) ?? parts[1].clone()}/node_modules/${std.text.join(rest, "/node_modules/")}"
+            } else {
+                "node_modules/${std.text.join(parts, "/node_modules/")}"
+            }
+            let pk = h.hms[i].pkg
+            let link = !h.lock.pkgs[pk].ws.is_empty() || !h.lock.pkgs[pk].link_to.is_empty()
+            let target = if !h.lock.pkgs[pk].ws.is_empty() { h.lock.pkgs[pk].ws.clone() } else { h.lock.pkgs[pk].link_to.clone() }
+            out.push(Placed { path: path.clone(), key: key.clone(), pkg: pk, direct: h.hms[i].direct, dest: path.clone(), real: if link { target } else { path.clone() }, link, nohoist: h.hms[i].nohoist })
         }
-        let _ = key
+    }
+    // Yarn copies in localeCompare order, and what lands inside a workspace's symlink goes to
+    // the workspace's real folder.
+    let order: Vec<u64> = []
+    for i in 0..out.len() { order.push(i) }
+    order.sort_by { a, b => locale_cmp(out[a].path, out[b].path) }
+    let links: Vec<(str, str)> = []
+    for i in order {
+        if out[i].link { links.push((out[i].path.clone(), out[i].real.clone())) }
+        let p = out[i].path.clone()
+        for l in links {
+            if p.starts_with("${l.0}/") {
+                let tail: view str = p[l.0.len()..]
+                p = "${l.1}${tail.to_owned()}"
+            }
+        }
+        out[i].path = p.clone()
+        if !out[i].link { out[i].real = p }
     }
     out
 }
 
 /// Yarn's `resolvePeerModules`: each peer dependency resolves to the installed version
 /// requested nearest along the package's shortest request path, and every pattern of it
-/// joins the package's dependencies (so the hoister keeps them together).
-pub fn resolve_peers(mut lock: YarnLock, top: [str]) {
-    // Requests as Yarn's resolver makes them: one per dependency edge, from each package's
-    // first resolution, breadth first; parentNames is the path of names above it.
+/// joins the package's dependencies (so the hoister keeps them together). `top` is what
+/// Yarn's resolver is asked for, in order (`resolutions` patterns first); `resolutions` maps
+/// globs of request paths (`**/name`) to the pattern they resolve to.
+pub fn resolve_peers(mut lock: YarnLock, top: [str], resolutions: [(str, str)]) {
+    // Requests as Yarn's resolver makes them: one top-level request at a time, each fully
+    // resolved before the next; inside one, breadth first. A request records its path of
+    // names (parentNames) on the package it resolved to.
     let reqs: Vec<Vec<Vec<str>>> = []
     let pats: Vec<Vec<str>> = []
     for _ in 0..lock.pkgs.len() {
@@ -208,23 +271,36 @@ pub fn resolve_peers(mut lock: YarnLock, top: [str]) {
     }
     let order: Vec<u64> = []
     let done: Set<u64> = []
-    let queue: Vec<(str, Vec<str>)> = []
-    for t in top { queue.push((t.clone(), [])) }
-    let at: u64 = 0
-    while at < queue.len() {
-        let (p, parents) = queue[at].clone()
-        at += 1
-        let .Some(pk) = lock.patterns.lookup(p) else { continue }
-        reqs[pk].push(parents.clone())
-        if !pats[pk].contains(p) { pats[pk].push(p.clone()) }
-        if !done.insert(pk) { continue }
-        order.push(pk)
-        let next = parents.clone()
-        next.push(lock.pkgs[pk].name.clone())
-        let deps: Vec<str> = lock.pkgs[pk].deps.clone()
-        for d in deps {
-            let dd = d.clone()
-            queue.push((dd, next.clone()))
+    for t in top {
+        let queue: Vec<(str, Vec<str>, bool)> = [(t.clone(), [], true)]
+        let at: u64 = 0
+        while at < queue.len() {
+            let (p, parents, is_top) = queue[at].clone()
+            at += 1
+            if !is_top && !resolutions.is_empty() {
+                // A request matching `resolutions` takes the resolved package without a request.
+                let path = parents.clone()
+                path.push(pattern_name(p))
+                let mp = std.text.join(path, "/")
+                let hit = ""
+                for r in resolutions { if hit.is_empty() && glob_match(r.0, mp) { hit = r.1.clone() } }
+                if !hit.is_empty() {
+                    if lock.patterns.lookup(hit) is .Some(rk) { if !pats[rk].contains(p) { pats[rk].push(p.clone()) } }
+                    continue
+                }
+            }
+            let .Some(pk) = lock.patterns.lookup(p) else { continue }
+            reqs[pk].push(parents.clone())
+            if !pats[pk].contains(p) { pats[pk].push(p.clone()) }
+            if !done.insert(pk) { continue }
+            order.push(pk)
+            let next = parents.clone()
+            next.push(lock.pkgs[pk].name.clone())
+            let deps: Vec<str> = lock.pkgs[pk].deps.clone()
+            for d in deps {
+                let dd = d.clone()
+                queue.push((dd, next.clone(), false))
+            }
         }
     }
     let by_name: Map<str, Vec<u64>> = Map.new()
@@ -273,8 +349,14 @@ pub fn bin_links(lock: YarnLock, placed_in: [Placed]) -> Vec<(str, str, str)> {
     let out: Vec<(str, str, str)> = []
     // Yarn sorts its flat tree by path with localeCompare before linking.
     let placed: Vec<Placed> = []
-    for p in placed_in { placed.push(p.clone()) }
-    placed.sort_by { a, b => locale_cmp(a.path, b.path) }
+    for p in placed_in {
+        let q = p.clone()
+        if q.dest.is_empty() { q.dest = q.path.clone() }
+        if q.real.is_empty() { q.real = q.path.clone() }
+        placed.push(q)
+    }
+    placed.sort_by { a, b => locale_cmp(a.dest, b.dest) }
+    // Each package's locations, then their real paths (a workspace's symlink, then its folder).
     let locations: Map<u64, Vec<str>> = Map.new()
     for pl in placed {
         let l = locations.lookup(pl.pkg) ?? []
@@ -282,20 +364,41 @@ pub fn bin_links(lock: YarnLock, placed_in: [Placed]) -> Vec<(str, str, str)> {
         locations.insert(pl.pkg, l)
     }
     for pl in placed {
+        if !pl.link { continue }
+        let l = locations.lookup(pl.pkg) ?? []
+        if !l.contains(pl.real) { l.push(pl.real.clone()) }
+        locations.insert(pl.pkg, l)
+    }
+    let by_key: Map<str, u64> = Map.new()
+    for i in 0..placed.len() { by_key.insert(placed[i].key.clone(), i) }
+    for pl in placed {
+        let bin_loc = "${pl.dest}/node_modules"
+        let real_bin = "${pl.real}/node_modules"
         let seen_dep: Set<u64> = []
         for d in lock.pkgs[pl.pkg].deps {
             let .Some(dk) = lock.patterns.lookup(d) else { continue }
             if lock.pkgs[dk].bins.is_empty() || !seen_dep.insert(dk) { continue }
             let .Some(locs) = locations.lookup(dk) else { continue }
-            let loc = nearest(locs, pl.path, lock.pkgs[dk].name)
+            let loc = nearest(locs, bin_loc, real_bin, lock.pkgs[dk].name)
+            let target = real_of(placed, loc)
             for b in lock.pkgs[dk].bins {
-                out.push(("${pl.path}/node_modules/.bin", b.0.clone(), "$loc/${b.1}"))
+                out.push(("$real_bin/.bin", b.0.clone(), "$target/${b.1}"))
+            }
+        }
+        // A nohoisted package's own commands go to its parent's node_modules/.bin.
+        if pl.nohoist {
+            let pkey = parent_key(pl.key)
+            if by_key.lookup(pkey) is .Some(pi) {
+                for b in lock.pkgs[pl.pkg].bins {
+                    out.push(("${placed[pi].real}/node_modules/.bin", b.0.clone(), "${pl.real}/${b.1}"))
+                }
             }
         }
     }
-    // Top level.
+    // Top level (nohoisted packages stay out of it).
     let first: std.OrderedMap<str, u64> = std.OrderedMap.new()
     for i in 0..placed.len() {
+        if placed[i].nohoist { continue }
         let name = lock.pkgs[placed[i].pkg].name.clone()
         if placed[i].direct || !first.contains(name) { first.insert(name, i) }
     }
@@ -305,6 +408,19 @@ pub fn bin_links(lock: YarnLock, placed_in: [Placed]) -> Vec<(str, str, str)> {
     for i in transient { push_top(mut out, lock, placed[i]) }
     for i in direct { push_top(mut out, lock, placed[i]) }
     out
+}
+
+priv fn parent_key(key: str) -> str {
+    let at = std.text.rfind(key, "#") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let v: view str = key[..at]
+    v.to_owned()
+}
+
+/// The real path of an installed location (a workspace symlink resolves to its folder).
+priv fn real_of(placed: [Placed], loc: str) -> str {
+    for p in placed { if p.path == loc { return p.real.clone() } }
+    loc.clone()
 }
 
 /// An approximation of JavaScript's `localeCompare` (ICU root collation) for package paths:
@@ -352,38 +468,41 @@ priv fn collation_key(s: str) -> Vec<u8> {
 }
 
 priv fn push_top(mut out: Vec<(str, str, str)>, lock: YarnLock, pl: Placed) {
-    for b in lock.pkgs[pl.pkg].bins { out.push(("node_modules/.bin", b.0.clone(), "${pl.path}/${b.1}")) }
+    for b in lock.pkgs[pl.pkg].bins { out.push(("node_modules/.bin", b.0.clone(), "${pl.real}/${b.1}")) }
 }
 
-/// `findNearestInstalledVersionOfPackage`: the location of `name` closest above `from`.
-priv fn nearest(locs: [str], from: str, name: str) -> str {
+/// `findNearestInstalledVersionOfPackage`: the location of `name` closest to the bin folder
+/// `bin_loc` (or its real path `real_bin`); ties go to the first.
+priv fn nearest(locs: [str], bin_loc: str, real_bin: str, name: str) -> str {
     let best = locs[0].clone()
     let best_d = std.u64.MAX
-    for loc in locs {
-        let cur = "$from/node_modules"
-        let d: u64 = 0
-        loop {
-            if "$cur/$name" == loc || "$cur/node_modules/$name" == loc {
-                if d < best_d {
-                    best_d = d
-                    best = loc.clone()
+    let starts: Vec<str> = [bin_loc.clone()]
+    if real_bin != bin_loc { starts.push(real_bin.clone()) }
+    for start in starts {
+        for loc in locs {
+            let cur = start.clone()
+            let d: u64 = 0
+            let found = true
+            loop {
+                if join_rel(cur, name) == loc || join_rel(join_rel(cur, "node_modules"), name) == loc { break }
+                if cur.is_empty() {
+                    found = false
+                    break
                 }
-                break
+                cur = std.path.parent(cur) ?? ""
+                if cur == "." { cur = "" }
+                d += 1
             }
-            let up = std.path.parent(cur) ?? ""
-            if up == cur || up.is_empty() {
-                if ("node_modules/$name" == loc) && d + 1 < best_d {
-                    best_d = d + 1
-                    best = loc.clone()
-                }
-                break
+            if found && d < best_d {
+                best_d = d
+                best = loc.clone()
             }
-            cur = up
-            d += 1
         }
     }
     best
 }
+
+priv fn join_rel(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { "$a/$b" } }
 
 priv fn dedupe(lock: YarnLock, patterns: [str]) -> Vec<str> {
     let seen: Set<u64> = []
@@ -421,6 +540,7 @@ priv fn seed_one(mut h: Hoister, pattern: str, direct: bool, parent: u64) -> u64
     let key = implode(parts.clone())
     let idx = h.hms.len()
     h.hms.push(Hm { key: key.clone(), parts, pkg: pk, required, incompatible })
+    init_nohoist(mut h, idx, parent)
     h.tree.insert(key.clone(), idx)
     let _ = taint_key(mut h, key, idx)
     let pushed: Set<str> = []
@@ -430,6 +550,104 @@ priv fn seed_one(mut h: Hoister, pattern: str, direct: bool, parent: u64) -> u64
         if pushed.insert(d.clone()) { h.queue.push((dd, idx)) }
     }
     idx
+}
+
+/// Yarn's name for the project root in nohoist paths.
+const WS_ROOT_ALIAS: str = "_project_"
+
+/// NohoistResolver's `_makePath`: joined with "/", the virtual root package as `_project_`.
+priv fn make_path(agg: str, a: str, b: str) -> str {
+    let x = if !agg.is_empty() && a == agg { WS_ROOT_ALIAS } else { a.clone() }
+    let y = if !agg.is_empty() && b == agg { WS_ROOT_ALIAS } else { b.clone() }
+    let r = "$x/$y"
+    if r.starts_with("/") { r } else { "/$r" }
+}
+
+priv fn original_path(h: Hoister, info: u64) -> str {
+    make_path(h.lock.agg, h.hms[info].orig_parent, h.lock.pkgs[h.hms[info].pkg].name)
+}
+
+priv fn extract_nohoist(h: Hoister, pk: u64, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in h.lock.pkgs[pk].nohoist { out.push(make_path(h.lock.agg, prefix, g)) }
+    out
+}
+
+/// `_isTopPackage`: directly in node_modules, or directly under the virtual root package.
+priv fn is_top(h: Hoister, info: u64) -> bool {
+    let n = h.hms[info].parts.len()
+    n <= 1 || (n == 2 && !h.lock.agg.is_empty() && h.hms[info].parts[0] == h.lock.agg)
+}
+
+/// `NohoistResolver.initNohoist`.
+priv fn init_nohoist(mut h: Hoister, info: u64, parent: u64) {
+    let inherited: Vec<str> = []
+    let orig = h.hms[info].orig_parent.clone()
+    let agg = h.lock.agg.clone()
+    if parent != std.u64.MAX {
+        inherited = h.hms[parent].nohoist_list.clone()
+        orig = original_path(h, parent)
+    } else if h.lock.pkgs[h.hms[info].pkg].name != agg {
+        let ai = if agg.is_empty() { std.u64.MAX } else { h.lock.patterns.lookup("$agg@1.0.0") ?? std.u64.MAX }
+        if ai != std.u64.MAX { inherited = extract_nohoist(h, ai, agg) }
+        orig = agg.clone()
+    }
+    h.hms[info].orig_parent = orig
+    let list = extract_nohoist(h, h.hms[info].pkg, original_path(h, info))
+    for g in inherited { list.push(g.clone()) }
+    h.hms[info].nohoist_list = list
+    let me = original_path(h, info)
+    let nohoist = false
+    if !is_top(h, info) {
+        for g in h.hms[info].nohoist_list { if glob_match(g, me) { nohoist = true } }
+    }
+    h.hms[info].nohoist = nohoist
+}
+
+/// micromatch for nohoist paths: `**` spans any number of segments, `*` and `?` stay within one.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let ps: Vec<str> = []
+    for x in pattern.split("/") { ps.push(x.clone()) }
+    let xs: Vec<str> = []
+    for x in path.split("/") { xs.push(x.clone()) }
+    match_segs(ps, 0, xs, 0)
+}
+
+priv fn match_segs(ps: Vec<str>, i: u64, xs: Vec<str>, j: u64) -> bool {
+    if i == ps.len() { return j == xs.len() }
+    if ps[i] == "**" {
+        let k = j
+        while k <= xs.len() {
+            if match_segs(ps, i + 1, xs, k) { return true }
+            if k < xs.len() && xs[k].starts_with(".") { return false }
+            k += 1
+        }
+        return false
+    }
+    if j == xs.len() { return false }
+    if !match_seg(std.bytes.of_str(ps[i]), 0, std.bytes.of_str(xs[j]), 0) { return false }
+    match_segs(ps, i + 1, xs, j + 1)
+}
+
+priv fn match_seg(p: [u8], i: u64, x: [u8], j: u64) -> bool {
+    if i == p.len() { return j == x.len() }
+    if p[i] == 42u8 {
+        if j == 0 && x.len() > 0 && x[0] == 46u8 { return false }
+        let k = j
+        while k <= x.len() {
+            if match_seg(p, i + 1, x, k) { return true }
+            k += 1
+        }
+        return false
+    }
+    if j == x.len() { return false }
+    if p[i] != 63u8 && p[i] != x[j] { return false }
+    match_seg(p, i + 1, x, j + 1)
+}
+
+/// `highestHoistingPoint`: a nohoist package stays inside the top of its branch.
+priv fn highest_point(h: Hoister, info: u64) -> u64 {
+    if h.hms[info].nohoist && h.hms[info].parts.len() > 1 { 1 } else { 0 }
 }
 
 priv fn hoist_one(mut h: Hoister, info: u64) {
@@ -472,10 +690,11 @@ priv fn taint_parents(mut h: Hoister, info: u64, old_parts: Vec<str>, start: u64
 priv fn new_parts(mut h: Hoister, key: str, info: u64, parts_in: Vec<str>) -> (Vec<str>, bool) {
     let parts = parts_in.clone()
     let step_up = false
+    let hhp = highest_point(h, info)
     let name = parts.pop() ?? ""
     let me = h.hms[info].pkg
     let i = parts.len()
-    while i > 0 {
+    while i > hhp {
         i -= 1
         let check = parts.slice(0, i)
         check.push(name.clone())
@@ -491,7 +710,7 @@ priv fn new_parts(mut h: Hoister, key: str, info: u64, parts_in: Vec<str>) -> (V
     }
     let peers = h.lock.pkgs[me].peers.clone()
     let stack: Vec<str> = []
-    while parts.len() > 0 {
+    while parts.len() > hhp {
         // Never above the level where a peer dependency sits.
         let peer_here = false
         for peer in peers {
@@ -514,18 +733,18 @@ priv fn new_parts(mut h: Hoister, key: str, info: u64, parts_in: Vec<str>) -> (V
         stack.push(parts.pop() ?? "")
     }
     parts.push(name.clone())
-    if !valid_position(h, parts.clone(), me) { step_up = true }
+    if !valid_position(h, parts.clone(), me, hhp) { step_up = true }
     while step_up && !stack.is_empty() {
         let _ = parts.pop() ?? ""
         parts.push(stack.pop() ?? "")
         parts.push(name.clone())
-        if valid_position(h, parts.clone(), me) { step_up = false }
+        if valid_position(h, parts.clone(), me, hhp) { step_up = false }
     }
     (parts, false)
 }
 
-priv fn valid_position(h: Hoister, parts: Vec<str>, me: u64) -> bool {
-    if parts.is_empty() { return false }
+priv fn valid_position(h: Hoister, parts: Vec<str>, me: u64, hhp: u64) -> bool {
+    if parts.len() <= hhp { return false }
     let key = implode(parts)
     if h.tree.get_cloned(key) is .Some(ex) { if h.hms[ex].pkg == me { return true } }
     if h.taint.lookup(key) is .Some(t) { if h.hms[t].pkg != me { return false } }

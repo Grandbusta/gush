@@ -241,6 +241,8 @@ pub fn parse_args(argv: [str]) -> Args {
             a.group = "devDependencies"
         } else if t == "-O" || t == "--save-optional" || t == "--optional" {
             a.group = "optionalDependencies"
+        } else if t == "--peer" {
+            a.group = "peerDependencies"
         } else if t == "-P" || t == "--save-prod" {
             a.group = "dependencies"
         } else if t == "-E" || t == "--save-exact" || t == "--exact" {
@@ -555,7 +557,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             for p in o.added { lines.push("+ $p\n") }
             for p in o.removed { lines.push("- $p\n") }
             if o.resolved {
-                let what = if o.lock_written { "updated ${o.lock_file}" } else if !a.npm.save || !a.npm.package_lock { "lockfile not saved" } else { "${o.lock_file} unchanged" }
+                let lf = if o.lock_name != "package-lock.json" { o.lock_name.clone() } else { o.lock_file.clone() }
+                let what = if o.lock_written { "updated $lf" } else if !a.npm.save || !a.npm.package_lock { "lockfile not saved" } else { "$lf unchanged" }
                 lines.push("Resolved ${o.resolved_count} packages (${o.metadata_requests} looked up), $what\n")
             }
             if a.command == "rebuild" {
